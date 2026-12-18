@@ -35,7 +35,7 @@
 
 `inspect_setup` 和 `propose_setup` 是内置本人对话的专用工具，不能在「工具与授权」中转授给其他事件或子任务。模型直接提交的新来源限手动和定时。钉钉群来源由本人通过会话接入卡选择。要新增 GitLab 项目或外部服务时，先在接入页面由本人操作，回到会话继续。保存前由服务重新检查当前会话、最新消息、配置版本、目标与方案内容。
 
-在已有接入能力上调整提问、条件、规则和交付，先看[本机引导模板](guides/README.md)。新增接入能力时可参考 [DingTalkAccess](integrations/dingtalk_access.py) 和[来源绑定及样本](integrations/dingtalk_selection.py)，实现身份核验、目录依赖、来源范围与合成样本后，在 [SetupConnections](integrations/setup_connections.py) 注册适配器。业务场景只在模板中声明。普通订阅无需添加模板。
+如何引导由「本人发来消息」的处理规则决定。补充场景知识或调整目录选项，先看[本机笔记和接入模板](guides/README.md)。普通订阅无需添加模板。新增接入能力时可参考 [DingTalkAccess](integrations/dingtalk_access.py) 和[来源绑定及样本](integrations/dingtalk_selection.py)，实现身份核验、目录依赖、来源范围与合成样本后，在 [SetupConnections](integrations/setup_connections.py) 注册适配器。
 
 本机站内信仅在 `internal` 订阅、已启用的站内信工具、`tools` 和 `autoTools` 均明确许可时，才会为对应轮次配置自动审批。入队快照必须与当前订阅一致。修改、停用或撤销授权会使旧授权失效。此选项只涵盖本机信件，不能借此自动批准 MCP、命令或外部通知。
 

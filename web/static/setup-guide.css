@@ -11,13 +11,17 @@
 .guide .quiet{padding:8px 4px;font-size:13px;color:var(--leaf)}
 .guide .guide-error{color:#a12e1b}
 .guide .guide-warning{color:#83520e}
-.guide-summary{background:#f0f6f2;border-radius:7px;padding:8px 10px}
+.guide-steps:empty{display:none}
+.guide-summary{display:flex;align-items:center;gap:6px;justify-content:space-between;flex-wrap:wrap;background:#f0f6f2;border-radius:7px;padding:8px 10px;margin-bottom:14px;font-size:13px;line-height:1.6}
+.guide .guide-summary .quiet{padding:3px 0;text-decoration:underline;text-underline-offset:3px}
 .guide fieldset{min-width:0;margin:0;border:0;padding:0}
 .guide fieldset[disabled]{cursor:progress}
 .guide-grid>div,.guide-grid>label{min-width:0}
 .guide-full{grid-column:1/-1}
 .guide-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}
 .guide-grid label{margin:4px 0 9px}
+.guide-grid .guide-search{display:flex;align-items:center;gap:8px;font-size:12px;color:#536d60;white-space:nowrap}
+.guide-grid .guide-search input[type=search]{margin:0;min-width:0}
 .guide select,.guide input[type=search],.guide input[type=text]{background:#fff;margin-top:7px;font-size:14px;min-height:42px;border-radius:8px;text-overflow:ellipsis}
 .guide-choices{display:flex;align-items:center;flex-wrap:wrap;gap:7px;margin-top:9px;max-height:166px;overflow:auto;padding:2px}
 .guide-choices button{white-space:normal;overflow-wrap:anywhere;text-align:left;padding:8px 11px;font-size:13px;min-height:38px}

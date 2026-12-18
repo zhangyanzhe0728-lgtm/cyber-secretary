@@ -114,6 +114,27 @@ def completed(live, ticket, on_request=None):
     return job
 
 
+def check_choices(model,live,server,cfg):
+    """在原生会话中查资料、展示问题、回复，再走一次实际工具桥。"""
+    before=cfg.read()
+    model.calls=[('get_event_definition',dict(type='owner.message')),
+                 ('inspect_setup',{}),('inspect_setup',dict(topic='minutes')),
+                 ('propose_setup',dict(mode='ask',baseRevision=before['revision'],
+                                       question='需要哪些内容？',options=['决定事项','负责人','截止时间'],multiple=True))]
+    completed(live,submit(server,cfg,live,8,text='我想调整会议纪要的内容。'))
+    question=cfg.setup.visible(live)
+    assert question and question['mode']=='ask' and question['multiple']
+    context=json.dumps(model.received[-1]['input'],ensure_ascii=False)
+    assert 'awaiting_answer' in context and '手动提交后提取待办' in context
+    model.calls=[('get_event_definition',dict(type='owner.message')),('inspect_setup',{})]
+    response=submit(server,cfg,live,9,answerTo=question['id'],text='负责人、截止时间')
+    completed(live,response)
+    assert submit(server,cfg,live,9,answerTo=question['id'],text='负责人、截止时间')==response
+    assert '负责人、截止时间' in json.dumps(model.received[-1]['input'],ensure_ascii=False)
+    assert cfg.read()==before and cfg.setup.visible(live) is None and not model.calls
+    print('OK: native knowledge lookup and choice round trip without saving or duplicate submission')
+
+
 def check_live_steering(model,live,server,cfg):
     before=len(live.history()['items'])
     first_request=len(model.received)
@@ -268,6 +289,7 @@ def main():
                 assert len(decisions)==1 and cfg.mailbox.listing()['unread']==2 and live.thread_id==thread
                 print('OK: manual mode required one in-page approval and delivered one more test letter')
                 check_live_steering(model,live,server,cfg)
+                check_choices(model,live,server,cfg)
             finally:
                 live.close()
                 server.shutdown()

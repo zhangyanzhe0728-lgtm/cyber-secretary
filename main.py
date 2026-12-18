@@ -14,7 +14,7 @@ from integrations.dingtalk_reactions import ReplyReferences
 from integrations.dingtalk_streams import DingTalkStreams
 from sessions.agents import AgentTasks
 from sessions.codex import CodexSession
-from web.server import make_server
+from web.server import WorkspaceServer, workspace_handler
 
 
 def main() -> None:
@@ -29,16 +29,25 @@ def main() -> None:
 
     if sqlite3.sqlite_version_info < (3, 38):
         parser.error('请使用自带 SQLite 3.38 或更高版本的 Python 解释器，以支持事件和站内信存储')
+    # 端口占用时不能先改旧实例仍在使用的配置、版本快照或任务记录。
+    try:
+        server = WorkspaceServer(('127.0.0.1', args.port), None)
+    except OSError as exc:
+        parser.error(f'无法监听本机端口 {args.port}，请先关闭原工作台再重试。{exc}')
+    with server:
+        serve(args, server)
+
+
+def serve(args, server):
     config = ConfigStore(args.config)
     secretary = CodexSession(config, args.config.parent)
     runtime = EventRuntime(config, secretary.enqueue, streams=[DingTalkStreams(ReplyReferences(config, secretary))],
                            services=[config.mailbox.maintain])
     agents = AgentTasks(config, args.config.parent)
     agents.secretary = secretary
-    # 先绑定端口，防止重复启动页面时额外创建接收循环。
     token = secrets.token_urlsafe(32)
     messenger = DingTalkMessages(config, args.config.parent)
-    server = make_server(config, runtime, args.port, secretary, agents, token, messenger)
+    server.RequestHandlerClass = workspace_handler(config, runtime, secretary, agents, token, messenger)
     secretary.agent_bridge = {'url': f'http://127.0.0.1:{server.server_port}/api/agent-tools/call', 'token': token}
     agents.bridge_url = secretary.agent_bridge['url']
     sender = notification_sender(sys.platform)
@@ -59,7 +68,6 @@ def main() -> None:
         pass
     finally:
         stopping.set()
-        server.server_close()
         config.setup.connections.close()
         worker.join(timeout=40)
         agents.close()

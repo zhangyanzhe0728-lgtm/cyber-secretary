@@ -39,7 +39,7 @@ function agentFeedback(job,agentName,time){
     (text||openThread||follow?'<div class="report-actions">'+follow+(text?'<button type="button" data-copy-report="'+esc(job.sequence)+'">复制原文</button>':'')+openThread+'</div>':'')+
     '</div></section>';
 }
-function conversationRecord(job){
+function conversationRecord(job,stage){
   const event=job.event,data=event.data||{};
   const actor=data.operator||data.sender;
   const sender=actor?.name||actor?.id||'';
@@ -67,7 +67,7 @@ function conversationRecord(job){
     '<div class="chat-message-meta">我 · 补充当前任务 · '+esc(receipts[g.state]||g.state)+' · '+esc(formatTime(g.createdAt))+'</div>'+
     '<div class="chat-bubble">'+esc(g.text)+'</div></div>').join('');
   const contents=input+guidance+
-    '<div class="chat-message outgoing"><div class="chat-message-meta">'+(internal?'秘书处理':'秘书')+' <span class="badge">'+esc(secretaryStatusNames[job.status]||job.status)+'</span></div>'+
+    '<div class="chat-message outgoing"><div class="chat-message-meta">'+(internal?'秘书处理':'秘书')+' <span class="badge">'+esc(stage||secretaryStatusNames[job.status]||job.status)+'</span></div>'+
     conversationTimeline(job)+
     (job.error?'<p class="form-error">'+esc(job.error)+'</p>':'')+actions+
     (direct?'':'<button class="quiet execution-config-link" data-runtime data-job-id="'+esc(job.id)+'">本次执行配置</button>')+'</div>';
@@ -101,12 +101,14 @@ function renderConversation(prepend=false){
   // 保留未变化的节点，让阅读位置、选中文本及展开的事件详情保持不变。
   for(const job of items){
     let row=document.getElementById('secretary-turn-'+job.sequence);
-    const signature=JSON.stringify(job);
+    const stage=job.status==='completed'&&setupReview?.eventId===job.id&&setupReview.state==='ready'
+      ?(setupReview.mode==='ask'?'待回答':'待核对'):'';
+    const signature=stage+JSON.stringify(job);
     if(!row){row=document.createElement('article');row.id='secretary-turn-'+job.sequence;row.className='chat-turn';}
     if(row.dataset.signature!==signature){
       row.classList.toggle('owner-turn',job.event.type==='owner.message');
       const expanded=new Set([...row.querySelectorAll('details[open]')].map(detail=>detail.dataset.detailId));
-      row.innerHTML=conversationRecord(job);row.dataset.signature=signature;
+      row.innerHTML=conversationRecord(job,stage);row.dataset.signature=signature;
       for(const detail of row.querySelectorAll('details'))detail.open=expanded.has(detail.dataset.detailId);
     }
     if(!row.parentNode){
@@ -158,6 +160,12 @@ const ownerText=$('#owner-text'),ownerSend=$('#owner-send');
 const ownerSteer=$('#owner-steer'),ownerPriority=$('#owner-priority');
 let sendingOwner=false,pendingOwner=null,ownerTurn=null,ownerBacklog=0,waitingApproval=false,draftTurn=null;
 let composerRevision=null,reviewConnection=false,checkingReceipt=false;
+function pendingSubmission(text){
+  // 轮询切题不会改变原草稿。只在另一题重新编辑或选择后，才将同文视为新提交。
+  if(pendingOwner?.text!==text)return null;
+  if(questionAtEdit&&questionAtEdit!==pendingOwner.question)return null;
+  return pendingOwner;
+}
 function targetName(turn){
   return turn.preview||[sourceBy(turn.sourceId)?.name,eventType(turn.type)?.name||turn.type].filter(Boolean).join(' · ');
 }
@@ -166,14 +174,15 @@ function updateComposer(){
   const busy=ownerTurn||ownerBacklog;
   const connecting=firstUse.sync();
   composerRevision=config.revision;
-  const blocked=connecting||sendingOwner||checkingReceipt||setupBusy||!secretaryHistoryLoaded||!ownerText.value.trim()||['pending','running'].includes(secretaryRebuildState);
+  const blocked=connecting||sendingOwner||checkingReceipt||setupBusy||questionNeedsSync(setupReview)||
+    !secretaryHistoryLoaded||!ownerText.value.trim()||['pending','running'].includes(secretaryRebuildState);
   const target=$('#owner-target');
   target.hidden=enable||!ownerTurn;
   if(!target.hidden)target.textContent=(waitingApproval?'等待确认 · ':'正在处理 · ')+targetName(ownerTurn);
-  ownerSteer.hidden=enable||!ownerTurn||waitingApproval;
+  ownerSteer.hidden=enable||!ownerTurn||waitingApproval||!!questionDraft;
   ownerPriority.hidden=enable||!ownerBacklog;
   ownerSteer.disabled=ownerPriority.disabled=ownerSend.disabled=blocked;
-  $('#owner-receipt').hidden=!(connecting&&pendingOwner?.mode==='queue'&&pendingOwner.text===ownerText.value.trim());
+  $('#owner-receipt').hidden=!(connecting&&pendingSubmission(ownerText.value.trim())?.mode==='queue');
   $('#owner-receipt').disabled=sendingOwner||checkingReceipt;
   ownerSend.querySelector('span').textContent=checkingReceipt?'核对中…':sendingOwner?'发送中…':enable?'启用并发送':busy?'排到队尾':'发送';
   ownerSend.title=enable?'确认启用后发送':busy?'作为新任务，排在所有等待中的消息后（Enter）':'发送（Enter）';
@@ -186,6 +195,7 @@ function growComposer(){
   updateComposer();
 }
 ownerText.addEventListener('input',()=>{
+  syncQuestionDraft();
   if(!ownerText.value.trim())draftTurn=null;
   else if(!draftTurn&&ownerTurn)draftTurn=ownerTurn.turnId;
   showError('#owner-error',null);growComposer();
@@ -214,7 +224,7 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
   const text=ownerText.value.trim(),enable=!config.secretary.enabled;
   const steer=mode==='steer',priority=mode==='priority';
   if(!text||(steer&&ownerSteer.hidden)||(priority&&ownerPriority.hidden))return;
-  const old=pendingOwner?.text===text?pendingOwner:null;
+  const old=pendingSubmission(text);
   if(receiptOnly&&old?.mode!=='queue')return;
   if(!receiptOnly&&enable&&!connection)return;
   if(!receiptOnly&&enable&&dirty.has('secretary'))return showError('#owner-error',Error('请先保存或放弃秘书配置草稿，再启用秘书。'));
@@ -228,6 +238,13 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
   }
   const retry=old&&old.mode===mode&&!changed;
   const payload={text,threadId:secretaryThreadId,revision:config.revision,requestKey:crypto.randomUUID()};
+  if(!retry&&questionDraft&&!receiptOnly){
+    if(steer||enable||setupReview?.id!==questionDraft.id||setupReview.state!=='ready'){
+      showError('#owner-error',Error('问题已更新，未发送。请先清空选项，再按当前要求回答。'));
+      return;
+    }
+    payload.answerTo=questionDraft.id;
+  }
   if(steer)Object.assign(payload,{turnId:ownerTurn.turnId,jobId:ownerTurn.jobId});
   else {
     payload.enable=enable;
@@ -235,7 +252,7 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
     if(priority)payload.priority=true;
   }
   // 同一方式重试沿用原标识。丢失回执时，不能把引导改投到后来开始的轮次。
-  if(!retry)pendingOwner={mode,text,payload};
+  if(!retry)pendingOwner={mode,text,payload,question:questionAtEdit};
   sendingOwner=true;ownerText.readOnly=true;updateComposer();showError('#owner-error',null);
   try{
     const sent=receiptOnly?await ws('ownerReceipt',{requestKey:old.payload.requestKey}):
@@ -253,7 +270,7 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
       if(receiptOnly)toast('已确认原消息入队，没有重复发送');
       acceptActivation(sent,pendingOwner.payload);
     }
-    pendingOwner=null;draftTurn=null;ownerText.value='';
+    pendingOwner=null;draftTurn=null;questionDraft=null;questionAtEdit=null;ownerText.value='';
     if(!steer){setupReview=null;renderSetupReview()}
     actions.clear();secretaryScrollToLatest=true;
     if(steer)toast('当前任务已收到补充');
@@ -385,13 +402,10 @@ function renderSecretaryRequest(request){
   const box=document.createElement('div');box.className='secretary-request';
   if(request.method==='item/tool/requestUserInput'){
     box.innerHTML=requestDetails(request);
-    const form=document.createElement('form');
-    form.innerHTML=request.params.questions.map(q=>`<label>${esc(q.question||q.id)}<textarea data-id="${esc(q.id)}" required rows="2"></textarea></label>`).join('')+'<button>提交回答</button>';
-    form.onsubmit=e=>{e.preventDefault();action(async()=>{
-      const answers=Object.fromEntries([...form.querySelectorAll('textarea')].map(n=>[n.dataset.id,{answers:[n.value]}]));
+    box.append(userQuestionForm(request,async values=>{
+      const answers=Object.fromEntries(Object.entries(values).map(([key,value])=>[key,{answers:[value]}]));
       await api('secretary/respond',{id:request.id,response:{answers}});await refreshSecretary();
-    })};
-    box.append(form);
+    }));
   }else renderOperation(box,request);
   $('#secretary-requests').append(box);
 }
@@ -414,14 +428,10 @@ async function refreshAgentRequests(force=false){
       const question=document.createElement('div');question.className='secretary-request';
       const isQuestion=request.method==='item/tool/requestUserInput';
       if(isQuestion){
-        const form=document.createElement('form');
-        for(const q of request.params.questions||[]){
-          const label=document.createElement('label');label.textContent=q.question||q.header||q.id;
-          const input=document.createElement('textarea');input.dataset.questionId=q.id;input.required=true;input.rows=2;label.append(input);form.append(label);
-        }
-        const button=document.createElement('button');button.textContent='提交回答';button.type='submit';form.append(button);
-        form.onsubmit=event=>{event.preventDefault();action(async()=>{button.disabled=true;try{const answers=Object.fromEntries(Array.from(form.querySelectorAll('textarea')).map(input=>[input.dataset.questionId,input.value]));await api('agent-tasks/respond',{taskId:task.taskId,requestId:String(request.id),answers});await refreshAgentRequests(true);}finally{button.disabled=false;}});};
-        question.append(form);
+        question.append(userQuestionForm(request,async answers=>{
+          await api('agent-tasks/respond',{taskId:task.taskId,requestId:String(request.id),answers});
+          await refreshAgentRequests(true);
+        }));
       }else renderOperation(question,request,task);
       box.append(question);
     }
@@ -548,6 +558,7 @@ $('#secretary-jobs').addEventListener('click',event=>{
         }
       }
       ownerText.value=text;
+      questionDraft=null;
       draftTurn=null;
       ownerText.dispatchEvent(new Event('input'));
       ownerText.focus();

@@ -13,6 +13,10 @@ from .impl.relations import resource_links
 from .registry import event_properties
 
 
+class DeliveryExpired(ValueError):
+    """投递前提已失效。重试不能再将这条消息加入队列。"""
+
+
 def dump(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
@@ -49,6 +53,8 @@ class Journal:
             CREATE INDEX IF NOT EXISTS relations ON inbox(relation,created);
             CREATE INDEX IF NOT EXISTS matched_source_revision ON inbox(source,revision,type)
               WHERE matches<>'[]';
+            CREATE INDEX IF NOT EXISTS pending_delivery ON inbox(source,type,target)
+              WHERE state IN ('pending','failed');
             CREATE TABLE IF NOT EXISTS claims(id TEXT PRIMARY KEY, sha TEXT);
             CREATE TABLE IF NOT EXISTS lookups(id TEXT, revision INTEGER, value TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE INDEX IF NOT EXISTS by_event ON lookups(id);
@@ -97,11 +103,12 @@ class Journal:
             row = db.execute('SELECT value FROM cursors WHERE key=?', (key,)).fetchone()
             return row[0] if row else None
 
-    def route(self, document, event, deliver, target='secretary'):
+    def route(self, document, event, deliver, target='secretary', *, condition=None):
         body = asdict(event)
         ident = event.id
         properties = event_properties(event.type)
-        digest = hashlib.sha256(dump(body['data']).encode()).hexdigest()
+        content = body['data'] if condition is None else [body['data'], condition]
+        digest = hashlib.sha256(dump(content).encode()).hexdigest()
         with self.lock:
             with self.db() as db:
                 row = db.execute('SELECT * FROM inbox WHERE id=?', (ident,)).fetchone()
@@ -134,6 +141,15 @@ class Journal:
                                 db.execute("INSERT OR REPLACE INTO claims VALUES (?,?)", (origin,version))
                         if version:
                             db.execute('INSERT INTO claims VALUES (?,?)',(ident,version))
+                    # 投递前提随待投递记录写入，参与去重，不进入事件匹配、模型输入或任务历史。
+                    if condition is not None:
+                        body['_condition'] = condition
+                        if state=='pending':
+                            # 同一接收条件只允许一次回答。若连续改答均未入队，恢复时只投递最后一份。
+                            db.execute("""UPDATE inbox SET state='dismissed',payload=NULL,error='DeliverySuperseded'
+                                          WHERE source=? AND type=? AND target=? AND state IN ('pending','failed')
+                                          AND json_extract(payload,'$._condition')=json(?)""",
+                                       (event.sourceId,event.type,target,dump(condition)))
                     db.execute('INSERT INTO inbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,unixepoch())',
                                (ident, event.sourceId, event.type, event.receivedAt, document['revision'],
                                 state, dump(trace), dump(ids), dump(body) if state in ('pending','held') else None,
@@ -146,8 +162,16 @@ class Journal:
             return ids, 'queued'
 
     def deliver(self, body, deliver):
+        condition = body.pop('_condition', None)
         try:
-            deliver(Event(**body))
+            if condition is None:
+                deliver(Event(**body))
+            else:
+                deliver(Event(**body), condition=condition)
+        except DeliveryExpired:
+            with self.db() as db:
+                db.execute("UPDATE inbox SET state='dismissed',error='DeliveryExpired',payload=NULL WHERE id=?", (body['id'],))
+            raise
         except Exception as exc:
             with self.db() as db:
                 db.execute("UPDATE inbox SET state='failed',error=? WHERE id=?", (type(exc).__name__, body['id']))

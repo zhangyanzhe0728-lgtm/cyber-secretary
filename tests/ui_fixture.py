@@ -123,6 +123,49 @@ def simulate_setup(session, message):
     return '已用两个样本试配。只有这个定时计划会触发提醒，不会向其他人发送消息。请核对下方方案。'
 
 
+def simulate_guidance(session, text):
+    """只由 --guidance 夹具选择工具。测试用文字不在运行代码中匹配。"""
+    def call(name, **args):
+        return bridge_call(session, name, **args)
+    call('get_event_definition', type='owner.message')
+    state = call('inspect_setup')
+    def propose(mode, **args):
+        return call('propose_setup', mode=mode, baseRevision=state['baseRevision'], **args)
+    if text in ('帮我确定两个偏好','按照建议'):
+        first = '先确认第一次提醒的时间？'
+        second = '再确认后续提醒的频率？'
+        if text=='按照建议' and state['recent']['previousRequest']['question']==second:
+            return '已收到两次选择。'
+        propose('ask',question=first if text!='按照建议' else second,options=['按照建议','另选'])
+        return '请确认这次偏好。'
+    if text=='帮我盯着项目协作群里程诺的消息，发站内信给我。':
+        assert 'group-inbox' in state['knowledge']
+        note = call('inspect_setup', topic='group-inbox')
+        assert '站内信' in note['reference']
+        fields = state['connectionGuides']['group-inbox']['prefill']
+        choices = [fields['condition']['choices'][key] for key in ('mention','keyword','any')]
+        assert propose('ask', question='程诺发的哪些消息需要提醒你？', options=choices)['status']=='awaiting_answer'
+        return '我会把提醒发到你的站内信。还需要确定消息范围。'
+    if text=='仅 @我':
+        assert state['recent']['previousRequest']['mode']=='ask'
+        propose('connect', guide='group-inbox', prefill=dict(group='项目协作群',senders=['程诺'],
+                                                            condition='mention',action='notice'))
+        return '只在程诺 @你时提醒。请核对钉钉账号、群和成员。'
+    if text=='每次给你会议纪要时，帮我整理。':
+        propose('ask', question='每次需要整理哪些内容？', options=['决定事项','负责人','截止时间'], multiple=True)
+        return '我可以把每次提交的纪要整理成一份清单。'
+    if text=='负责人、截止时间，缺失的标为待确认':
+        assert state['recent']['previousRequest']['multiple']
+        plan = call('inspect_setup',example='minutes')['example']
+        plan['subscriptions'][0]['rules'][0]['rules'].append(text)
+        propose('create', plan=plan)
+        return '请核对这份试配方案。'
+    if text=='帮我自动调节台灯的亮度。':
+        assert not any('台灯' in topic for topic in state['knowledge'].values())
+        return '当前没有能控制台灯的工具。建议先在设备自带的应用里设置亮度计划。'
+    raise AssertionError(text)
+
+
 def respond(session, method, params, timeout=None):
     if method == 'account/read':
         return dict(account=dict(type='chatgpt') if local_login.logged_in else None, requiresOpenaiAuth=True)
@@ -166,6 +209,16 @@ def respond(session, method, params, timeout=None):
                          tool_description='将本次进度发送给本人。'),'requestedSchema':dict(type='object',properties={})})
         return dict(turn=dict(id=turn))
     assert event['type']=='owner.message'
+    if os.environ.get('SECRETARY_UI_GUIDANCE')=='1':
+        if event['data']['text']=='询问格式':
+            session.requests['9']=dict(id=9,method='item/tool/requestUserInput',params={
+                'threadId':session.thread_id,'turnId':turn, 'itemId':'question','isBlocking':True,
+                'questions':[dict(id='format',header='格式',question='怎样呈现？',
+                    options=[dict(label='要点',description='便于浏览'),dict(label='段落',description='连续说明')]),
+                    dict(id='note',header='补充',question='补充说明',options=None)]})
+        else:
+            finish(session,turn,simulate_guidance(session, event['data']['text']))
+        return dict(turn=dict(id=turn))
     if event['data']['text']=='请帮我整理本周进展，写成一份简报。':
         return dict(turn=dict(id=turn))
     if event['data']['text']=='你能做什么？':
@@ -183,6 +236,10 @@ def respond(session, method, params, timeout=None):
 
 
 def approve(session,message):
+    if message['id']==9:
+        assert message['result']['answers']=={'format':{'answers':['要点，最多三项']},'note':{'answers':['仅内部使用']}}
+        finish(session,session.requests['9']['params']['turnId'],'已收到格式要求。')
+        return
     assert message['id']==0 and message['result']==dict(action='accept',content={})
     params=session.requests['0']['params']
     result=bridge_call(session,'send_inbox_message',**params['_meta']['tool_params'])

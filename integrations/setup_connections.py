@@ -61,6 +61,7 @@ class SetupConnections:
             review['access'] = self.adapters[review['connector']].status(item['id'])
             # 只有同一次授权下的“调整规则”可恢复目录。切换登录或服务重启后只保留非目录答案。
             session = review.pop('restoreSession', None)
+            review['editing'] = 'restore' in review
             if 'restore' in review and (not session or session!=review['access'].get('session')):
                 previous = review.pop('restore')
                 review['prefill'] = {f['name']:previous[f['name']] for part in review['form']['sections']

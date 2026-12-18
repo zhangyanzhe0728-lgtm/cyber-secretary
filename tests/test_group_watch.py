@@ -521,6 +521,7 @@ class GroupWatch(ConversationCase):
         self.authorize('login')
         after = self.reviews.visible(self.session)
         self.assertNotIn('restore', after)
+        self.assertTrue(after['editing'])
         self.assertEqual(after['prefill'], dict(condition='both', keywords=['上线','延期'], action='todos'))
         self.assertNotEqual(after['access']['session'], self.card['access']['session'])
 

@@ -191,7 +191,9 @@ def owner_message(data, config, secretary):
     if steering:
         if set(data) != base | {'jobId','turnId'}:
             raise ValueError('引导只接受当前目标和消息正文')
-    elif (set(data)-{'priority', 'connection'} != base | {'enable'}
+    elif (set(data)-{'priority', 'connection', 'answerTo'} != base | {'enable'}
+          or 'answerTo' in data and (not isinstance(data['answerTo'],str)
+                                      or not re.fullmatch('[a-f0-9]{64}', data['answerTo']) or data.get('enable'))
           or type(data.get('priority',False)) is not bool
           or 'connection' in data and data['connection'] not in READY):
         raise ValueError('对话请求字段无效，请重新加载页面')
@@ -219,18 +221,22 @@ def owner_message(data, config, secretary):
 
 def _enqueue_owner(data, config, secretary, event, *, checked):
     journal = config.journal
+    condition = (dict(answerTo=data['answerTo'], threadId=data['threadId'])
+                 if 'answerTo' in data else None)
     # 与正常投递保持相同加锁顺序。在核对目标与入队之间，禁止归档或切换配置。
     with journal.lock, secretary.lock, config.lock:
         with secretary.db() as db:
             if db.execute('SELECT 1 FROM turn_guidance WHERE id=?',(event.id,)).fetchone():
                 raise ValueError('消息已作为本轮引导提交，不能再次入队')
+            delivered = db.execute('SELECT 1 FROM jobs WHERE id=?', (event.id,)).fetchone()
         doc = config.read()
         with journal.db() as db:
             prior = db.execute('SELECT state,payload FROM inbox WHERE id=?', (event.id,)).fetchone()
         # 响应丢失后即使已建会或用户已停用，也只返回原凭据，绝不重新启用。
-        if not prior or prior['state'] in ('pending', 'failed'):
+        if not prior or (prior['state'] in ('pending', 'failed') and not delivered):
             if prior:
-                if json.loads(prior['payload'])['data'] != event.data:
+                payload = json.loads(prior['payload'])
+                if payload['data'] != event.data or payload.get('_condition') != condition:
                     raise ValueError('同一事件标识不能更换目标或提交内容')
                 original = secretary.meta('connection:' + event.id)
                 if original and original != data.get('connection', original):
@@ -240,6 +246,8 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
             if (secretary.rebuild_state['state'] in ('pending', 'running')
                     or data['threadId'] != secretary.thread_id):
                 raise ConfigurationConflict('当前秘书会话已变化，请核对会话后再发')
+            if 'answerTo' in data:
+                config.setup.check_question(secretary, data)
             settings = doc['secretary']
             tools = settings['mcpServers']['events']
             if (not tools['enabled'] or 'get_event_definition' not in settings['availableTools']
@@ -269,7 +277,7 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
             if not prior:
                 # 建会期间的追加消息可能优先出队。投递前逐条绑定，失败重投不得覆盖原确认。
                 secretary.bind_connection(event.id, data.get('connection'))
-        matches, state = journal.route(doc, event, secretary.enqueue)
+        matches, state = journal.route(doc, event, secretary.enqueue, condition=condition)
         return dict(id=event.id, state=state, matches=matches, revision=doc['revision'],
                     enabled=doc['secretary']['enabled'])
 

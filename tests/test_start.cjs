@@ -12,9 +12,10 @@ async function start(){
   const tmpRoot=fs.realpathSync(os.tmpdir());
   const scratch=fs.mkdtempSync(path.join(tmpRoot,'starter-ui-'));
   const python=process.env.PYTHON||'python';
-  const groups=process.argv.includes('--group-watch');
+  const groups=process.argv.includes('--group-watch'),guidance=process.argv.includes('--guidance');
   const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
-    {cwd:root,stdio:['ignore','pipe','inherit'],windowsHide:true,env:{...process.env,SECRETARY_UI_GROUP_WATCH:groups?'1':'0'}});
+    {cwd:root,stdio:['ignore','pipe','inherit'],windowsHide:true,env:{...process.env,
+      SECRETARY_UI_GROUP_WATCH:groups||guidance?'1':'0',SECRETARY_UI_GUIDANCE:guidance?'1':'0'}});
   let browser;
   try{
     const url=await new Promise((resolve,reject)=>{
@@ -40,6 +41,11 @@ async function start(){
       if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false,animations:'disabled'});
     };
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    if(guidance){
+      await require('./test_guidance.cjs')({url,page,snap,get,errors});
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if(groups){
       await require('./test_group_watch.cjs')({url,page,snap,get,errors});
       assert.deepEqual(errors,[]);

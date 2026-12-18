@@ -10,7 +10,8 @@ const current=d=>d&&d===draft&&setupReview?.id===d.id&&setupReview.state==='read
 const request=(r,action,params={})=>ws('setupConnection',{threadId:secretaryThreadId,id:r.id,action,...params});
 const fields=d=>d.form.sections.flatMap(part=>part.fields);
 const visible=(d,f)=>Object.entries(f.when||{}).every(([key,list])=>list.includes(d.values[key]));
-const parts=d=>d.form.sections.filter(p=>p.fields.some(f=>visible(d,f)));
+const parts=d=>d.form.sections.map(p=>({...p,fields:p.fields.filter(f=>!d.folded.has(f.name))}))
+  .filter(p=>p.fields.some(f=>visible(d,f)));
 const directory=(d,f)=>d.form.directories[f.directory];
 const directoryField=(d,role)=>fields(d).find(f=>f.directory===role);
 function draw(focus=false){
@@ -38,13 +39,22 @@ function fresh(r){
   const values=Object.assign(Object.create(null),r.restore);
   const search=Object.create(null),defaults=Object.assign(Object.create(null),r.prefill);
   const d={id:r.id,session:r.access.session,form:r.form,values,search,defaults,index:0,agreed:r.access.stage!=='initial',
-    epoch:0,lists:Object.create(null),busy:false,loading:'',error:'',restore:!!r.restore};
+    epoch:0,lists:Object.create(null),busy:false,loading:'',error:'',restore:!!r.restore,folded:new Set()};
   for(const f of fields(d)){
     if(f.directory){
       if(typeof defaults[f.name]==='string')search[f.name]=defaults[f.name];
     }else if(values[f.name]===undefined){
       const value=defaults[f.name]??f.default;
       if(value!==undefined&&visible(d,f))values[f.name]=value;
+      // 只有明确预填且不依赖可变答案的字段可以收起。默认值、真实目录和修改模式仍需核对。
+      if(!r.editing&&!r.restore&&defaults[f.name]!==undefined&&visible(d,f)
+        &&Object.keys(f.when||{}).every(k=>d.folded.has(k)))d.folded.add(f.name);
+    }
+  }
+  for(const part of d.form.sections){
+    const shown=part.fields.filter(f=>visible(d,f));
+    if(shown.some(f=>d.folded.has(f.name))&&shown.every(f=>d.folded.has(f.name)||f.optional)){
+      for(const f of shown)if(f.optional&&Object.keys(f.when||{}).every(k=>d.folded.has(k)))d.folded.add(f.name);
     }
   }
   return d;
@@ -78,7 +88,11 @@ function options(d,f){
 function chips(d,f){
   const value=d.values[f.name],chosen=Array.isArray(value)?value:[];
   const items=d.lists[f.name].items;
-  const rest=matching(d,f).filter(v=>!chosen.includes(v.id));
+  const remaining=matching(d,f).filter(v=>!chosen.includes(v.id));
+  const hints=d.defaults[f.name]||[];
+  // 仅将同名结果排到前面。含同名成员时仍由本人按真实标识选择。
+  const suggested=new Set(remaining.filter(v=>hints.some(name=>v.label===name||v.label.startsWith(name+' · '))));
+  const rest=[...suggested,...remaining.filter(v=>!suggested.has(v))];
   const chip=(key,label,on)=>`<button type="button" data-op="guideChoice" data-name="${f.name}" data-key="${esc(key)}" aria-pressed="${on}">${on?'✓ ':''}${esc(label)}</button>`;
   return chip('',f.allLabel,value==='all')+[...items.filter(v=>chosen.includes(v.id)),...rest.slice(0,20)]
     .map(v=>chip(v.id,v.label,chosen.includes(v.id))).join('')+
@@ -87,7 +101,7 @@ function chips(d,f){
 function renderDirectory(d,f){
   const key=f.name,list=d.lists[key],many=directory(d,f).multiple;
   const hint=d.defaults[key];
-  const search=list&&(list.items.length>10||d.search[key]!==undefined)?`<input data-search="${key}" aria-label="搜索${esc(f.label)}" type="search" placeholder="按名称或 ID 搜索" value="${esc(d.search[key])}">`:'';
+  const search=list&&(list.items.length>10||d.search[key]!==undefined)?`<label class="guide-search">搜索<input data-search="${key}" aria-label="搜索${esc(f.label)}" type="search" placeholder="按名称或 ID 搜索" value="${esc(d.search[key])}"></label>`:'';
   const warning=list&&!list.complete?`<p class="guide-warning">只取得部分目录。${many?esc('“'+f.allLabel+'”也包含未列出或以后新增的对象。'):'找不到时请核对账号或可见范围。'}</p>`:'';
   if(!many)return `<div><label>${esc(f.label)}<select id="guide-${key}" data-field="${key}"${!list?' disabled':''}>${options(d,f)}</select></label>${search}${warning}</div>`;
   if(!list)return d.loading===key?'<p role="status">正在核对可选范围…</p>':'';
@@ -119,14 +133,14 @@ function labels(d,part){
       if(value==='all')out.push(f.allLabel);
       else out.push(...(d.lists[key]?.items||[]).filter(row=>Array.isArray(value)?value.includes(row.id):value===row.id).map(row=>row.label));
     }else if(f.options)out.push(f.options.find(x=>x.id===value)?.label);
-    else out.push(Array.isArray(value)?value.join('、'):value);
+    else out.push(f.label+' · '+(Array.isArray(value)?value.join('、'):value));
   }
   return out.filter(Boolean).join(' / ');
 }
 function questions(r,d,steps){
   const pages=parts(d),part=pages[d.index],last=d.index===pages.length-1;
   const context=labels(d,part);
-  const body=`${context?`<p class="guide-summary">${esc(context)}</p>`:''}
+  const body=`${context?`<div class="guide-summary"><span>${esc(context)}</span>${d.folded.size?button('expand','修改已填信息'):''}</div>`:''}
     <div class="guide-grid">${part.fields.filter(f=>visible(d,f)).map(f=>renderField(d,f)).join('')}</div>
     ${last?`<p>${esc(d.form.delivery)}</p>`:''}
     ${d.retry?button('retry','重新查询'):''}`;
@@ -188,7 +202,7 @@ function preview(r){
     <p>${esc(r.intake)}以上为虚构示例。启用后，接收的事件在本机留存，只有命中订阅的事件交给模型处理。${esc(r.delivery)}</p>
     ${r.overlaps.length?`<p class="guide-warning">同一来源还有「${esc(r.overlaps.join('、'))}」，可能同时命中，请核对已有订阅。</p>`:''}
     ${setupEvidence(r)}${r.blockers.map(x=>`<p class="guide-error">${esc(x)}</p>`).join('')}`;
-  return frame(r.steps,r.steps.length-1,'确认接收范围',body,cmd('放弃','setupCancel',r.id,'quiet')+
+  return frame([],0,'确认接收范围',body,cmd('放弃','setupCancel',r.id,'quiet')+
     button('edit','调整规则')+(r.blockers.length?'':cmd('确认并启用','setupApply',r.id,'primary')));
 }
 function saved(r){
@@ -325,6 +339,16 @@ actions.guideStep=async action=>{
     return;
   }
   if(r.access.stage!=='ready')return;
+  if(action==='expand'&&!d.loading){
+    const previous=d.folded;
+    d.folded=new Set();
+    const pages=parts(d);
+    d.index=pages.findIndex(p=>!ready(d,p)||p.fields.some(f=>previous.has(f.name)));
+    if(d.index<0)d.index=0;
+    draw(true);
+    if(directoryRequests(d))await load(d);
+    return;
+  }
   if(action==='retry'){
     for(const f of fields(d))if(f.directory&&directory(d,f).parents.length)delete d.lists[f.name];
     await load(d);return;

@@ -68,7 +68,16 @@ function setupEvidence(review){
   return `<details class="setup-evidence"><summary>查看完整规则与试配样本</summary>
     ${times}${specs}${previous}${tests}<p>已验证匹配和工具配置。样本没有执行，实际任务需在触发后核对。</p></details>`;
 }
+function questionNeedsSync(r){
+  return r?.mode==='ask'&&config.revision<r.currentRevision;
+}
 function setupBody(r){
+  if(r.mode==='ask'){
+    if(questionNeedsSync(r))return `<div class="setup-end">配置有更新，请先同步再继续。${cmd('同步配置','setupReload')}</div>`;
+    if(r.state!=='ready')return '<div class="setup-end">问题已关闭，可以直接在会话里继续。</div>';
+    return `<div class="question-options"><div class="setup-head">${r.multiple?'可多选':'单选'} · 也可以直接输入回答</div>
+      <h3>${esc(r.question)}</h3></div>`;
+  }
   const renderer=setupRenderers.get(r.guide?'guide':r.connector);
   if(renderer&&['ready','saved'].includes(r.state))return renderer(r);
   const names=r.subscriptions?.map(s=>s.name||s.id).join('、');
@@ -124,6 +133,7 @@ function renderSetupReview(){
     r.state==='saved'&&status.appliedRevision,r.access,r.progress,channel]);
   if(setupCard.dataset.signature!==signature){
     setupCard.innerHTML=setupBody(r);
+    if(r.mode==='ask')showQuestion(r);
     setupCard.dataset.signature=signature;
     setupCard.className=r.state==='ready'||r.mode==='guided'&&r.state==='saved'?'setup-open':'setup-closed';
   }

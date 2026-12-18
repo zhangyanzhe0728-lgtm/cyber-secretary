@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import subprocess
 import secrets
+import socket
 import sqlite3
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -27,9 +28,21 @@ STATIC = Path(__file__).parent / 'static'
 class WorkspaceServer(ThreadingHTTPServer):
     # 页面首次加载会并发请求脚本、样式和状态，避免本机默认的 5 个待接连接被占满。
     request_queue_size = 64
+    # Windows 的 SO_REUSEADDR 允许第二个工作台同时绑定正在使用的端口。
+    allow_reuse_address = not hasattr(socket, 'SO_EXCLUSIVEADDRUSE')
+
+    def server_bind(self):
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def make_server(config, runtime, port=8876, secretary=None, agents=None, agent_token='', messenger=None):
+    handler = workspace_handler(config, runtime, secretary, agents, agent_token, messenger)
+    return WorkspaceServer(('127.0.0.1', port), handler)
+
+
+def workspace_handler(config, runtime, secretary=None, agents=None, agent_token='', messenger=None):
     if runtime and hasattr(config, 'setup'):
         config.setup.applied_revision = lambda: runtime.applied_revision
 
@@ -128,7 +141,7 @@ def make_server(config, runtime, port=8876, secretary=None, agents=None, agent_t
                          '/session-settings.js': ('session-settings.js', 'text/javascript'),
                          '/runtime.js': ('runtime.js', 'text/javascript'),
                          '/style.css': ('style.css', 'text/css')}
-                for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','inbox.js','reports.js','connectors.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css'):
+                for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','inbox.js','reports.js','connectors.js','choices.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css'):
                     files['/'+name]=(name, 'text/css' if name.endswith('.css') else 'text/javascript')
                 if path in files:
                     filename, mime = files[path]
@@ -249,4 +262,4 @@ def make_server(config, runtime, port=8876, secretary=None, agents=None, agent_t
             except (RuntimeError, TimeoutError) as exc:
                 self.reply({'error': str(exc)}, 502)
 
-    return WorkspaceServer(('127.0.0.1', port), Handler)
+    return Handler

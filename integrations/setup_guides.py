@@ -169,6 +169,8 @@ class Guide:
         fields = {}
         for key, f in self.fields.items():
             entry = dict(label=f['label'])
+            if f.get('optional'):
+                entry['optional'] = True
             if 'options' in f:
                 entry['choices'] = {k: v['label'] for k,v in self.options[key].items()}
             elif 'directory' in f:
@@ -178,6 +180,7 @@ class Guide:
                 entry['hint'] = '显示名数组' if info.get('multiple') else '显示名'
             elif 'match' in f:
                 entry['hint'] = '关键词数组，单个词不含逗号或顿号'
+                entry['match'] = f['match']['op']
             else:
                 entry['hint'] = '补充要求'
             if 'when' in f:

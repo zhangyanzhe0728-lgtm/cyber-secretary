@@ -14,7 +14,8 @@ from events.impl.inbox import INBOX_SOURCE
 from events.impl.agent import AGENT_SOURCE
 from events.catalog import event_types, validate_conditions, validate_event_handling
 from integrations import dingtalk_config, dingtalk_notices
-from sessions.codex import defaults as secretary_defaults, validate_settings
+from sessions.codex import (PREVIOUS_SECRETARY_INSTRUCTIONS, SECRETARY_INSTRUCTIONS,
+                            defaults as secretary_defaults, validate_settings)
 from sessions.tool_config import validate_agent_tools, BUILTIN_TOOL_NAMES
 
 
@@ -197,26 +198,30 @@ class ConfigStore:
         self.journal = Journal(self.path.with_suffix('.journal.sqlite3'))
         from integrations.chat_setup import SetupReviews
         self.setup = SetupReviews(self)
-        # 旧分享版只补缺少的内置项，保留历史版本，绝不自动启用秘书。
+        # 只升级内置项和完全相同的旧默认指令。保留自定义内容和历史版本，不更改启用状态。
         upgrade = (isinstance(document, dict) and isinstance(document.get('sources'), list)
                    and isinstance(document.get('subscriptions'), list)
                    and all(isinstance(s, dict) and s.get('kind') != CHAT_SOURCE['kind'] for s in document['sources']))
         legacy = dict(CHAT_SUBSCRIPTION, tools=[])
         old_chat = (isinstance(document, dict) and isinstance(document.get('subscriptions'), list)
                     and legacy in document['subscriptions'] and CHAT_SOURCE in document.get('sources', []))
-        if upgrade or old_chat:
+        old_prompt = (isinstance(document, dict) and isinstance(document.get('secretary'), dict)
+                      and document['secretary'].get('developerInstructions') == PREVIOUS_SECRETARY_INSTRUCTIONS)
+        if upgrade or old_chat or old_prompt:
             previous = deepcopy(document)
+            if old_prompt:
+                document['secretary']['developerInstructions'] = SECRETARY_INSTRUCTIONS
             if upgrade:
                 document['sources'].append(deepcopy(CHAT_SOURCE))
                 document['subscriptions'].append(deepcopy(CHAT_SUBSCRIPTION))
-            else:
+            elif old_chat:
                 document['subscriptions'][document['subscriptions'].index(legacy)] = deepcopy(CHAT_SUBSCRIPTION)
         self._document = validate_config(document)
         self.agent_source_id = next(source['id'] for source in document['sources']
                                     if source['kind'] == AGENT_SOURCE['kind'])
         self.inbox_source_id = next(source['id'] for source in document['sources']
                                     if source['kind'] == INBOX_SOURCE['kind'])
-        if upgrade or old_chat:
+        if upgrade or old_chat or old_prompt:
             self.journal.remember(previous)
             self.save(document)
         else:
