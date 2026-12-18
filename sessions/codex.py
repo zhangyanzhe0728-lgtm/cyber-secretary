@@ -17,7 +17,7 @@ import threading
 import time
 
 from . import turn_control
-from .first_use import FirstUse
+from .first_use import FirstUse, account_mode, verify_mode
 from vendor import codex as distribution
 from .tools import EVENT_INSTRUCTIONS, default_mcp_servers, mcp_config, validate_mcp_servers
 
@@ -113,9 +113,156 @@ def codex_command():
     return [executable, *args]
 
 
-class CodexSession:
-    def __init__(self, config, directory):
+def _launch():
+    command = codex_command()
+    options = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                   text=True, encoding='utf-8', bufsize=1,
+                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+    try:
+        return subprocess.Popen(command, **options)
+    except OSError:
+        # 系统路径上可能有无法执行的旧版本。只在操作系统拒绝启动时回退。
+        local = distribution.installed()
+        if not local:
+            raise distribution.MissingCLI('已有 Codex 无法启动，请检查安装') from None
+        if local == command[0]:
+            raise
+        return subprocess.Popen([local, *command[1:]], **options)
+
+
+class CodexConnection:
+    """原生进程与 RPC 队列。接入检测和工作会话分别持有，各自断开。"""
+    def __init__(self, config, stopping=None):
         self.config = config
+        self.lock = threading.RLock()
+        self.send_lock = threading.Lock()
+        self.connect_lock = threading.Lock()
+        self.responses = {}
+        self.notifications = queue.Queue()
+        self.process = None
+        self.reader = None
+        self.sequence = 0
+        self.stopping = stopping or threading.Event()
+        self.login_completed = None
+        self.wakeup = threading.Event()
+        self.requests = {}
+        self.thread_id = None
+        self.active_settings = None
+
+    def send(self, message):
+        with self.send_lock:
+            if not self.process or self.process.poll() is not None:
+                raise RuntimeError('Codex 连接已关闭')
+            self.process.stdin.write(json.dumps(message, ensure_ascii=False) + '\n')
+            self.process.stdin.flush()
+
+    def rpc(self, method, params, timeout=60):
+        with self.lock:
+            self.sequence += 1
+            request_id = self.sequence
+            result = queue.Queue(maxsize=1)
+            self.responses[request_id] = result
+        try:
+            self.send({'id': request_id, 'method': method, 'params': params})
+            try:
+                response = result.get(timeout=timeout)
+            except queue.Empty:
+                raise TimeoutError(f'Codex {method} 超时')
+            if 'error' in response:
+                error = response['error']
+                exception = turn_control.NativeRejection if 'code' in error else RuntimeError
+                raise exception(error.get('message', str(error)))
+            return response['result']
+        finally:
+            with self.lock:
+                self.responses.pop(request_id, None)
+
+    def read(self, process):
+        try:
+            for line in process.stdout:
+                if process is not self.process:
+                    return
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if message.get('method') == 'account/login/completed':
+                    if self.login_completed:
+                        self.login_completed(process, message.get('params') or {})
+                elif 'method' in message:
+                    if 'id' in message:
+                        with self.lock:
+                            if process is not self.process:
+                                return
+                            # 客户端只看到这次请求的随机标识。原生 RPC 标识在不同进程中可能重复。
+                            self.requests[secrets.token_hex(16)] = message
+                    else:
+                        if (message['method'] == 'thread/closed'
+                                and message.get('params', {}).get('threadId') == self.thread_id):
+                            self.active_settings = None
+                            self.wakeup.set()
+                        self.notifications.put(message)
+                else:
+                    with self.lock:
+                        target = self.responses.get(message.get('id'))
+                        if target:
+                            target.put_nowait(message)
+        finally:
+            with self.lock:
+                if process is not self.process:
+                    return
+                self.active_settings = None
+                for target in self.responses.values():
+                    if target.empty():
+                        target.put_nowait({'error': {'message': 'Codex 进程已退出'}})
+                self.requests.clear()
+            self.notifications.put({'method': 'connection/closed', 'params': {}})
+            self.wakeup.set()
+
+    def connect(self, timeout=60):
+        with self.connect_lock:
+            if self.stopping.is_set():
+                raise RuntimeError('服务正在停止')
+            if self.process and self.process.poll() is None:
+                return
+            if self.reader:
+                self.reader.join(timeout=5)
+            self.active_settings = None
+            while not self.notifications.empty():
+                self.notifications.get_nowait()
+            self.process = _launch()
+            self.reader = threading.Thread(target=self.read, args=(self.process,), daemon=True)
+            self.reader.start()
+            try:
+                self.rpc('initialize', {'clientInfo': {'name': 'cyber_secretary', 'version': '1.0.0'},
+                                        'capabilities': {'experimentalApi': True}}, timeout=timeout)
+                self.send({'method': 'initialized', 'params': {}})
+            except Exception:
+                self.process.terminate()
+                self.process.wait(timeout=10)
+                raise
+
+    def disconnect(self):
+        if self.process:
+            with self.send_lock:
+                try:
+                    self.process.stdin.close()
+                except OSError:
+                    pass
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.terminate()
+                self.process.wait(timeout=5)
+            if self.reader:
+                self.reader.join(timeout=5)
+            self.process = None
+        self.active_settings = None
+
+
+class CodexSession(CodexConnection):
+    def __init__(self, config, directory):
+        super().__init__(config)
         self.path = Path(directory) / 'secretary.sqlite3'
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
@@ -132,20 +279,8 @@ class CodexSession:
             db.execute('CREATE TABLE IF NOT EXISTS archives (thread_id TEXT PRIMARY KEY, archived_at TEXT NOT NULL, replacement_id TEXT NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status)')
             turn_control.initialize(db)
-        self.lock = threading.RLock()
-        self.send_lock = threading.Lock()
-        self.connect_lock = threading.Lock()
-        self.responses = {}
-        self.notifications = queue.Queue()
-        self.process = None
-        self.reader = None
-        self.sequence = 0
-        self.stopping = threading.Event()
-        self.first_use = FirstUse(self)
-        self.wakeup = threading.Event()
-        self.requests = {}
+        self.first_use = FirstUse(CodexConnection(config, self.stopping))
         self.thread_id = self.meta('threadId')
-        self.active_settings = None
         self.agent_bridge = {}
         self.identity_task_id = 'secretary'
         self.title = '秘书会话'
@@ -205,6 +340,7 @@ class CodexSession:
             # 出队可能发生在两条 SELECT 之间。一次刷新不能把同一任务同时算作排队和执行中。
             db.execute('BEGIN')
             boundary = db.execute("SELECT value FROM meta WHERE key='historyStart'").fetchone()
+            review = db.execute("SELECT 1 FROM meta WHERE key='reviewConnection' AND value!=''").fetchone()
             start = int(boundary['value'] or 0) if boundary else 0
             counts = {row['status']: row['n'] for row in db.execute('SELECT status,count(*) n FROM jobs WHERE rowid>=? GROUP BY status', (start,))}
             jobs = [dict(row) for row in db.execute('SELECT id,status,answer,error,turn_id,created_at FROM jobs WHERE rowid>=? ORDER BY rowid DESC LIMIT 20', (start,))]
@@ -217,6 +353,7 @@ class CodexSession:
             active = turn_control.active_turn(db, self.turn_id) if self.identity_task_id=='secretary' else None
         with self.lock:
             return {'state': self.state, 'error': self.error, 'threadId': self.thread_id,
+                    'reviewConnection': bool(review),
                     'turnId': self.turn_id, 'counts': counts, 'jobs': jobs, 'blockedJob': blocked,
                     'activeTurn': active if active and active['turnId']==self.turn_id and self.state=='working' else None,
                     'requests': [dict(deepcopy(value), id=key) for key,value in self.requests.items()], 'archives': archives,
@@ -292,100 +429,6 @@ class CodexSession:
                 if items:
                     db.execute('UPDATE jobs SET timeline=? WHERE id=? AND timeline="[]"',
                                (json.dumps(items, ensure_ascii=False), row['id']))
-
-    def send(self, message):
-        with self.send_lock:
-            if not self.process or self.process.poll() is not None:
-                raise RuntimeError('Codex 连接已关闭')
-            self.process.stdin.write(json.dumps(message, ensure_ascii=False) + '\n')
-            self.process.stdin.flush()
-
-    def rpc(self, method, params, timeout=60):
-        with self.lock:
-            self.sequence += 1
-            request_id = self.sequence
-            result = queue.Queue(maxsize=1)
-            self.responses[request_id] = result
-        try:
-            self.send({'id': request_id, 'method': method, 'params': params})
-            try:
-                response = result.get(timeout=timeout)
-            except queue.Empty:
-                raise TimeoutError(f'Codex {method} 超时')
-            if 'error' in response:
-                error = response['error']
-                exception = turn_control.NativeRejection if 'code' in error else RuntimeError
-                raise exception(error.get('message', str(error)))
-            return response['result']
-        finally:
-            with self.lock:
-                self.responses.pop(request_id, None)
-
-    def read(self, process):
-        try:
-            for line in process.stdout:
-                if process is not self.process:
-                    return
-                try:
-                    message = json.loads(line)
-                except ValueError:
-                    continue
-                if message.get('method') == 'account/login/completed':
-                    self.first_use.completed(process, message.get('params') or {})
-                elif 'method' in message:
-                    if 'id' in message:
-                        with self.lock:
-                            if process is not self.process:
-                                return
-                            # 客户端只看到这次请求的随机标识。原生 RPC 标识在不同进程中可能重复。
-                            self.requests[secrets.token_hex(16)] = message
-                    else:
-                        if (message['method'] == 'thread/closed'
-                                and message.get('params', {}).get('threadId') == self.thread_id):
-                            self.active_settings = None
-                            self.wakeup.set()
-                        self.notifications.put(message)
-                else:
-                    with self.lock:
-                        target = self.responses.get(message.get('id'))
-                        if target:
-                            target.put_nowait(message)
-        finally:
-            with self.lock:
-                if process is not self.process:
-                    return
-                self.active_settings = None
-                for target in self.responses.values():
-                    if target.empty():
-                        target.put_nowait({'error': {'message': 'Codex 进程已退出'}})
-                self.requests.clear()
-            self.notifications.put({'method': 'connection/closed', 'params': {}})
-            self.wakeup.set()
-
-    def connect(self, timeout=60):
-        with self.connect_lock:
-            if self.stopping.is_set():
-                raise RuntimeError('服务正在停止')
-            if self.process and self.process.poll() is None:
-                return
-            if self.reader:
-                self.reader.join(timeout=5)
-            self.active_settings = None
-            while not self.notifications.empty():
-                self.notifications.get_nowait()
-            self.process = subprocess.Popen(codex_command(), stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8',
-                bufsize=1, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-            self.reader = threading.Thread(target=self.read, args=(self.process,), daemon=True)
-            self.reader.start()
-            try:
-                self.rpc('initialize', {'clientInfo': {'name': 'cyber_secretary', 'version': '1.0.0'},
-                                        'capabilities': {'experimentalApi': True}}, timeout=timeout)
-                self.send({'method': 'initialized', 'params': {}})
-            except Exception:
-                self.process.terminate()
-                self.process.wait(timeout=10)
-                raise
 
     def options(self):
         self.connect()
@@ -665,6 +708,18 @@ class CodexSession:
         self.prepare_thread(settings)
         if self.stopping.is_set():
             raise RuntimeError('服务正在停止')
+        # 首次建会会重新启动进程，队列也可能跨服务重启。以真正接收消息的进程为准。
+        expected = self.meta('connection:' + job['id']) if self.identity_task_id == 'secretary' else None
+        if expected:
+            try:
+                account = self.rpc('account/read', {'refreshToken': False}, timeout=10)
+                mode = account_mode(account, settings['modelProvider'])
+            except Exception:
+                self.meta('reviewConnection', '1')
+                raise ValueError('无法核实当前 Codex 连接，未发送。请重新检测。') from None
+            if mode != expected:
+                self.meta('reviewConnection', '1')
+                verify_mode(mode, expected)
         prompt = self.prompt(job)
         params = {'threadId': self.thread_id, 'input': [{'type': 'text', 'text': prompt}],
                   'effort': settings['effort'] or None, 'outputSchema': settings['outputSchema']}
@@ -680,6 +735,8 @@ class CodexSession:
                 return
         result = self.rpc('turn/start', params)
         self.turn_id = result['turn']['id']
+        if expected:
+            self.meta('reviewConnection', '')
         request['acceptedTurnId'] = self.turn_id
         with self.db() as db:
             db.execute('UPDATE jobs SET turn_id=?,execution_config=? WHERE id=?', (self.turn_id, json.dumps(request, ensure_ascii=False), job['id']))
@@ -823,23 +880,6 @@ class CodexSession:
             db.execute('UPDATE jobs SET status="uncertain", error="服务在处理时退出，请查看原会话确认结果" WHERE status="running"')
             db.execute("UPDATE turn_guidance SET state='unknown' WHERE state='sending'")
         self.worker.start()
-
-    def disconnect(self):
-        if self.process:
-            with self.send_lock:
-                try:
-                    self.process.stdin.close()
-                except OSError:
-                    pass
-            try:
-                self.process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.process.terminate()
-                self.process.wait(timeout=5)
-            if self.reader:
-                self.reader.join(timeout=5)
-            self.process = None
-        self.active_settings = None
 
     def close(self):
         self.stopping.set()

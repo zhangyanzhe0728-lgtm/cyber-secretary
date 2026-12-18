@@ -3,7 +3,7 @@
 const firstUse=(()=>{
   const ready=new Set(['chatgpt','apiKey','provider']);
   const busy=new Set(['checking','installing','authorizing','cancelling']);
-  const canSkip=new Set(['missing','login','timeout','installFailed','loginFailed','checkFailed','unsupported','offline']);
+  const canSkip=new Set(['missing','login','timeout','installFailed','loginFailed','cancelUnknown','checkFailed','unsupported','offline']);
   const account=$('#first-account'),primary=$('#first-action'),alternate=$('#first-alt');
   const progress=$('#first-progress'),later=$('#first-later');
   const idle={phase:'checking'};
@@ -77,6 +77,9 @@ const firstUse=(()=>{
           '也可以在本机终端登录后重新检测。','login','重新登录','check','重新检测');
       case 'cancelling':
         return show('正在取消','当前操作结束后可以重新设置。','clock','','','请稍候');
+      case 'cancelUnknown':
+        return show('未能确认登录是否已取消','请关闭刚才的登录页，重新检测本机账号。','alert',
+          '没有发送消息。','check','重新检测');
       case 'chatgpt':
         return show('已连接 ChatGPT','将使用当前账号的 Codex 额度，无需重复登录。','done',billing);
       case 'apiKey':
@@ -97,8 +100,8 @@ const firstUse=(()=>{
   function sync(){
     const empty=!secretaryThreadId&&!secretaryMessages.size;
     const enable=!config.secretary?.enabled;
-    const visible=secretaryHistoryLoaded&&(enable||empty);
-    const key=visible?JSON.stringify([config.revision,secretaryThreadId]):'';
+    const visible=secretaryHistoryLoaded&&(enable||empty||reviewConnection);
+    const key=visible?JSON.stringify([config.revision,secretaryThreadId,reviewConnection]):'';
     if(key!==context){
       reset(key);
       if(visible)request('check');

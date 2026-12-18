@@ -36,7 +36,10 @@ function workspaceEnter(view){
   if(view==='event-types')renderEventTypes('active');
   if(view==='tools')action(()=>renderToolsIndex('list'));
   if(view==='subscriptions')renderSubscriptions();
-  if(view==='secretary-chat'){switchTab('feed');secretaryScrollToLatest=true;renderConversation()}
+  if(view==='secretary-chat'){
+    switchTab('feed');secretaryScrollToLatest=true;renderConversation();
+    if(secretaryHistoryLoaded)updateComposer();
+  }
 }
 $('#menu').onclick=()=>document.body.classList.toggle('expanded');
 document.addEventListener('keydown',e=>{

@@ -47,6 +47,8 @@
 
 **手动安装**　按 [官方说明](https://learn.chatgpt.com/docs/codex/cli) 操作。已有 npm 时，Windows 可用 `npm.cmd install -g @openai/codex`，macOS 可用 `npm install -g @openai/codex`。重开终端，用同一系统账号检查 `codex --version` 和 `codex app-server --help`。由本人完成工作台授权或 `codex login`，不要让用户把登录码发给你。若 PATH 发生变化，重启工作台再检测。
 
+系统程序无法启动时，工作台会尝试已安装的项目内副本。重新安装时，缺少可执行文件的残留目录会保留在 `.local/codex/` 下带 `-incomplete-` 的目录中。重新检测使用独立进程，已打开的工作会话不会因此重启。
+
 更新[一键安装版本](vendor/codex.py)时，逐平台核对上游 npm 包的版本、`dist.integrity`、字节数和解包布局。同步[第三方说明](THIRD_PARTY.md)，用新版本验证 `account/read`、登录取消、首次对话和会话锁。
 
 可用 `python -B -X utf8 tests/probe_local.py` 检查 CLI 和本地 MCP 子进程。该脚本用临时 CODEX_HOME 与本机模拟响应验证协议，不使用真实业务数据。若宿主环境拦截子进程，先核对系统限制，不通过给秘书开放完全访问来解决安装问题。

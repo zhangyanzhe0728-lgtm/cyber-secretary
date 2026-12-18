@@ -156,6 +156,7 @@ async function loadConversation(older=false){
 const ownerText=$('#owner-text'),ownerSend=$('#owner-send');
 const ownerSteer=$('#owner-steer'),ownerPriority=$('#owner-priority');
 let sendingOwner=false,pendingOwner=null,ownerTurn=null,ownerBacklog=0,waitingApproval=false,draftTurn=null;
+let composerRevision=null,reviewConnection=false;
 function targetName(turn){
   return turn.preview||[sourceBy(turn.sourceId)?.name,eventType(turn.type)?.name||turn.type].filter(Boolean).join(' · ');
 }
@@ -163,6 +164,7 @@ function updateComposer(){
   const enable=!config.secretary?.enabled;
   const busy=ownerTurn||ownerBacklog;
   const connecting=firstUse.sync();
+  composerRevision=config.revision;
   const blocked=connecting||sendingOwner||setupBusy||!secretaryHistoryLoaded||!ownerText.value.trim()||['pending','running'].includes(secretaryRebuildState);
   const target=$('#owner-target');
   target.hidden=enable||!ownerTurn;
@@ -170,6 +172,8 @@ function updateComposer(){
   ownerSteer.hidden=enable||!ownerTurn||waitingApproval;
   ownerPriority.hidden=enable||!ownerBacklog;
   ownerSteer.disabled=ownerPriority.disabled=ownerSend.disabled=blocked;
+  $('#owner-receipt').hidden=!(connecting&&pendingOwner?.mode==='queue'&&pendingOwner.text===ownerText.value.trim());
+  $('#owner-receipt').disabled=sendingOwner;
   ownerSend.querySelector('span').textContent=sendingOwner?'发送中…':enable?'启用并发送':busy?'排到队尾':'发送';
   ownerSend.title=enable?'确认启用后发送':busy?'作为新任务，排在所有等待中的消息后（Enter）':'发送（Enter）';
   $('#owner-hint').textContent=enable?'发送前需确认启用 Codex':
@@ -193,18 +197,25 @@ ownerText.addEventListener('keydown',event=>{
 $('#owner-form').onsubmit=event=>{event.preventDefault();sendOwner('queue',event.submitter===ownerSend)};
 ownerSteer.onclick=()=>sendOwner('steer');
 ownerPriority.onclick=()=>sendOwner('priority');
-async function sendOwner(mode,explicit=false){
-  if(ownerSend.disabled||sendingOwner)return;
+$('#owner-receipt').onclick=()=>sendOwner('queue',false,true);
+async function sendOwner(mode,explicit=false,receiptOnly=false){
+  if(sendingOwner)return;
+  // 切页和保存配置可能早于轮询。过期的「发送」按钮不能替用户确认「启用并发送」。
+  const revision=composerRevision,connection=firstUse.mode();
+  updateComposer();
+  if(!receiptOnly&&(ownerSend.disabled||revision!==config.revision||connection!==firstUse.mode()))return;
   const text=ownerText.value.trim(),enable=!config.secretary.enabled;
   const steer=mode==='steer',priority=mode==='priority';
   if(!text||(steer&&ownerSteer.hidden)||(priority&&ownerPriority.hidden))return;
-  if(enable&&dirty.has('secretary'))return showError('#owner-error',Error('请先保存或放弃秘书配置草稿，再启用秘书。'));
   const old=pendingOwner?.text===text?pendingOwner:null;
+  if(receiptOnly&&old?.mode!=='queue')return;
+  if(!receiptOnly&&enable&&!connection)return;
+  if(!receiptOnly&&enable&&dirty.has('secretary'))return showError('#owner-error',Error('请先保存或放弃秘书配置草稿，再启用秘书。'));
   const changed=steer&&((draftTurn&&draftTurn!==ownerTurn.turnId)||
     (old?.mode==='steer'&&old.payload.turnId!==ownerTurn.turnId));
   if(changed&&!confirm('原轮次已结束。要把补充说明另发给现在的任务“'+targetName(ownerTurn)+'”吗？'))return;
   // 按钮已明确标注「启用并发送」和费用。首次用 Enter 时仍需确认。
-  if(enable&&!explicit&&!confirm('启用秘书并发送这条消息？消息将交给本机 Codex 所配置的模型处理，可能消耗额度。启用后可在「秘书配置」中停用。'))return;
+  if(enable&&!explicit&&!receiptOnly&&!confirm('启用秘书并发送这条消息？消息将交给本机 Codex 所配置的模型处理，可能消耗额度。启用后可在「秘书配置」中停用。'))return;
   if(old&&old.mode!==mode) {
     if(!confirm('上一条消息的结果尚未核实。更换发送方式可能重复执行，仍要另发一条吗？'))return;
   }
@@ -220,7 +231,8 @@ async function sendOwner(mode,explicit=false){
   if(!retry)pendingOwner={mode,text,payload};
   sendingOwner=true;ownerText.readOnly=true;updateComposer();showError('#owner-error',null);
   try{
-    const sent=await ws(steer?'steerTurn':'ownerMessage',pendingOwner.payload);
+    const sent=receiptOnly?await ws('ownerReceipt',{requestKey:old.payload.requestKey}):
+      await ws(steer?'steerTurn':'ownerMessage',pendingOwner.payload);
     if(steer){
       if(sent.state==='rejected'){
         pendingOwner=null;
@@ -229,7 +241,9 @@ async function sendOwner(mode,explicit=false){
       if(sent.state!=='accepted'||sent.turnId!==pendingOwner.payload.turnId)
         throw Error('暂时无法确认补充是否送达。请查看原会话，消息未加入队列。');
     }else{
+      if(receiptOnly&&sent.state!=='queued')throw Error('尚未确认入队，没有重发。请稍后再核对。');
       if(sent.state!=='queued')throw Error('请在事件记录中核对本次提交状态后再发送。');
+      if(receiptOnly)toast('已确认原消息入队，没有重复发送');
       if(enable&&sent.enabled&&sent.revision===config.revision+1){
         config.secretary.enabled=true;config.revision=sent.revision;
         secretarySettingsLoaded=false;renderConnection();
@@ -242,8 +256,8 @@ async function sendOwner(mode,explicit=false){
     else if(priority)toast('新任务已加入优先队列');
     await refreshSecretary().catch(()=>toast('已提交，暂时无法刷新会话，请稍后查看。',true));
   }catch(err){
-    if(err.status>=400&&err.status<500)pendingOwner=null;
-    if(payload.connection&&err.status)firstUse.retry();
+    if(!receiptOnly&&err.status>=400&&err.status<500)pendingOwner=null;
+    if(!receiptOnly&&payload.connection&&err.status)firstUse.retry();
     showError('#owner-error',err instanceof TypeError?Error('连接中断，请先查看会话。用原方式重试相同内容会沿用消息标识。'):err);
   }finally{
     sendingOwner=false;ownerText.readOnly=false;growComposer();
@@ -279,6 +293,7 @@ async function refreshSecretary(showLoading=false){
       $('#secretary-jobs').replaceChildren();
     }
     secretaryThreadId=state.threadId;
+    reviewConnection=!!state.reviewConnection;
     ownerTurn=state.activeTurn||null;
     ownerBacklog=state.counts.pending||0;
     waitingApproval=!!state.requests.length;

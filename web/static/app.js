@@ -56,6 +56,7 @@ async function save(next){
   config=await api('config',next);
   showDraft();
   render();
+  if(secretaryHistoryLoaded)updateComposer();
   toast('已保存 v'+config.revision+' · 新配置在下次处理时应用');
   refreshStatus().catch(()=>{});
 }

@@ -45,6 +45,17 @@ async function start(){
     page.on('request',r=>{
       if(r.url()===url+'api/secretary/first-use')setupRequests.push(r.postDataJSON());
     });
+    const accessURL=url+'api/secretary/first-use';
+    const phase=value=>route=>route.fulfill({json:{phase:value,attempt:'demo'}});
+    await page.route(accessURL,phase('apiKey'));
+    await page.goto(url);
+    await heading('已识别现有 API Key');
+    assert.match(await page.innerText('#first-note'),/按 API 用量计费/);
+    assert.ok(!await page.isVisible('#first-action'));
+    await page.fill('#owner-text',draft);
+    assert.equal(await page.innerText('#owner-send'),'启用并发送');
+    assert.equal((await get('config')).secretary.enabled,false);
+    await page.unroute(accessURL);
     await page.goto(url);
     await page.waitForSelector('#start-guide');
     await heading('需要安装 Codex CLI');
@@ -165,14 +176,14 @@ async function start(){
     page.on('request',r=>{
       if(r.url()===url+'api/workspace'&&r.postDataJSON().op==='ownerMessage')posted.push(r.postDataJSON());
     });
-    // 浏览器正常同源提交后，模拟用户收不到第一条回执。
+    // 原提交与同标识重试都丢失回执，随后模拟本机退出登录。
     await page.evaluate(()=>{
       const original=window.fetch;
-      let drop=true;
+      let drop=2;
       window.fetch=async (path,init)=>{
         const response=await original(path,init);
         if(drop&&path==='/api/workspace'&&JSON.parse(init.body).op==='ownerMessage'&&response.ok){
-          drop=false;
+          drop--;
           throw new TypeError('模拟断线');
         }
         return response;
@@ -182,6 +193,15 @@ async function start(){
     await page.waitForSelector('#owner-error');
     assert.ok((await page.inputValue('#owner-text')).includes('周报'));
     await page.click('#owner-send');
+    await page.waitForFunction(()=>!sendingOwner&&!document.querySelector('#owner-error').hidden);
+    await page.route(accessURL,phase('login'));
+    await page.evaluate(()=>{firstUse.retry();updateComposer()});
+    await page.waitForSelector('#owner-receipt');
+    assert.ok(!await page.isVisible('#owner-send'));
+    await page.click('#owner-receipt');
+    await page.waitForFunction(()=>!sendingOwner&&pendingOwner===null);
+    await page.unroute(accessURL);
+    assert.equal(posted.length,2);
     await page.waitForSelector('.owner-turn .chat-answer');
     await page.waitForFunction(()=>!document.querySelector('#owner-text').value);
     assert.equal(posted[0].requestKey,posted[1].requestKey);
@@ -382,8 +402,24 @@ async function start(){
     assert.equal(reopened.taskStatus,'open');
     assert.equal(reopened.threadId,ended.threadId);
     assert.equal(reopened.cycle,ended.cycle+1);
+    await page.reload();
+    await page.waitForSelector('#secretary-turn-13 .chat-answer');
+    await page.fill('#owner-text','保留草稿，不能自动重新启用。');
+    const beforeDisable=posted.length;
+    // 注入配置已保存、发送区尚未重绘的一个事件循环，验证提交入口本身也会拦截。
+    await page.evaluate(async()=>{
+      const next=structuredClone(config);
+      next.secretary.enabled=false;
+      config=await api('config',next);
+      document.querySelector('#owner-send').click();
+    });
+    await heading('已连接 ChatGPT');
+    assert.equal(await page.innerText('#owner-send'),'启用并发送');
+    assert.equal(posted.length,beforeDisable);
+    assert.equal((await get('config')).secretary.enabled,false);
+    assert.equal(await page.inputValue('#owner-text'),'保留草稿，不能自动重新启用。');
     assert.deepEqual(errors,[]);
-    console.log('首次安装、取消、下载重试、登录、草稿保留、能力简介、补充当前任务、优先排队、默认排队、对话、断线重试、历史、窄屏、试配改动、放弃、启用、暂停、接入、单次审批与事项确认、重新接管通过');
+    console.log('首次安装、取消、下载重试、登录、复用 API Key、草稿保留、停用后重新确认、能力简介、补充当前任务、优先排队、默认排队、对话、断线重试、只读核对回执、历史、窄屏、试配改动、放弃、启用、暂停、接入、单次审批与事项确认、重新接管通过');
   }finally{
     if(browser)await browser.close();
     if(child.exitCode===null&&child.signalCode===null){

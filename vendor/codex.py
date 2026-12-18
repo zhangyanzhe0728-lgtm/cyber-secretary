@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import secrets
 import sys
 import tarfile
 import tempfile
@@ -137,5 +138,10 @@ def install(cancel, progress):
         _unpack(archive, directory, package, cancel)
         _check(cancel)
         # 同盘发布完整目录。已有有效副本时直接复用，不改 PATH 或系统安装。
-        if not installed():
-            directory.rename(package.directory)
+        if installed():
+            return
+        if package.directory.exists():
+            # 旧副本可能被部分清理。新包就绪后才保留旧目录并切换，绝不递归删除。
+            backup = ROOT / (package.directory.name + '-incomplete-' + secrets.token_hex(6))
+            package.directory.rename(backup)
+        directory.rename(package.directory)

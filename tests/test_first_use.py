@@ -110,6 +110,29 @@ class Packages(unittest.TestCase):
                 patch.object(PurePosixPath,'is_file',return_value=True,create=True), patch('os.access',return_value=True):
             self.assertEqual(codex.codex_command(),['/opt/homebrew/bin/codex','app-server','--stdio'])
 
+    def test_repair_preserves_incomplete_directory_until_ready(self):
+        item = self.fixture(distribution.PACKAGES['win32','x64'])
+        item.directory.mkdir(parents=True)
+        (item.directory/'NOTICE').write_bytes(b'old')
+        with patch.object(distribution,'current_package',return_value=item):
+            with self.assertRaises(InterruptedError):
+                distribution.install(self.cancel,lambda n:self.cancel.set())
+            self.assertEqual((item.directory/'NOTICE').read_bytes(),b'old')
+            self.cancel.clear()
+            distribution.install(self.cancel,lambda n:None)
+            self.assertEqual(Path(distribution.installed()).read_bytes(),b'demo')
+            backup, = self.root.glob(item.directory.name+'-incomplete-*')
+            self.assertEqual((backup/'NOTICE').read_bytes(),b'old')
+
+    def test_unlaunchable_path_falls_back_to_local_copy(self):
+        with patch.object(codex,'_codex_executable',return_value='broken'), \
+                patch.object(distribution,'installed',side_effect=['local',None]), \
+                patch('sessions.codex.subprocess.Popen',side_effect=[OSError(), 'started', OSError()]) as start:
+            self.assertEqual(codex._launch(),'started')
+            self.assertEqual([c.args[0][0] for c in start.call_args_list],['broken','local'])
+            with self.assertRaises(distribution.MissingCLI):
+                codex._launch()
+
     @unittest.skipUnless(os.name=='nt','Windows 文件布局')
     def test_windows_native_install_and_npm_shim(self):
         with patch('sessions.codex.shutil.which',return_value=None), \
@@ -148,7 +171,7 @@ class Access(unittest.TestCase):
             return {'type':'chatgpt','loginId':'first','authUrl':self.address}
         if method=='account/login/cancel':
             self.assertEqual(params,{'loginId':'first'})
-            return {}
+            return {'status':'canceled'}
         raise AssertionError(method)
 
     def status(self):
@@ -293,8 +316,105 @@ class Access(unittest.TestCase):
                 self.client.handle(data)
         self.native.connect.assert_not_called()
 
+    def test_retry_after_updating_cli_uses_new_native_process(self):
+        self.native.rpc.side_effect=[RuntimeError('old CLI'),{'account':{'type':'apiKey'}}]
+        self.act('check')
+        self.wait('checkFailed')
+        self.native.disconnect.assert_called_once()
+        self.act('check')
+        self.wait('apiKey')
+        self.assertEqual(self.native.connect.call_count,2)
+        self.assertEqual(self.native.disconnect.call_count,2)
+        with self.client.connection,self.assertRaises(ValueError):
+            self.client.require_ready('apiKey')
+        self.assertEqual(self.native.connect.call_count,2)
+
+    def test_two_tabs_can_check_then_start_login_only_once(self):
+        self.act('check')
+        first=self.wait('login')['attempt']
+        self.act('check')
+        self.wait('login')
+        self.act('login',first)
+        self.wait('authorizing')
+        self.act('login',first)
+        self.browser.assert_called_once()
+        self.act('cancel')
+        self.wait('cancelled')
+
+    def test_cancel_without_native_receipt_is_not_reported_as_canceled(self):
+        for failure in (TimeoutError(), {'status':'notFound'}):
+            def rpc(method, params, timeout):
+                if method!='account/login/cancel':
+                    return self.rpc(method, params, timeout)
+                if isinstance(failure,Exception):
+                    raise failure
+                return failure
+            self.native.rpc.side_effect=rpc
+            self.act('check')
+            self.wait('login')
+            self.act('login')
+            self.wait('authorizing')
+            self.act('cancel')
+            self.wait('cancelUnknown')
+        self.assertEqual(self.native.disconnect.call_count,4)
+
 
 class FirstSend(WorkspaceCase):
+    def test_probe_and_working_session_do_not_share_native_state(self):
+        controller=self.session.first_use
+        self.assertIsNot(controller.client,self.session)
+        self.session.notifications.put({'method':'turn/completed'})
+        self.session.notifications.put({'method':'connection/closed'})
+        with patch.object(controller.client,'disconnect') as close,patch.object(self.session,'disconnect') as working:
+            controller.handle({'action':'check'})
+            limit=time.monotonic()+3
+            while controller.handle({'action':'status'})['phase']=='checking' and time.monotonic()<limit:
+                time.sleep(.01)
+            self.assertEqual(controller.handle({'action':'status'})['phase'],'chatgpt')
+            controller.require_ready('chatgpt')
+            self.assertEqual(close.call_count,2)
+            working.assert_not_called()
+        self.assertEqual(self.session.notifications.get_nowait()['method'],'turn/completed')
+        self.assertEqual(self.session.notifications.get_nowait()['method'],'connection/closed')
+
+    @patch('sessions.codex.codex_command')
+    def test_new_activation_needs_explicit_connection_and_retry_is_read_only(self, command):
+        from web.workspace import workspace
+        receipt=dict(op='ownerReceipt',requestKey='chat-test-01')
+        def lookup():
+            return workspace(receipt,self.store,self.session,self.agents,None)
+        self.assertEqual(lookup()['state'],'unknown')
+        self.session.thread_id='previous'
+        with self.assertRaisesRegex(ValueError,'确认 Codex'):
+            workspace(dict(op='ownerMessage',threadId='previous',revision=1,text='draft',
+                           enable=True,requestKey='chat-test-01'),self.store,self.session,self.agents,None)
+        self.assertFalse(self.store.read()['secretary']['enabled'])
+        sent=self.owner(threadId='previous')
+        self.account.side_effect=RuntimeError('offline')
+        self.assertEqual(lookup()['id'],sent['id'])
+        self.assertEqual(lookup()['state'],'queued')
+        self.assertEqual(self.account.call_count,1)
+        self.assertEqual(self.session.snapshot()['counts'],{'pending':1})
+
+    @patch('sessions.codex.codex_command')
+    def test_changed_account_during_first_queue_and_after_restart_is_blocked(self, command):
+        first=self.owner()
+        self.account.return_value='apiKey'
+        with self.assertRaisesRegex(ValueError,'连接方式已变化'):
+            self.owner(revision=2, enable=False, connection='chatgpt', requestKey='another-tab')
+        restarted=codex.CodexSession(self.store,self.directory)
+        with restarted.db() as db:
+            job=codex.turn_control.next_job(db)
+        self.assertEqual(job['id'],first['id'])
+        self.assertEqual(restarted.meta('connection:'+job['id']),'chatgpt')
+        with patch.object(restarted,'prepare_thread'), patch.object(restarted,'rpc') as rpc:
+            rpc.return_value={'account':{'type':'apiKey'}}
+            with self.assertRaisesRegex(ValueError,'连接方式已变化'):
+                restarted.process_job(job,restarted.settings())
+            rpc.assert_called_once_with('account/read',{'refreshToken':False},timeout=10)
+        self.assertTrue(restarted.snapshot()['reviewConnection'])
+        self.assertIsNone(restarted.snapshot()['jobs'][0]['turn_id'])
+
     def test_local_page_only_and_sanitized_status(self):
         port=self.server.server_port
         headers={'Content-Type':'application/json','X-Event-Config':'1',

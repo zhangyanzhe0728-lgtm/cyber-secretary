@@ -1,4 +1,5 @@
 """工作台本人首次使用 Codex。只检查接入和登录，不创建会话或投递事件。"""
+from contextlib import contextmanager
 import queue
 import secrets
 import threading
@@ -37,9 +38,22 @@ def _open(url):
     return webbrowser.open(url, new=2)
 
 
+def verify_mode(mode, expected):
+    if mode not in READY:
+        raise ValueError('请先登录 Codex，再确认发送')
+    if mode != expected:
+        raise ValueError('Codex 连接方式已变化，未向模型发送。请核对连接方式后重新发送。')
+
+
+class CancellationUnknown(Exception):
+    pass
+
+
 class FirstUse:
-    def __init__(self, session):
-        self.session = session
+    def __init__(self, client):
+        self.client = client
+        self.client.login_completed = self.completed
+        self.connection = threading.Lock()
         self.lock = threading.Lock()
         self.worker = None
         self.cancel = threading.Event()
@@ -47,10 +61,23 @@ class FirstUse:
         self.results = None
         self.state = {'phase': 'idle', 'attempt': ''}
 
+    @contextmanager
+    def _probe(self, *, wait=True):
+        # 原生进程会缓存账号。每次单独探测并关闭，不能断开工作会话或取走它的通知。
+        if not self.connection.acquire(blocking=wait):
+            raise ValueError('正在检测 Codex')
+        try:
+            try:
+                yield
+            finally:
+                self.client.disconnect()
+        finally:
+            self.connection.release()
+
     def _account(self):
-        self.session.connect(timeout=15)
-        provider = self.session.config.read()['secretary']['modelProvider']
-        result = self.session.rpc('account/read', {'refreshToken': False}, timeout=10)
+        self.client.connect(timeout=15)
+        provider = self.client.config.read()['secretary']['modelProvider']
+        result = self.client.rpc('account/read', {'refreshToken': False}, timeout=10)
         return account_mode(result, provider)
 
     def require_ready(self, expected):
@@ -59,13 +86,11 @@ class FirstUse:
             if self.worker:
                 raise ValueError('正在准备 Codex，请完成设置后再发送')
         try:
-            mode = self._account()
+            with self._probe(wait=False):
+                mode = self._account()
         except Exception:
             raise ValueError('无法核实 Codex 登录状态，请重新检测') from None
-        if mode not in READY:
-            raise ValueError('请先登录 Codex，再确认发送')
-        if expected and mode != expected:
-            raise ValueError('Codex 连接方式已变化，请重新核对后发送')
+        verify_mode(mode, expected)
 
     def handle(self, data):
         action = data.get('action')
@@ -75,7 +100,7 @@ class FirstUse:
         elif action not in ('login', 'install', 'cancel', 'reopen') or set(data) != {'action', 'attempt'}:
             raise ValueError('不支持的接入操作')
         with self.lock:
-            if self.session.stopping.is_set():
+            if self.client.stopping.is_set():
                 raise ValueError('服务正在停止')
             if action == 'status' or data.get('attempt', self.state['attempt']) != self.state['attempt']:
                 return self.state.copy()
@@ -94,14 +119,16 @@ class FirstUse:
                 raise ValueError('请先重新检测 Codex')
             self.cancel.clear()
             self.reopen.clear()
-            self.state = {'phase': 'checking', 'attempt': secrets.token_hex(12)}
+            # 两页先后检测出相同的空闲状态时，另一页之前拿到的按钮依旧有效。
+            attempt = self.state['attempt'] if action == 'check' else ''
+            self.state = {'phase': 'checking', 'attempt': attempt or secrets.token_hex(12)}
             self.worker = threading.Thread(target=self._run, args=(action,), daemon=True)
             self.worker.start()
             return self.state.copy()
 
     def _update(self, **changes):
         with self.lock:
-            if self.cancel.is_set() or self.session.stopping.is_set():
+            if self.cancel.is_set() or self.client.stopping.is_set():
                 raise InterruptedError()
             if 'phase' in changes:
                 self.state = {'attempt': self.state['attempt']}
@@ -111,56 +138,59 @@ class FirstUse:
         phase = 'checkFailed'
         failure = 'checkFailed'
         try:
-            try:
-                phase = self._account()
-            except distribution.MissingCLI:
-                if not distribution.current_package():
-                    phase = 'unsupported'
-                elif action != 'install':
-                    phase = 'missing'
-                else:
-                    failure = 'installFailed'
-                    self._update(phase='installing', progress=0)
-                    distribution.install(self.cancel, lambda n: self._update(progress=n))
-                    failure = 'checkFailed'
-                    self._update(phase='checking')
+            with self._probe():
+                try:
                     phase = self._account()
-            if phase == 'login' and action in ('install', 'login'):
-                failure = 'loginFailed'
-                phase = self._login()
+                except distribution.MissingCLI:
+                    if not distribution.current_package():
+                        phase = 'unsupported'
+                    elif action != 'install':
+                        phase = 'missing'
+                    else:
+                        failure = 'installFailed'
+                        self._update(phase='installing', progress=0)
+                        distribution.install(self.cancel, lambda n: self._update(progress=n))
+                        failure = 'checkFailed'
+                        self._update(phase='checking')
+                        phase = self._account()
+                if phase == 'login' and action in ('install', 'login'):
+                    failure = 'loginFailed'
+                    phase = self._login()
+        except CancellationUnknown:
+            phase = 'cancelUnknown'
         except Exception:
             # 原生错误可能携带本机路径、授权地址等内容。页面只看对应阶段。
             phase = failure
         finally:
             with self.lock:
-                if self.cancel.is_set():
+                if self.cancel.is_set() and phase != 'cancelUnknown':
                     phase = 'cancelled'
                 self.state = {'phase': phase, 'attempt': self.state['attempt']}
                 self.worker = None
 
     def completed(self, process, params):
         with self.lock:
-            if self.results is not None and process is self.session.process:
+            if self.results is not None and process is self.client.process:
                 self.results.put((params.get('loginId'), params.get('success') is True))
 
     def _login(self):
         self._update(phase='checking')
-        process = self.session.process
+        process = self.client.process
         results = queue.Queue()
         with self.lock:
             self.results = results
         login_id = None
         try:
-            result = self.session.rpc('account/login/start', {'type': 'chatgpt'}, timeout=15)
+            result = self.client.rpc('account/login/start', {'type': 'chatgpt'}, timeout=15)
             login_id = result.get('loginId')
             if not isinstance(login_id, str) or not login_id or result.get('type') != 'chatgpt':
                 return 'loginFailed'
             deadline = time.monotonic() + LOGIN_SECONDS
             self.reopen.set()
             while time.monotonic() < deadline:
-                if process is not self.session.process or process.poll() is not None:
+                if process is not self.client.process or process.poll() is not None:
                     return 'loginFailed'
-                if self.cancel.is_set() or self.session.stopping.is_set():
+                if self.cancel.is_set() or self.client.stopping.is_set():
                     return 'cancelled'
                 if self.reopen.is_set():
                     self.reopen.clear()
@@ -182,11 +212,15 @@ class FirstUse:
         finally:
             with self.lock:
                 self.results = None
-            if login_id and process is self.session.process:
+            if login_id:
                 try:
-                    self.session.rpc('account/login/cancel', {'loginId': login_id}, timeout=3)
+                    if process is not self.client.process:
+                        raise CancellationUnknown()
+                    receipt = self.client.rpc('account/login/cancel', {'loginId': login_id}, timeout=3)
+                    if receipt.get('status') != 'canceled':
+                        raise CancellationUnknown()
                 except Exception:
-                    pass
+                    raise CancellationUnknown() from None
 
     def close(self):
         with self.lock:

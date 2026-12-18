@@ -250,12 +250,18 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
                 if waiting or has_active_automations(doc):
                     raise ValueError('还有已启用的订阅或积压任务，请先在秘书配置中核对并启用秘书')
             if not checked:
+                confirm = not settings['enabled'] or (not secretary.thread_id and not waiting) or secretary.meta('reviewConnection')
+                if confirm and not data.get('connection'):
+                    raise ValueError('请重新检测并确认 Codex 连接方式，再发送')
                 codex.codex_command()
-                if not settings['enabled'] or not secretary.thread_id and not waiting:
+                if data.get('connection'):
                     return None
             if not settings['enabled']:
                 settings['enabled'] = True
                 doc = config.save(doc)
+            if checked:
+                # 在事件投递前保存本机确认方式，崩溃恢复和重新投递也必须核对。事件本身只包含消息。
+                secretary.meta('connection:' + event.id, data['connection'])
         matches, state = journal.route(doc, event, secretary.enqueue)
         return dict(id=event.id, state=state, matches=matches, revision=doc['revision'],
                     enabled=doc['secretary']['enabled'])
@@ -277,6 +283,19 @@ def workspace(data, config, secretary, agents, messenger):
         return inbox_api.handle(config, secretary, data)
     if method == 'setupDecision':
         return config.setup.decide(secretary, data)
+    if method == 'ownerReceipt':
+        # 断线后可能已经退出登录。只核对原标识，绝不调用路由、重新启用或再次投递。
+        key = data.get('requestKey')
+        if set(data) != {'op', 'requestKey'} or not isinstance(key, str) or not re.fullmatch('[a-zA-Z0-9_-]{8,80}', key):
+            raise ValueError('消息标识无效')
+        now = datetime.now(timezone.utc)
+        event = adapters.make_event(CHAT_SOURCE, OWNER_MESSAGE, key, now.isoformat(), now, {})
+        with journal.lock, journal.db() as db:
+            row = db.execute('SELECT state FROM inbox WHERE id=? AND source=? AND type=?',
+                             (event.id, event.sourceId, event.type)).fetchone()
+            doc = config.read()
+        return dict(id=event.id, state=row['state'] if row else 'unknown', revision=doc['revision'],
+                    enabled=doc['secretary']['enabled'])
     if method in ('ownerMessage','steerTurn'):
         return owner_message(data, config, secretary)
     if method == 'manualRequest':

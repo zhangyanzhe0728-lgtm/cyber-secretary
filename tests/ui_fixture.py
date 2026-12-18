@@ -7,7 +7,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from main import main
-from sessions.codex import CodexSession
+from sessions.codex import CodexConnection, CodexSession
 from vendor import codex as distribution
 
 
@@ -35,7 +35,7 @@ class LocalLogin:
         self.opens += 1
         if self.logins == 2 and self.opens == 2:
             self.logged_in = True
-            self.session.first_use.completed(self.session.process, {'loginId':'test-2','success':True})
+            self.session.login_completed(self.session.process, {'loginId':'test-2','success':True})
         return True
 
 
@@ -104,7 +104,7 @@ def respond(session, method, params, timeout=None):
         local_login.opens = 0
         return dict(type='chatgpt',loginId=f'test-{local_login.logins}',authUrl='https://auth.openai.com/example')
     if method == 'account/login/cancel':
-        return {}
+        return {'status':'canceled'}
     if method=='turn/steer':
         assert params['threadId']==session.thread_id and params['expectedTurnId']==session.turn_id
         assert '只保留三点' in params['input'][0]['text']
@@ -170,7 +170,7 @@ if __name__ == '__main__':
           patch.object(distribution, 'install', local_login.install),
           patch('sessions.first_use.webbrowser.open',local_login.open),
           patch.object(CodexSession, 'prepare_thread', prepare),
-          patch.object(CodexSession, 'connect', connect),
+          patch.object(CodexConnection, 'connect', connect),
           patch.object(CodexSession, 'send', approve),
-          patch.object(CodexSession, 'rpc', respond)):
+          patch.object(CodexConnection, 'rpc', respond)):
         main()

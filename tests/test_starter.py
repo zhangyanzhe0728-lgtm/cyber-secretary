@@ -139,6 +139,8 @@ class WorkspaceCase(unittest.TestCase):
     def owner(self, **values):
         data = dict(op='ownerMessage', text='帮我整理一下', requestKey='chat-test-01',
                     threadId=None, revision=1, enable=True)
+        if values.get('enable',True):
+            data['connection']='chatgpt'
         return workspace({**data, **values}, self.store, self.session, self.agents, None)
 
     def running(self, ident):
@@ -218,7 +220,7 @@ class WorkspaceTests(WorkspaceCase):
         headers = {'Content-Type':'application/json', 'X-Event-Config':'1',
                    'Origin':f'http://127.0.0.1:{port}', 'Sec-Fetch-Site':'same-origin'}
         data = dict(op='ownerMessage', text='只回到本页', threadId=None, revision=1,
-                    requestKey='origin-test', enable=True)
+                    requestKey='origin-test', enable=True, connection='chatgpt')
         for patch_headers in ({'Authorization':'Bearer mock'}, {'Origin':'http://elsewhere.invalid'},
                               {'Sec-Fetch-Site':'cross-site'}, {'Sec-Fetch-Site':''}, {}):
             client = HTTPConnection('127.0.0.1', port, timeout=4)

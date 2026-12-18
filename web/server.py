@@ -159,7 +159,7 @@ def make_server(config, runtime, port=8876, secretary=None, agents=None, agent_t
                 if not isinstance(document, dict):
                     raise ValueError('请求正文必须为对象')
                 if (path in ('/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond') or (path == '/api/workspace'
-                        and document.get('op') in ('inbox', 'ownerMessage', 'steerTurn', 'setupDecision', 'confirmTask', 'reopenTask'))):
+                        and document.get('op') in ('inbox', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'confirmTask', 'reopenTask'))):
                     if (self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')
                             or self.headers.get('Sec-Fetch-Site') != 'same-origin'):
                         raise PermissionError('仅允许从本机工作台提交')

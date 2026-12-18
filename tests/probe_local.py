@@ -82,6 +82,8 @@ def submit(server, cfg, session, sequence, **overrides):
     data.update(overrides)
     if data['op']=='steerTurn':
         data.pop('enable')
+    elif data['enable']:
+        data['connection']='provider'
     client = HTTPConnection('127.0.0.1', port, timeout=18)
     try:
         client.request('POST', '/api/workspace', json.dumps(data),
