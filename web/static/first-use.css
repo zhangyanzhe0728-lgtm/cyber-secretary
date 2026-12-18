@@ -1,0 +1,58 @@
+/* 首次设置不另开页面。需要处理业务、异常或审批时始终保留原工作台入口。 */
+#first-flag{display:none;margin-left:auto;align-items:center;gap:7px;font-size:12px;color:#526c63;white-space:nowrap}
+#first-flag::before{content:"";width:7px;height:7px;background:currentColor;border-radius:50%}
+main:has(.first-screen:not([hidden])) .topline #connection:not(.error):not(.pending){display:none}
+main:has(.first-screen:not([hidden])) #connection:not(.error):not(.pending)+#first-flag{display:inline-flex}
+.first-screen:not(:has(#inbox.attention,#timeline[hidden],#manual-request:not([hidden])))>:is(.heading,#activity-bar){display:none}
+.first-screen #timeline.empty-chat{min-height:calc(100dvh - 148px)}
+.first-screen #chat-dock{max-width:680px}
+.first-screen #start-setup{display:none}
+#first-label{display:block;font-size:12px;color:#526c63;font-weight:500;margin:0 0 4px}
+#owner-form.first-form{padding:19px 21px;border-color:var(--edge)}
+#owner-form.first-form:focus-within{border-color:#81b499}
+.first-form .compose-controls{padding-top:16px;border-top:1px solid var(--edge);gap:14px}
+.first-form #owner-text{margin-bottom:9px}
+#first-account{flex:1;display:flex;align-items:flex-start;gap:11px;min-width:0;color:var(--ink)}
+#first-account:has(#first-note:empty){align-items:center}
+#first-account strong{font-size:14px;font-weight:600}
+#first-note,#first-foot{font-size:12px;line-height:1.65;color:#526c63}
+#first-note{margin:2px 0 0}
+#first-note:empty{display:none}
+.first-icon{display:grid;place-items:center;width:36px;height:36px;border-radius:11px;background:var(--first-tint,#dceee4);color:var(--leaf);flex:none}
+.first-icon svg{width:20px;height:20px}
+#first-account.first-error strong,.first-error .first-icon{color:#a04416}
+.first-error .first-icon{background:#fff0e3}
+#first-actions,#first-foot{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#first-foot{justify-content:space-between;min-height:38px;padding:9px 4px 0}
+#first-help{flex:1}
+#first-action,.first-form #owner-send{border-radius:10px;border:none;min-height:42px;padding:10px 17px;font-size:14px;font-weight:600}
+#first-foot button,#first-alt{background:transparent;border:0;color:var(--leaf);padding:6px 4px;font-size:13px}
+#first-foot button:hover,#first-alt:hover{text-decoration:underline}
+#first-progress{display:block;width:100%;height:6px;margin-top:12px;accent-color:var(--leaf)}
+@media(max-width:680px){
+  #owner-form.first-form{padding:15px}
+  .first-form .compose-controls{flex-direction:column;align-items:stretch}
+  .first-form .send-options,#first-actions{align-self:stretch;flex-wrap:wrap}
+  .first-form #owner-send,#first-action{flex:1;justify-content:center;min-height:44px}
+  .first-icon{width:30px;height:30px}
+  .first-screen #start-guide svg{width:64px;height:50px}
+  .first-screen #timeline.empty-chat{min-height:calc(100dvh - 122px)}
+  #first-foot button,#first-alt{min-height:40px}
+}
+@media(prefers-color-scheme:dark){
+  html:has(.first-screen:not([hidden]) #timeline:not([hidden])){background:#101b18}
+  main:has(.first-screen:not([hidden]) #timeline:not([hidden])){
+    --first-panel:#182924;--first-tint:#264637;--first-outline:#588e72;
+    --edge:#354c43;--leaf:#84dab5;--ink:#e1f4e9;--paper:#101b18
+  }
+  main:has(.first-screen:not([hidden]) #timeline:not([hidden])) :is(.topline,#first-flag){color:#adbfb9}
+  main:has(.first-screen:not([hidden]) #timeline:not([hidden])) #menu{background:var(--first-panel);color:var(--ink);border-color:var(--edge)}
+  .first-screen :is(#first-label,#start-caption,#first-note,#first-foot){color:#adbfb9}
+  .first-screen #owner-form.first-form{background:var(--first-panel)}
+  .first-screen #owner-text{color:var(--ink)}
+  .first-screen #owner-text::placeholder{color:#9bb3a8}
+  .first-screen :is(#first-action,#owner-send){background:var(--leaf);color:#102d25;transition:none}
+  .first-screen :is(#first-action,#owner-send):disabled{background:#51816c;color:#d2e7dc}
+  .first-screen #first-account.first-error strong,.first-screen .form-error{color:#ffb380}
+  .first-screen .first-error .first-icon{background:#482b1f;color:#ffb380}
+}

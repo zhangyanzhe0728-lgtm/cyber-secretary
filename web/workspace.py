@@ -16,6 +16,7 @@ from sessions.dispatch import dispatch, mask
 from integrations.dingtalk_images import verified_download
 from configuration import ConfigurationConflict, validate_config, assess_sample, missing_tools
 from sessions import codex, turn_control
+from sessions.first_use import READY
 
 
 def records(directory, data):
@@ -190,7 +191,9 @@ def owner_message(data, config, secretary):
     if steering:
         if set(data) != base | {'jobId','turnId'}:
             raise ValueError('引导只接受当前目标和消息正文')
-    elif set(data)-{'priority'} != base | {'enable'} or type(data.get('priority',False)) is not bool:
+    elif (set(data)-{'priority', 'connection'} != base | {'enable'}
+          or type(data.get('priority',False)) is not bool
+          or 'connection' in data and data['connection'] not in READY):
         raise ValueError('对话请求字段无效，请重新加载页面')
     key, text = data['requestKey'], data['text']
     if not isinstance(key, str) or not re.fullmatch('[a-zA-Z0-9_-]{8,80}', key):
@@ -206,6 +209,15 @@ def owner_message(data, config, secretary):
     event = adapters.make_event(CHAT_SOURCE, OWNER_MESSAGE, key, now.isoformat(), now, content)
     if steering:
         return turn_control.steer(secretary, config, event.id, dict(data,text=content['text']))
+    receipt = _enqueue_owner(data, config, secretary, event, checked=False)
+    if receipt is not None:
+        return receipt
+    # 原生登录检查可能等待进程。放开全部写锁，随后复核原版本、会话、积压与去重。
+    secretary.first_use.require_ready(data.get('connection'))
+    return _enqueue_owner(data, config, secretary, event, checked=True)
+
+
+def _enqueue_owner(data, config, secretary, event, *, checked):
     journal = config.journal
     # 与正常投递保持相同加锁顺序。在核对目标与入队之间，禁止归档或切换配置。
     with journal.lock, secretary.lock, config.lock:
@@ -237,7 +249,10 @@ def owner_message(data, config, secretary):
                     raise ValueError('秘书已停用，请先确认启用')
                 if waiting or has_active_automations(doc):
                     raise ValueError('还有已启用的订阅或积压任务，请先在秘书配置中核对并启用秘书')
-            codex.codex_command()
+            if not checked:
+                codex.codex_command()
+                if not settings['enabled'] or not secretary.thread_id and not waiting:
+                    return None
             if not settings['enabled']:
                 settings['enabled'] = True
                 doc = config.save(doc)

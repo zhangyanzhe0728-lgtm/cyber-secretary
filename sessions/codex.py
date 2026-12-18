@@ -12,10 +12,13 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 
 from . import turn_control
+from .first_use import FirstUse
+from vendor import codex as distribution
 from .tools import EVENT_INSTRUCTIONS, default_mcp_servers, mcp_config, validate_mcp_servers
 
 from .config import CONFIG_FIELDS, session_defaults, validate_session_settings
@@ -69,24 +72,45 @@ def validate_settings(settings):
     validate_mcp_servers(settings['mcpServers'])
 
 
-def codex_command():
-    args = ['app-server', '--stdio']
+def _codex_executable():
     if os.name == 'nt':
-        # 独立 app-server 使用 Windows MXC 后端，避免依赖桌面应用的 provisioning 通道。
-        # 具体文件与网络权限仍由会话的 sandbox/approval 配置约束。
-        args.extend(['-c', 'features.prefer_mxc=true'])
         executable = shutil.which('codex.exe')
         if executable:
-            return [executable, *args]
-        # npm 的 Windows shim 不能直接作为 Popen 可执行文件，使用同包提供的原生程序。
-        npm = Path(os.environ.get('APPDATA', '')) / 'npm/node_modules/@openai/codex'
-        candidates = list(npm.glob('node_modules/@openai/codex-*/vendor/*/bin/codex.exe'))
-        if len(candidates) == 1:
-            return [str(candidates[0]), *args]
-    executable = shutil.which('codex')
-    if executable and not executable.endswith(('.cmd', '.ps1', '.bat')):
-        return [executable, *args]
-    raise RuntimeError('未找到本机 Codex CLI，请先安装并登录 Codex')
+            return executable
+        # npm 的 shim 不能直接作为 Popen 可执行文件。只使用同包提供的原生程序。
+        shim = shutil.which('codex.cmd')
+        prefixes = [Path(shim).parent] if shim else []
+        if os.environ.get('APPDATA'):
+            prefixes.append(Path(os.environ['APPDATA']) / 'npm')
+        for prefix in prefixes:
+            npm = prefix / 'node_modules/@openai/codex'
+            for layout in ('bin', 'codex'):
+                candidates = list(npm.glob(f'node_modules/@openai/codex-win32-*/vendor/*/{layout}/codex.exe'))
+                if len(candidates) == 1 and candidates[0].is_file():
+                    return str(candidates[0])
+    else:
+        executable = shutil.which('codex')
+        if executable:
+            return executable
+    # 双击启动的进程可能没有加载 shell 的 PATH。
+    candidates = []
+    if os.name == 'nt' and os.environ.get('LOCALAPPDATA'):
+        candidates.append(Path(os.environ['LOCALAPPDATA']) / 'Programs/OpenAI/Codex/bin/codex.exe')
+    if sys.platform == 'darwin':
+        candidates.extend([Path('/opt/homebrew/bin/codex'), Path('/usr/local/bin/codex'),
+                           Path.home() / '.local/bin/codex', Path.home() / '.npm-global/bin/codex'])
+    return next((str(p) for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
+
+
+def codex_command():
+    executable = _codex_executable() or distribution.installed()
+    if not executable:
+        raise distribution.MissingCLI('未找到本机 Codex CLI，请先安装并登录 Codex')
+    args = ['app-server', '--stdio']
+    if os.name == 'nt':
+        # 独立 app-server 使用 Windows MXC 后端，实际权限仍由会话配置约束。
+        args.extend(['-c', 'features.prefer_mxc=true'])
+    return [executable, *args]
 
 
 class CodexSession:
@@ -117,6 +141,7 @@ class CodexSession:
         self.reader = None
         self.sequence = 0
         self.stopping = threading.Event()
+        self.first_use = FirstUse(self)
         self.wakeup = threading.Event()
         self.requests = {}
         self.thread_id = self.meta('threadId')
@@ -176,8 +201,11 @@ class CodexSession:
         return True
 
     def snapshot(self):
-        start = int(self.meta('historyStart') or 0)
         with self.db() as db:
+            # 出队可能发生在两条 SELECT 之间。一次刷新不能把同一任务同时算作排队和执行中。
+            db.execute('BEGIN')
+            boundary = db.execute("SELECT value FROM meta WHERE key='historyStart'").fetchone()
+            start = int(boundary['value'] or 0) if boundary else 0
             counts = {row['status']: row['n'] for row in db.execute('SELECT status,count(*) n FROM jobs WHERE rowid>=? GROUP BY status', (start,))}
             jobs = [dict(row) for row in db.execute('SELECT id,status,answer,error,turn_id,created_at FROM jobs WHERE rowid>=? ORDER BY rowid DESC LIMIT 20', (start,))]
             archives = [dict(row) for row in db.execute('SELECT * FROM archives ORDER BY archived_at DESC')]
@@ -302,7 +330,9 @@ class CodexSession:
                     message = json.loads(line)
                 except ValueError:
                     continue
-                if 'method' in message:
+                if message.get('method') == 'account/login/completed':
+                    self.first_use.completed(process, message.get('params') or {})
+                elif 'method' in message:
                     if 'id' in message:
                         with self.lock:
                             if process is not self.process:
@@ -332,7 +362,7 @@ class CodexSession:
             self.notifications.put({'method': 'connection/closed', 'params': {}})
             self.wakeup.set()
 
-    def connect(self):
+    def connect(self, timeout=60):
         with self.connect_lock:
             if self.stopping.is_set():
                 raise RuntimeError('服务正在停止')
@@ -350,7 +380,7 @@ class CodexSession:
             self.reader.start()
             try:
                 self.rpc('initialize', {'clientInfo': {'name': 'cyber_secretary', 'version': '1.0.0'},
-                                        'capabilities': {'experimentalApi': True}})
+                                        'capabilities': {'experimentalApi': True}}, timeout=timeout)
                 self.send({'method': 'initialized', 'params': {}})
             except Exception:
                 self.process.terminate()
@@ -813,6 +843,7 @@ class CodexSession:
 
     def close(self):
         self.stopping.set()
+        self.first_use.close()
         self.wakeup.set()
         if self.turn_id:
             try:

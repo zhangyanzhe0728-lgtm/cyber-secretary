@@ -43,9 +43,11 @@
 
 ### 运行秘书的 Codex CLI
 
-[秘书能力说明](CAPABILITIES.md#需要时再接入) 提供官方安装和登录入口。
+[首次会话](README.md#发出第一条消息)可自动检测本机程序。工作台会优先使用现有 CLI，再查项目内的 `.local/codex/`。项目内安装不会注册全局命令。用 `python -B -X utf8 guide.py doctor` 检查工作台能否找到程序。只有在使用系统安装时才需要核对终端 PATH。
 
-用运行工作台的同一系统账号检查 `codex --version`、`codex app-server --help` 和 `guide.py doctor`。若缺少 CLI，在用户同意安装后，通过其信任的软件源安装含原生程序的 Codex CLI。例如 Windows 已有 Node.js 和 npm 时可用 `npm.cmd install -g @openai/codex`，macOS 已有 npm 时可使用 `npm install -g @openai/codex`。重新打开终端，确认与启动服务使用相同的环境。安装与模型使用分开授权。由用户本人完成 `codex login`，不要让用户把登录码发给你。仅识别到命令行包装器但 `codexFound=false` 时，请核对原生程序与 PATH，参见 [codex_command](sessions/codex.py)。
+**手动安装**　按 [官方说明](https://learn.chatgpt.com/docs/codex/cli) 操作。已有 npm 时，Windows 可用 `npm.cmd install -g @openai/codex`，macOS 可用 `npm install -g @openai/codex`。重开终端，用同一系统账号检查 `codex --version` 和 `codex app-server --help`。由本人完成工作台授权或 `codex login`，不要让用户把登录码发给你。若 PATH 发生变化，重启工作台再检测。
+
+更新[一键安装版本](vendor/codex.py)时，逐平台核对上游 npm 包的版本、`dist.integrity`、字节数和解包布局。同步[第三方说明](THIRD_PARTY.md)，用新版本验证 `account/read`、登录取消、首次对话和会话锁。
 
 可用 `python -B -X utf8 tests/probe_local.py` 检查 CLI 和本地 MCP 子进程。该脚本用临时 CODEX_HOME 与本机模拟响应验证协议，不使用真实业务数据。若宿主环境拦截子进程，先核对系统限制，不通过给秘书开放完全访问来解决安装问题。
 

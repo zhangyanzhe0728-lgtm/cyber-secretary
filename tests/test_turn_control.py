@@ -1,5 +1,6 @@
 """本人消息优先级、原生轮次边界和引导回执。"""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
 from threading import Event
@@ -34,6 +35,36 @@ class TurnControl(WorkspaceCase):
 
     def steer(self, **changes):
         return workspace(self.params|changes,self.store,self.session,self.agents,None)
+
+    def test_one_job_cannot_be_both_pending_and_current_in_status(self):
+        # 在统计与查询原生轮次之间完成一次出队。读写并发时仍应看到同一份快照。
+        connect = self.session.db
+        with connect() as db:
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute("UPDATE jobs SET status='pending',turn_id=NULL WHERE id=?", (self.job,))
+        self.session.turn_id = None
+        started = []
+        def dequeue(sql):
+            if not started and sql.startswith('SELECT id,status,answer'):
+                with connect() as other:
+                    other.execute("UPDATE jobs SET status='running',turn_id='turn-1' WHERE id=?", (self.job,))
+                self.session.turn_id = 'turn-1'
+                started.append(True)
+
+        @contextmanager
+        def observed():
+            with connect() as db:
+                db.set_trace_callback(dequeue)
+                yield db
+        with patch.object(self.session,'db',observed):
+            before = self.session.snapshot()
+        self.assertTrue(started)
+        self.assertEqual(before['counts'],{'pending':1})
+        self.assertIsNone(before['activeTurn'])
+        self.assertEqual(before['jobs'][0]['status'],'pending')
+        after = self.session.snapshot()
+        self.assertEqual(after['counts'],{'running':1})
+        self.assertEqual(after['activeTurn']['jobId'],self.job)
 
     def enqueue(self, key, **changes):
         return self.owner(requestKey=key,threadId='current-thread',revision=self.params['revision'],

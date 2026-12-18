@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"></head>
+<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"><link rel="stylesheet" href="/first-use.css"></head>
 <body>
 <aside id="sidebar">
 <div class="brand"><span class="brand-mark">S</span><div>赛博秘书</div></div>
@@ -9,7 +9,7 @@
 <nav aria-label="配置"><button data-view="subscriptions"><span class="nav-icon">⇢</span>事件订阅<span class="nav-count" id="subscription-count">0</span></button><button data-view="sources"><span class="nav-icon">◈</span>事件源<span class="nav-count" id="source-count">0</span></button><button data-view="event-types"><span class="nav-icon">◇</span>事件类型<span class="nav-count" id="event-type-count">0</span></button><button data-view="tools"><span class="nav-icon">⚒</span>工具与授权</button><button data-view="secretary"><span class="nav-icon">⚙</span>秘书配置</button></nav>
 <button class="history-link" id="history-link">◷　配置历史</button></aside>
 <main>
-<div class="topline"><button id="menu" aria-label="切换导航" aria-controls="sidebar">☰</button><span>工作空间 <span class="divider">/</span> <span id="breadcrumb">秘书会话</span></span><span id="draft" hidden></span><span class="connection" id="connection">正在连接</span></div>
+<div class="topline"><button id="menu" aria-label="切换导航" aria-controls="sidebar">☰</button><span>工作空间 <span class="divider">/</span> <span id="breadcrumb">秘书会话</span></span><span id="draft" hidden></span><span class="connection" id="connection">正在连接</span><span id="first-flag"></span></div>
 <section id="view-inbox" hidden>
 <div class="heading"><div class="line"><h1>站内信</h1><span id="mail-summary" class="muted"></span></div>
 <div class="line"><button data-op="mailNotifications">系统通知</button><button data-op="mailRules">回执订阅</button><button data-op="mailRefresh">刷新</button></div></div>
@@ -60,27 +60,47 @@
 <div id="secretary-jobs"></div>
 </div>
 <section id="start-guide" hidden aria-labelledby="start-title">
-<svg aria-hidden="true" width="58" height="52" viewBox="0 0 58 52" fill="none" stroke-linecap="round" stroke-linejoin="round">
-<path d="M23 15h22a9 9 0 0 1 9 9v9a9 9 0 0 1-7 9l1 7-11-7H23a9 9 0 0 1-9-9v-9a9 9 0 0 1 9-9Z" fill="#dcead9" stroke="#94b89e" stroke-width="1.6"/>
-<path d="M13 4h20a10 10 0 0 1 10 10v8a10 10 0 0 1-10 10H20L8 40l2-9a10 10 0 0 1-7-9v-8A10 10 0 0 1 13 4Z" fill="#fff" stroke="currentColor" stroke-width="2.2"/>
-<g fill="currentColor"><circle cx="15" cy="18" r="2"/><circle cx="23" cy="18" r="2"/><circle cx="31" cy="18" r="2"/></g>
+<svg aria-hidden="true" width="84" height="68" viewBox="0 0 90 73" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<path d="M46 29h21c8 0 13 5 13 13v6c0 5-3 9-8 11l1 9-12-8H46c-7 0-13-5-13-12v-6c0-8 6-13 13-13Z" fill="var(--first-tint,#dceee4)" stroke="var(--first-outline,#a3c9b0)" stroke-width="2.5"/>
+<path d="M23 10h25c9 0 15 7 15 15v7c0 9-6 15-15 15H31L17 57l2-11C12 44 8 39 8 32v-7c0-8 6-15 15-15Z" fill="var(--first-panel,#fff)" stroke="currentColor" stroke-width="3.2"/>
+<g fill="currentColor"><circle cx="25" cy="29" r="2.6"/><circle cx="35" cy="29" r="2.6"/><circle cx="45" cy="29" r="2.6"/></g>
+<path d="M74 2c.9 7 2.7 9 9 10-6.3 1-8.1 3-9 10-1-7-3-9-9-10 6-1 8-3 9-10Z" fill="#dbb554"/>
 </svg>
 <h2 id="start-title">有什么可以帮你？</h2>
-<p>可以直接提问，也可以描述一个自动任务。我会先问清需求，试配后交给你确认。</p>
+<p id="start-caption">说说你想做的事，我会和你一起理清需求。</p>
 </section>
 <div id="chat-dock">
 <form id="owner-form" aria-label="给秘书发消息">
 <div id="owner-target" hidden></div>
+<label for="owner-text" id="first-label" hidden>第一条消息</label>
 <textarea id="owner-text" aria-label="给秘书的消息" rows="2" maxlength="8000" placeholder="给秘书发消息…" required></textarea>
 <div class="compose-controls">
+<div id="first-account" hidden>
+<span class="first-icon" aria-hidden="true">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.9">
+<path data-icon="download" d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/>
+<path data-icon="done" d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Zm-13 0 3 3 5-6"/>
+<path data-icon="alert" d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v6m0 3v.4"/>
+<path data-icon="login" d="M9 5H5q-2 0-2 2v12q0 2 2 2h12q2 0 2-2v-4M10 14 21 3m-7 0h7v7"/>
+<path data-icon="clock" d="M21 12a9 9 0 1 1-9-9m0 4v5l4 2"/>
+</svg>
+</span>
+<div aria-live="polite"><strong id="first-heading"></strong><p id="first-note"></p></div>
+</div>
 <span id="owner-hint">Enter 发送，Shift + Enter 换行</span>
+<div id="first-actions" hidden>
+<button type="button" class="primary" id="first-action"></button>
+<button type="button" class="quiet" id="first-alt" hidden></button>
+</div>
 <div class="send-options">
 <button type="button" id="owner-steer" hidden title="立即把这段话补充给正在处理的任务，不另开任务">补充当前任务</button>
 <button type="button" id="owner-priority" hidden title="另开任务，等当前任务结束后优先于普通消息处理。多条优先消息按发送顺序处理">优先排队</button>
 <button type="submit" class="primary" id="owner-send" disabled><span>发送</span><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 17V3m-6 6 6-6 6 6"/></svg></button>
 </div>
 </div>
+<progress id="first-progress" max="100" hidden aria-label="Codex 下载进度"></progress>
 </form>
+<div id="first-foot" hidden><span id="first-help"></span><button class="quiet" type="button" id="first-later">稍后设置</button></div>
 <div class="form-error" role="alert" id="owner-error" hidden></div>
 <div id="start-setup" hidden><button type="button" class="quiet" data-op="startSource">手动添加事件源 →</button></div>
 </div>
@@ -231,4 +251,4 @@
 <dialog id="wizard" aria-labelledby="wizard-title"></dialog>
 <div id="toast" role="status" hidden></div><script src="/connectors.js"></script><script src="/app.js"></script><script src="/runtime.js"></script><script src="/session-settings.js"></script><script src="/reports.js"></script><script src="/secretary.js"></script><script src="/tools.js"></script>
 <script src="/workspace.js"></script><script src="/business.js"></script><script src="/activity.js"></script>
-<script src="/setup.js"></script><script src="/inbox.js"></script></body></html>
+<script src="/first-use.js"></script><script src="/setup.js"></script><script src="/inbox.js"></script></body></html>

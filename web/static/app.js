@@ -30,7 +30,7 @@ function renderConnection(){
   const pending=status.appliedRevision!==config.revision;
   const failed=Object.values(status.sources).some(source=>source.state==='error');
   $('#connection').textContent=status.appliedRevision>config.revision?'配置有更新 · 请刷新页面':pending?'配置已保存 · 事件接收待应用':failed?'事件接收配置已应用 · 接收异常':'事件接收配置已应用';
-  $('#connection').className='connection'+(failed?' error':'');
+  $('#connection').className='connection'+(failed?' error':'')+(pending?' pending':'');
 }
 function renderDingTalkSettings(){
   document.querySelectorAll('[data-reconnect-seconds]').forEach(element=>element.textContent=config.dingtalk.global.reconnectSeconds);

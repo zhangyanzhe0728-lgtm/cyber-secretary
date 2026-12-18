@@ -8,6 +8,47 @@ from urllib.request import Request, build_opener, ProxyHandler
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from main import main
 from sessions.codex import CodexSession
+from vendor import codex as distribution
+
+
+class LocalLogin:
+    """只模拟本机 CLI、下载和浏览器回调。接入状态、接口和工作台使用正式实现。"""
+    installed = False
+    logged_in = False
+    installs = 0
+    logins = 0
+    opens = 0
+    session = None
+
+    def install(self, cancel, progress):
+        self.installs += 1
+        progress(46)
+        if self.installs == 1:
+            cancel.wait(10)
+            raise InterruptedError()
+        if self.installs == 2:
+            raise OSError('模拟中断')
+        self.installed = True
+
+    def open(self, url, new):
+        assert url == 'https://auth.openai.com/example' and new == 2
+        self.opens += 1
+        if self.logins == 2 and self.opens == 2:
+            self.logged_in = True
+            self.session.first_use.completed(self.session.process, {'loginId':'test-2','success':True})
+        return True
+
+
+local_login = LocalLogin()
+
+
+def connect(session, timeout=60):
+    if not local_login.installed:
+        raise distribution.MissingCLI()
+    local_login.session = session
+    if session.process is None:
+        session.process = Mock()
+        session.process.poll.return_value = None
 
 
 def prepare(session, settings):
@@ -56,6 +97,14 @@ def simulate_setup(session, message):
 
 
 def respond(session, method, params, timeout=None):
+    if method == 'account/read':
+        return dict(account=dict(type='chatgpt') if local_login.logged_in else None, requiresOpenaiAuth=True)
+    if method == 'account/login/start':
+        local_login.logins += 1
+        local_login.opens = 0
+        return dict(type='chatgpt',loginId=f'test-{local_login.logins}',authUrl='https://auth.openai.com/example')
+    if method == 'account/login/cancel':
+        return {}
     if method=='turn/steer':
         assert params['threadId']==session.thread_id and params['expectedTurnId']==session.turn_id
         assert '只保留三点' in params['input'][0]['text']
@@ -117,8 +166,11 @@ if __name__ == '__main__':
     if '--config' not in sys.argv or Path(sys.argv[sys.argv.index('--config') + 1]).exists():
         raise SystemExit('仅允许使用全新的测试配置')
     with (patch('sessions.codex.codex_command', return_value=['mock']),
+          patch.object(distribution, 'current_package', return_value=distribution.PACKAGES['win32','x64']),
+          patch.object(distribution, 'install', local_login.install),
+          patch('sessions.first_use.webbrowser.open',local_login.open),
           patch.object(CodexSession, 'prepare_thread', prepare),
-          patch.object(CodexSession, 'connect', side_effect=AssertionError('禁止连接真实服务')),
+          patch.object(CodexSession, 'connect', connect),
           patch.object(CodexSession, 'send', approve),
           patch.object(CodexSession, 'rpc', respond)):
         main()

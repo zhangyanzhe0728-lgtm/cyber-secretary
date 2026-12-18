@@ -120,6 +120,10 @@ class WorkspaceCase(unittest.TestCase):
         self.directory = Path(temp.name).resolve()
         self.store = ConfigStore(self.directory / 'config.json')
         self.session = CodexSession(self.store, self.directory)
+        # 普通工作台测试不读取真实账号。接入与授权在 test_first_use 单独覆盖。
+        account = patch.object(self.session.first_use, '_account', return_value='chatgpt')
+        self.account = account.start()
+        self.addCleanup(account.stop)
         self.agents = AgentTasks(self.store, self.directory)
         self.agents.secretary = self.session
         self.runtime = EventRuntime(self.store, self.session.enqueue)
