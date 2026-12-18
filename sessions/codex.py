@@ -1,7 +1,7 @@
 """共享 Codex 会话：持久化待办，串行提交事件，通过 app-server 继续上下文。"""
 
 from copy import deepcopy
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
@@ -10,13 +10,14 @@ from pathlib import Path
 import queue
 import secrets
 import shutil
-import sqlite3
 import subprocess
 import sys
 import threading
 import time
 
 from . import turn_control
+from .agent_cli import AgentCLI
+from .log import SessionLog
 from .first_use import FirstUse, account_mode, verify_mode, needs_confirmation
 from vendor import codex as distribution
 from .tools import EVENT_INSTRUCTIONS, default_mcp_servers, mcp_config, validate_mcp_servers
@@ -130,6 +131,24 @@ def _launch(command):
                    text=True, encoding='utf-8', bufsize=1,
                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     return subprocess.Popen(command, **options)
+
+
+class CodexCLI(AgentCLI):
+    key = 'codex'
+    label = 'Codex'
+    installer = distribution
+    install_url = 'https://developers.openai.com/codex/cli/'
+    text_only = False
+
+    def installed(self):
+        try:
+            codex_command()
+            return True
+        except RuntimeError:
+            return False
+
+    def open_session(self, config, directory):
+        return CodexSession(config, directory)
 
 
 class CodexConnection:
@@ -288,25 +307,10 @@ class CodexConnection:
         self.active_settings = None
 
 
-class CodexSession(CodexConnection):
+class CodexSession(CodexConnection, SessionLog):
     def __init__(self, config, directory):
         super().__init__(config)
-        self.path = Path(directory) / 'secretary.sqlite3'
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.db() as db:
-            db.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-            db.execute('CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, event TEXT NOT NULL, '
-                       'status TEXT NOT NULL, answer TEXT NOT NULL DEFAULT "", error TEXT NOT NULL DEFAULT "", '
-                       'turn_id TEXT, created_at TEXT NOT NULL)')
-            if 'steps' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
-                db.execute("ALTER TABLE jobs ADD COLUMN steps TEXT NOT NULL DEFAULT '[]'")
-            if 'timeline' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
-                db.execute("ALTER TABLE jobs ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]'")
-            if 'execution_config' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
-                db.execute("ALTER TABLE jobs ADD COLUMN execution_config TEXT")
-            db.execute('CREATE TABLE IF NOT EXISTS archives (thread_id TEXT PRIMARY KEY, archived_at TEXT NOT NULL, replacement_id TEXT NOT NULL)')
-            db.execute('CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status)')
-            turn_control.initialize(db)
+        self.initialize_log(directory)
         self.first_use = FirstUse(CodexConnection(config, self.stopping))
         self.thread_id = self.meta('threadId')
         self.agent_bridge = {}
@@ -318,23 +322,6 @@ class CodexSession(CodexConnection):
         self.rebuild_request = None
         self.rebuild_state = {'state': 'idle', 'error': ''}
         self.worker = threading.Thread(target=self.run, daemon=True)
-
-    @contextmanager
-    def db(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
-
-    def meta(self, key, value=None):
-        with self.db() as db:
-            if value is not None:
-                db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (key, value))
-            row = db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
-            return row['value'] if row else None
 
     def bind_connection(self, event_id, mode):
         """仅由本人消息入口调用。在工作进程首次收件前，普通和优先队列沿用相同的确认。"""
@@ -441,32 +428,6 @@ class CodexSession(CodexConnection):
                             'overrides': {'features.prefer_mxc': True} if os.name == 'nt' else {},
                             'ephemeral': False, 'serviceName': 'cyber-secretary'}}
 
-    def history(self, before=None, after=None):
-        if before is not None and after is not None:
-            raise ValueError('不能同时向前和向后查询记录')
-        if any(type(value) is not int or value < 1 for value in (before, after) if value is not None):
-            raise ValueError('记录位置无效')
-        clause, values = 'WHERE rowid >= ?', (int(self.meta('historyStart') or 0),)
-        if before is not None:
-            clause += ' AND rowid < ?'
-            values += (before,)
-        if after is not None:
-            clause += ' AND rowid >= ?'
-            values += (after,)
-        order = 'ASC' if after is not None else 'DESC'
-        with self.db() as db:
-            rows = db.execute(f'SELECT rowid AS sequence,* FROM jobs {clause} ORDER BY rowid {order} LIMIT 31', values).fetchall()
-            items = [dict(row) for row in rows[:30]]
-            turn_control.attach_guidance(db, items)
-        for item in items:
-            item.pop('execution_config', None)
-            item['event'] = json.loads(item['event'])
-            item['steps'] = json.loads(item['steps'])
-            item['timeline'] = json.loads(item['timeline'])
-        if after is None:
-            items.reverse()
-        return {'items': items, 'hasMore': len(rows) > 30}
-
     def restore_history_timeline(self):
         # 旧记录只保存了合并正文，从 Codex 的有序公开条目恢复，不能按段落猜测顺序。
         with self.db() as db:
@@ -551,21 +512,25 @@ class CodexSession(CodexConnection):
             self.send({'id': request['id'], 'result': response})
             self.requests.pop(str(request_id), None)
 
-    def interrupt(self, ident):
+    def interrupt(self, ident, expected_turn=None):
         with self.db() as db:
-            if db.execute("UPDATE jobs SET status='stopped' WHERE status='pending' AND id=?", (ident,)).rowcount:
+            if expected_turn is None and db.execute(
+                    "UPDATE jobs SET status='stopped' WHERE status='pending' AND id=?", (ident,)).rowcount:
                 return 'stopped'
             job = db.execute("SELECT turn_id FROM jobs WHERE id=? AND status='running'", (ident,)).fetchone()
-        if not job or not self.turn_id or job[0] != self.turn_id:
+        if (not job or not self.turn_id or job[0] != self.turn_id
+                or expected_turn is not None and job[0] != expected_turn):
             raise ValueError('当前轮次已结束或尚未取得轮次标识，请刷新核对')
         self.rpc('turn/interrupt', dict(threadId=self.thread_id, turnId=job[0]))
         return 'interrupting'
 
-    def resolve_job(self, event_id, action):
+    def resolve_job(self, event_id, action, *, expected=None):
         with self.db() as db:
             job = db.execute('SELECT * FROM jobs WHERE id=?', (event_id,)).fetchone()
         if not job or job['status'] not in ('failed', 'uncertain'):
             raise ValueError('只能处理失败或结果待确认的事件')
+        if expected is not None and expected != (job['status'], job['queue_version']):
+            raise ValueError('消息轮次或结果已变化，请刷新核对')
         if action == 'retry' and job['status'] == 'failed':
             status = 'pending'
         elif action == 'skip':
@@ -582,8 +547,9 @@ class CodexSession(CodexConnection):
             if self.rebuild_state['state'] in ('pending','running'):
                 raise ValueError('会话正在重建，请刷新核对')
             start = int(self.meta('historyStart') or 0)
-            if not db.execute('UPDATE jobs SET status=?,error="" WHERE id=? AND status=? AND rowid>=?',
-                              (status, event_id, job['status'], start)).rowcount:
+            if not db.execute("""UPDATE jobs SET status=?,error='',queue_version=queue_version+?
+                                 WHERE id=? AND status=? AND rowid>=? AND queue_version=?""",
+                              (status, int(action=='retry'), event_id, job['status'], start, job['queue_version'])).rowcount:
                 raise ValueError('该轮次已归档或已处理，请刷新核对')
             if self.state=='error' and not self.turn_id:
                 self.error = ''

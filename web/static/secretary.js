@@ -2,6 +2,7 @@
 let agentRequestsSignature='';
 let secretarySettingsLoaded=false, secretaryRequestSignature='', secretaryLoading=false;
 let secretaryHistoryLoaded=false, secretaryHasOlder=false;
+const refreshQueued=[];
 let secretaryScrollToLatest=true;
 let secretaryThreadId=null,secretaryRebuildState='idle',secretaryRebuildTarget=null;
 const secretaryMessages=new Map();
@@ -39,14 +40,17 @@ function agentFeedback(job,agentName,time){
     (text||openThread||follow?'<div class="report-actions">'+follow+(text?'<button type="button" data-copy-report="'+esc(job.sequence)+'">复制原文</button>':'')+openThread+'</div>':'')+
     '</div></section>';
 }
+function answerText(job){
+  return job.timeline?.filter(part=>part.type==='agentMessage'&&part.text).at(-1)?.text||job.answer||'';
+}
 function conversationRecord(job,stage){
   const event=job.event,data=event.data||{};
   const actor=data.operator||data.sender;
   const sender=actor?.name||actor?.id||'';
-  const conversation=data.conversation?.name||data.conversation?.id||'';
+  const groupName=data.conversation?.name||data.conversation?.id||'';
   const source=config.sources.find(item=>item.id===event.sourceId)?.name||event.sourceId;
   const direct=event.type==='owner.message';
-  const title=direct?'我':[sender,conversation||source].filter(Boolean).join(' · ');
+  const title=direct?'我':[sender,groupName||source].filter(Boolean).join(' · ');
   const text=Array.isArray(data.content)?data.content.filter(item=>item.type==='text').map(item=>item.text).join('\n'):data.text;
   const time=new Date(event.occurredAt||job.created_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
   const reaction=event.type==='dingtalk.message.reaction'?[
@@ -54,8 +58,17 @@ function conversationRecord(job,stage){
     data.reactionName||data.reactionText,'回应 '+(data.sender?.name||data.sender?.id||'原消息'),
     data.reply?('发送后 '+Math.round(data.reply.elapsedSeconds)+' 秒'):''].filter(Boolean).join(' · '):'';
   const incoming=reaction||text||[eventType(event.type)?.name||event.type,data.title||data.schedule,data.slot||data.url,data.state].filter(Boolean).join(' · ');
+  const here=!job.provider||job.provider===conversation.provider;
+  const quote=direct&&!here&&job.status==='completed'&&answerText(job)?
+    '<button class="quiet quote-reply" data-quote="'+esc(job.sequence)+'">引用这条回复</button>':'';
   const redraft=direct&&job.status==='failed'?'<button data-owner-draft="'+esc(job.sequence)+'">填回输入框</button>':'';
-  const actions=['failed','uncertain'].includes(job.status)?'<div class="card-actions">'+redraft+(job.status==='failed'?'<button data-secretary-job="'+esc(job.id)+'" data-job-action="retry">重试</button>':'')+'<button data-secretary-job="'+esc(job.id)+'" data-job-action="skip">已确认，跳过</button></div>':'';
+  const needsReview=['failed','uncertain'].includes(job.status);
+  const resolve=(action,title)=>'<button data-secretary-job="'+esc(job.id)+'" data-job-action="'+action+
+    '" data-job-turn="'+esc(job.turn_id||'')+'" data-job-status="'+esc(job.status)+
+    '" data-job-version="'+esc(job.queue_version||0)+'">'+title+'</button>';
+  const actions=!needsReview?'':!here?
+    '<button class="quiet" data-review-assistant="'+esc(job.provider)+'">切回 '+esc(job.assistantName)+' 处理</button>':
+    '<div class="card-actions">'+redraft+(job.status==='failed'?resolve('retry','重试'):'')+resolve('skip','已确认，跳过')+'</div>';
   const internal=['agent.task.updated','agent.report'].includes(event.type);
   const agentName=config.agentTools?.find(tool=>tool.name===data.tool)?.displayName||data.tool||'Agent';
   const input=direct?
@@ -67,8 +80,8 @@ function conversationRecord(job,stage){
     '<div class="chat-message-meta">我 · 补充当前任务 · '+esc(receipts[g.state]||g.state)+' · '+esc(formatTime(g.createdAt))+'</div>'+
     '<div class="chat-bubble">'+esc(g.text)+'</div></div>').join('');
   const contents=input+guidance+
-    '<div class="chat-message outgoing"><div class="chat-message-meta">'+(internal?'秘书处理':'秘书')+' <span class="badge">'+esc(stage||secretaryStatusNames[job.status]||job.status)+'</span></div>'+
-    conversationTimeline(job)+
+    '<div class="chat-message outgoing"><div class="chat-message-meta">'+(internal?'秘书处理':'秘书')+(job.assistantName?' · '+esc(job.assistantName):'')+' <span class="badge">'+esc(stage||(!here&&job.status==='running'?'后台处理中':secretaryStatusNames[job.status]||job.status))+'</span></div>'+
+    conversationTimeline(job)+quote+
     (job.error?'<p class="form-error">'+esc(job.error)+'</p>':'')+actions+
     (direct?'':'<button class="quiet execution-config-link" data-runtime data-job-id="'+esc(job.id)+'">本次执行配置</button>')+'</div>';
   return contents;
@@ -95,15 +108,16 @@ function renderConversation(prepend=false){
   const panel=document.scrollingElement,oldHeight=panel.scrollHeight,oldTop=panel.scrollTop;
   const visible=!$('#view-secretary-chat').hidden&&!$('#timeline').hidden;
   const followBottom=oldHeight-panel.clientHeight-oldTop<70;
-  const items=[...secretaryMessages.values()].sort((a,b)=>a.sequence-b.sequence);
+  const items=[...secretaryMessages.values()].sort(compareRecord);
   const list=$('#secretary-jobs');
   list.querySelector('.empty')?.remove();
   // 保留未变化的节点，让阅读位置、选中文本及展开的事件详情保持不变。
+  let cursor=list.firstElementChild;
   for(const job of items){
     let row=document.getElementById('secretary-turn-'+job.sequence);
     const stage=job.status==='completed'&&setupReview?.eventId===job.id&&setupReview.state==='ready'
       ?(setupReview.mode==='ask'?'待回答':'待核对'):'';
-    const signature=stage+JSON.stringify(job);
+    const signature=stage+String(job.provider===conversation.provider)+JSON.stringify(job);
     if(!row){row=document.createElement('article');row.id='secretary-turn-'+job.sequence;row.className='chat-turn';}
     if(row.dataset.signature!==signature){
       row.classList.toggle('owner-turn',job.event.type==='owner.message');
@@ -111,10 +125,9 @@ function renderConversation(prepend=false){
       row.innerHTML=conversationRecord(job,stage);row.dataset.signature=signature;
       for(const detail of row.querySelectorAll('details'))detail.open=expanded.has(detail.dataset.detailId);
     }
-    if(!row.parentNode){
-      const next=[...list.children].find(node=>Number(node.dataset.sequence)>job.sequence);
-      row.dataset.sequence=job.sequence;list.insertBefore(row,next||null);
-    }
+    row.dataset.sequence=job.sequence;
+    if(cursor!==row)list.insertBefore(row,cursor);
+    cursor=row.nextElementSibling;
   }
   renderSetupReview();
   const empty=!items.length;
@@ -136,24 +149,58 @@ function renderConversation(prepend=false){
     else if(followBottom&&panel.scrollHeight!==oldHeight)panel.scrollTop=panel.scrollHeight;
   }
 }
+// 各助手使用各自的原生会话与本机游标。仅浏览器合并展示记录。
+const moreHistory=new Map();
+const recordFor=key=>secretaryMessages.get(key)||secretaryMessages.get(Number(key));
+const compareRecord=(a,b)=>a.created_at.localeCompare(b.created_at)||a.localSequence-b.localSequence||
+  String(a.provider).localeCompare(String(b.provider));
 async function loadConversation(older=false){
-  const items=[...secretaryMessages.values()].sort((a,b)=>a.sequence-b.sequence);
-  let path='secretary/history';
-  if(older&&items.length)path+='?before='+items[0].sequence;
-  else if(secretaryHistoryLoaded&&items.length){
-    const active=items.find(item=>['pending','running','failed','uncertain'].includes(item.status)||
-      item.guidance?.some(g=>g.state==='sending'));
-    path+='?after='+(active||items.at(-1)).sequence;
-  }
-  let page=await api(path);
-  if(older||!secretaryHistoryLoaded)secretaryHasOlder=page.hasMore;
-  for(const item of page.items)secretaryMessages.set(item.sequence,item);
-  if(!older&&secretaryHistoryLoaded&&items.length){
-    while(page.hasMore){
-      page=await api('secretary/history?after='+(page.items.at(-1).sequence+1));
-      for(const item of page.items)secretaryMessages.set(item.sequence,item);
+  const selection=conversation.selection,loaded=secretaryHistoryLoaded;
+  const sources=conversation.providers.length?conversation.providers:[conversation];
+  const pages=await Promise.all(sources.map(async provider=>{
+    const id=provider.id||provider.provider;
+    const items=[...secretaryMessages.values()].filter(item=>item.provider===id).sort((a,b)=>a.localSequence-b.localSequence);
+    // 分页已明确指向某个助手，切换期间也能读取它的原有历史。提交仍严格校验选择标识。
+    const params=new URLSearchParams(provider.id?{provider:id}:{selection});
+    const batch=[];
+    function collect(page){
+      for(const item of page.items){
+        const localSequence=item.sequence;
+        const sequence=provider.textOnly?id+':'+localSequence:localSequence;
+        batch.push({...item,localSequence,sequence,provider:id,assistantName:provider.name,textOnly:provider.textOnly});
+      }
     }
+    if(older){
+      if(!moreHistory.get(id)||!items.length)return;
+      params.set('before',items[0].localSequence);
+    }else if(loaded&&items.length){
+      // 尾部增量和未决行分开取，后台某条老消息失败也不会每两秒重读之后全部正文。
+      const watch=items.slice(0,-1).filter(item=>['pending','running','failed','uncertain'].includes(item.status)||
+        item.guidance?.some(g=>g.state==='sending')).map(item=>item.localSequence);
+      for(let i=0;i<watch.length;i+=64){
+        params.set('watch',watch.slice(i,i+64).join(','));
+        collect(await api('secretary/history?'+params));
+      }
+      params.delete('watch');
+      params.set('after',items.at(-1).localSequence);
+    }
+    let page;
+    do{
+      page=await api('secretary/history?'+params);
+      collect(page);
+      if(!params.has('after')||!page.hasMore||!page.items.length)break;
+      params.set('after',page.items.at(-1).sequence+1);
+    }while(true);
+    return {id,batch,hasMore:params.has('after')?moreHistory.get(id):page.hasMore};
+  }));
+  if(selection!==conversation.selection)return;
+  if(!loaded)moreHistory.clear();
+  for(const page of pages){
+    if(!page)continue;
+    moreHistory.set(page.id,page.hasMore);
+    for(const item of page.batch)secretaryMessages.set(item.sequence,item);
   }
+  secretaryHasOlder=[...moreHistory.values()].some(Boolean);
   renderConversation(older);secretaryHistoryLoaded=true;
 }
 const ownerText=$('#owner-text'),ownerSend=$('#owner-send');
@@ -170,22 +217,22 @@ function targetName(turn){
   return turn.preview||[sourceBy(turn.sourceId)?.name,eventType(turn.type)?.name||turn.type].filter(Boolean).join(' · ');
 }
 function updateComposer(){
-  const enable=!config.secretary?.enabled;
-  const busy=ownerTurn||ownerBacklog;
+  const enable=!conversation.textOnly&&!config.secretary?.enabled;
+  const busy=ownerTurn||ownerBacklog||connections.running();
   const connecting=firstUse.sync();
   composerRevision=config.revision;
   const blocked=connecting||sendingOwner||checkingReceipt||setupBusy||questionNeedsSync(setupReview)||
     !secretaryHistoryLoaded||!ownerText.value.trim()||['pending','running'].includes(secretaryRebuildState);
-  const target=$('#owner-target');
-  target.hidden=enable||!ownerTurn;
-  if(!target.hidden)target.textContent=(waitingApproval?'等待确认 · ':'正在处理 · ')+targetName(ownerTurn);
   ownerSteer.hidden=enable||!ownerTurn||waitingApproval||!!questionDraft;
   ownerPriority.hidden=enable||!ownerBacklog;
   ownerSteer.disabled=ownerPriority.disabled=ownerSend.disabled=blocked;
-  $('#owner-receipt').hidden=!(connecting&&pendingSubmission(ownerText.value.trim())?.mode==='queue');
+  $('#owner-receipt').hidden=sendingOwner||pendingSubmission(ownerText.value.trim())?.mode!=='queue';
   $('#owner-receipt').disabled=sendingOwner||checkingReceipt;
-  ownerSend.querySelector('span').textContent=checkingReceipt?'核对中…':sendingOwner?'发送中…':enable?'启用并发送':busy?'排到队尾':'发送';
-  ownerSend.title=enable?'确认启用后发送':busy?'作为新任务，排在所有等待中的消息后（Enter）':'发送（Enter）';
+  const limited=firstUse.limited();
+  ownerSend.formNoValidate=limited;
+  if(limited)ownerSend.disabled=sendingOwner||checkingReceipt||firstUse.busy()||connections.busy();
+  ownerSend.querySelector('span').textContent=limited?'切换助手':checkingReceipt?'核对中…':sendingOwner?'发送中…':enable?'启用并发送':busy?'排到队尾':'发送';
+  ownerSend.title=limited?'选择可用的助手':enable?'确认启用后发送':busy?'作为新任务，排在所有等待中的消息后（Enter）':'发送（Enter）';
   $('#owner-hint').textContent=enable?'发送前需确认启用 Codex':
     busy?(ownerBacklog?ownerBacklog+' 条等待 · 优先消息排在普通消息前，':'')+'Enter 排到队尾':'Enter 发送，Shift + Enter 换行';
 }
@@ -217,13 +264,15 @@ function acceptActivation(sent,payload){
 }
 async function sendOwner(mode,explicit=false,receiptOnly=false){
   if(sendingOwner||checkingReceipt)return;
+  if(!receiptOnly&&firstUse.limited()){connections.openMenu(true);return}
   // 切页和保存配置可能早于轮询。过期的「发送」按钮不能替用户确认「启用并发送」。
   const revision=composerRevision,connection=firstUse.mode();
   updateComposer();
   if(!receiptOnly&&(ownerSend.disabled||revision!==config.revision||connection!==firstUse.mode()))return;
-  const text=ownerText.value.trim(),enable=!config.secretary.enabled;
+  const text=ownerText.value.trim(),enable=!conversation.textOnly&&!config.secretary.enabled;
   const steer=mode==='steer',priority=mode==='priority';
   if(!text||(steer&&ownerSteer.hidden)||(priority&&ownerPriority.hidden))return;
+  if(!receiptOnly&&!connections.verifyDraft())return;
   const old=pendingSubmission(text);
   if(receiptOnly&&old?.mode!=='queue')return;
   if(!receiptOnly&&enable&&!connection)return;
@@ -238,6 +287,7 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
   }
   const retry=old&&old.mode===mode&&!changed;
   const payload={text,threadId:secretaryThreadId,revision:config.revision,requestKey:crypto.randomUUID()};
+  if(conversation.providers.length)payload.selection=conversation.selection;
   if(!retry&&questionDraft&&!receiptOnly){
     if(steer||enable||setupReview?.id!==questionDraft.id||setupReview.state!=='ready'){
       showError('#owner-error',Error('问题已更新，未发送。请先清空选项，再按当前要求回答。'));
@@ -255,6 +305,18 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
   if(!retry)pendingOwner={mode,text,payload,question:questionAtEdit};
   sendingOwner=true;ownerText.readOnly=true;updateComposer();showError('#owner-error',null);
   try{
+    if(retry&&!steer&&!receiptOnly&&['revision','enable','threadId','connection'].some(k=>old.payload[k]!==payload[k])){
+      // 断线可能发生在请求发出之前。先读原凭据，无入队记录才允许按当前页面重试。
+      const prior=await ws('ownerReceipt',{requestKey:old.payload.requestKey});
+      if(!prior.jobStatus&&['unknown','pending','failed'].includes(prior.state)){
+        if(old.payload.answerTo&&(setupReview?.id!==old.payload.answerTo||old.payload.threadId!==payload.threadId))
+          throw Error('原问题已变化。请核对当前问题后重新回答。');
+        if(!confirm('未查到这条消息入队。配置或会话已变化，确认按当前设置重试发送给 '+conversation.name+' 吗？'))return;
+        const refreshed={...payload,requestKey:old.payload.requestKey};
+        if(old.payload.answerTo)refreshed.answerTo=old.payload.answerTo;
+        pendingOwner.payload=refreshed;
+      }
+    }
     const sent=receiptOnly?await ws('ownerReceipt',{requestKey:old.payload.requestKey}):
       await ws(steer?'steerTurn':'ownerMessage',pendingOwner.payload);
     if(steer){
@@ -265,9 +327,10 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
       if(sent.state!=='accepted'||sent.turnId!==pendingOwner.payload.turnId)
         throw Error('暂时无法确认补充是否送达。请查看原会话，消息未加入队列。');
     }else{
-      if(receiptOnly&&sent.state!=='queued')throw Error('尚未确认入队，没有重发。请稍后再核对。');
+      if(receiptOnly&&sent.state!=='queued')throw Error(sent.state==='unknown'&&!sent.jobStatus?
+        '未查到这条消息入队。请核对当前设置，再用原方式重试。':'尚未确认入队，没有重发。请稍后再核对。');
       if(sent.state!=='queued')throw Error('请在事件记录中核对本次提交状态后再发送。');
-      if(receiptOnly)toast('已确认原消息入队，没有重复发送');
+      if(receiptOnly){firstUse.retry();toast('已确认原消息入队，没有重复发送')}
       acceptActivation(sent,pendingOwner.payload);
     }
     pendingOwner=null;draftTurn=null;questionDraft=null;questionAtEdit=null;ownerText.value='';
@@ -277,7 +340,8 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
     else if(priority)toast('新任务已加入优先队列');
     await refreshSecretary().catch(()=>toast('已提交，暂时无法刷新会话，请稍后查看。',true));
   }catch(err){
-    if(!receiptOnly&&err.status>=400&&err.status<500)pendingOwner=null;
+    // 核对旧提交失败不代表原请求未入队。保留断线前使用的标识。
+    if(!receiptOnly&&!retry&&err.status>=400&&err.status<500)pendingOwner=null;
     if(!receiptOnly&&payload.connection&&err.status)firstUse.retry();
     showError('#owner-error',err instanceof TypeError?Error('连接中断，请先查看会话。用原方式重试相同内容会沿用消息标识。'):err);
   }finally{
@@ -297,8 +361,16 @@ async function fillSecretarySettings(){
   secretaryEditor.fill(config.secretary,[...builtinToolChoices,...(config.agentTools||[])]);
   secretarySettingsLoaded=true;
 }
+function resumeSecretaryRefresh(){
+  if(!refreshQueued.length)return;
+  const queued=refreshQueued.splice(0);
+  action(()=>refreshSecretary().finally(()=>queued.forEach(resolve=>resolve())));
+}
 async function refreshSecretary(showLoading=false){
-  if(secretaryLoading)return;
+  if(secretaryLoading){
+    if(showLoading)return new Promise(resolve=>refreshQueued.push(resolve));
+    return;
+  }
   secretaryLoading=true;
   const initial=!secretaryHistoryLoaded;
   $('#secretary-loading').hidden=!(initial||showLoading);
@@ -307,7 +379,10 @@ async function refreshSecretary(showLoading=false){
   if(initial)$('#secretary-state').textContent='加载中…';
   try{
     await ensureConfiguration();
-    const state=await api('secretary/status');
+    const state=await api('secretary/status?scope=conversation');
+    if(state.conversation?.selection!==conversation.selection&&(sendingOwner||checkingReceipt||setupBusy))return;
+    connections.adopt(state.conversation,state.runs);
+    $('#primary-waiting').hidden=!state.primaryWaiting;
     if(!setupBusy)setupReview=state.setupReview||null;
     if(secretaryThreadId&&state.threadId!==secretaryThreadId){
       secretaryMessages.clear();secretaryHistoryLoaded=false;secretaryHasOlder=false;secretaryScrollToLatest=true;
@@ -322,7 +397,7 @@ async function refreshSecretary(showLoading=false){
     const previousRebuild=secretaryRebuildState;
     secretaryRebuildState=state.rebuild?.state||'idle';
     const rebuilding=['pending','running'].includes(secretaryRebuildState);
-    $('#secretary-rebuild').hidden=!state.threadId;
+    $('#secretary-rebuild').hidden=conversation.textOnly||!state.threadId;
     $('#secretary-rebuild').disabled=!state.threadId||rebuilding||state.state==='working'||!!state.requests.length;
     $('#secretary-rebuild').textContent=rebuilding?'正在归档并重建…':'归档并重建';
     if(['pending','running'].includes(previousRebuild)&&secretaryRebuildState==='completed')toast('旧会话已归档，新秘书会话已创建');
@@ -331,22 +406,24 @@ async function refreshSecretary(showLoading=false){
     $('#secretary-archives').hidden=!archives.length;
     $('#secretary-archive-list').innerHTML=archives.map(item=>'<p><a href="codex://threads/'+encodeURIComponent(item.thread_id)+'">'+esc(new Date(item.archived_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}))+' · 在 Codex 中打开</a></p>').join('');
     const labels={idle:'等待事件',working:'正在处理',error:'处理异常'};
-    $('#secretary-state').textContent=state.requests.length?'等待确认':!config.secretary?.enabled?'已停用':labels[state.state]||state.state;
+    $('#secretary-state').textContent=state.requests.length?'等待确认':!conversation.textOnly&&!config.secretary?.enabled?'已停用':labels[state.state]||state.state;
     $('#thread-links').hidden=!state.threadId;
     $('#secretary-thread').textContent=state.threadId?'会话 ID：'+state.threadId:'';
-    $('#secretary-desktop').hidden=!state.threadId;
-    if(state.threadId)$('#secretary-desktop').href='codex://threads/'+encodeURIComponent(state.threadId);
+    $('#secretary-desktop').hidden=conversation.textOnly||!state.threadId;
+    if(state.threadId&&!conversation.textOnly)$('#secretary-desktop').href='codex://threads/'+encodeURIComponent(state.threadId);
     const statusError=state.rebuild?.error||state.error;
     showError('#secretary-status-error',statusError?new Error(statusError):null);
     $('#secretary-counts').textContent='待处理 '+(state.counts.pending||0)+' · 已完成 '+(state.counts.completed||0);
     await loadConversation();
     updateComposer();
     const signature=JSON.stringify(state.requests);
-    if(signature!==secretaryRequestSignature){
+    // 文字助手拿不到原生提问。切回相同请求时恢复已有输入，不把答案发给其他助手。
+    if(!conversation.textOnly&&signature!==secretaryRequestSignature){
       secretaryRequestSignature=signature;
       $('#secretary-requests').replaceChildren();
       for(const request of state.requests)renderSecretaryRequest(request);
     }
+    $('#secretary-requests').hidden=conversation.textOnly;
     await refreshAgentRequests();
     await updateActivity();
   }catch(error){
@@ -358,6 +435,7 @@ async function refreshSecretary(showLoading=false){
     $('#secretary-loading').hidden=true;
     $('#secretary-history').setAttribute('aria-busy','false');
     $('#secretary-refresh').disabled=false;
+    resumeSecretaryRefresh();
   }
 }
 function renderOperation(box,request,task=null){
@@ -472,6 +550,7 @@ $('#secretary-form').onsubmit=event=>{
   });
 };
 document.querySelector('[data-view="secretary"]').addEventListener('click',()=>action(async()=>{
+  connections.load();
   await fillSecretarySettings();await loadCodexOptions();
 }));
 document.querySelector('[data-view="secretary-chat"]').addEventListener('click',()=>{
@@ -483,7 +562,10 @@ $('#secretary-refresh').onclick=()=>action(()=>refreshSecretary(true));
 $('#secretary-older').onclick=()=>action(async()=>{
   if(secretaryLoading)return;
   secretaryLoading=true;$('#secretary-older').disabled=true;
-  try{await loadConversation(true);}finally{secretaryLoading=false;$('#secretary-older').disabled=false;}
+  try{await loadConversation(true);}finally{
+    secretaryLoading=false;$('#secretary-older').disabled=false;
+    resumeSecretaryRefresh();
+  }
 });
 setInterval(()=>{if(!$('#view-secretary-chat').hidden)refreshSecretary().catch(error=>showError('#secretary-status-error',error));},2000);
 window.addEventListener('DOMContentLoaded',()=>refreshSecretary().catch(()=>{}));
@@ -535,10 +617,24 @@ $('#secretary-jobs').addEventListener('click',event=>{
     });
     return;
   }
+  const review=event.target.closest('[data-review-assistant]');
+  if(review)return connections.review(review.dataset.reviewAssistant);
+  const quote=event.target.closest('[data-quote]');
+  if(quote){
+    const job=recordFor(quote.dataset.quote);
+    if(sendingOwner||checkingReceipt||!job||job.status!=='completed'||job.provider===conversation.provider)return;
+    const prefix='「'+job.assistantName+'」'+answerText(job)+'\n';
+    if(ownerText.value.startsWith(prefix))return;
+    if(prefix.length+ownerText.value.length>ownerText.maxLength)return toast('回复过长，请选择部分文字引用。',true);
+    if(pendingSubmission(ownerText.value.trim())||questionDraft)return toast('请先处理当前草稿。',true);
+    ownerText.value=prefix+ownerText.value;
+    ownerText.dispatchEvent(new Event('input'));ownerText.focus();
+    return;
+  }
   const draft=event.target.closest('[data-owner-draft]');
   if(draft){
-    const job=secretaryMessages.get(Number(draft.dataset.ownerDraft));
-    if(sendingOwner||checkingReceipt||job?.status!=='failed'||job.event.type!=='owner.message'||pendingJobActions.has(job.id))return;
+    const job=recordFor(draft.dataset.ownerDraft);
+    if(sendingOwner||checkingReceipt||job?.status!=='failed'||job.provider!==conversation.provider||job.event.type!=='owner.message'||pendingJobActions.has(job.id))return;
     if(ownerText.value.trim()&&!confirm('要用这条消息替换当前草稿吗？'))return;
     jobAction(draft,job.id,async()=>{
       const text=job.event.data.text,old=pendingOwner,initial=ownerText.value;
@@ -567,7 +663,9 @@ $('#secretary-jobs').addEventListener('click',event=>{
   }
   const button=event.target.closest('[data-secretary-job]');if(!button)return;
   jobAction(button,button.dataset.secretaryJob,async()=>{
-    await api('secretary/resolve',{id:button.dataset.secretaryJob,action:button.dataset.jobAction});
+    await api('secretary/resolve',{id:button.dataset.secretaryJob,action:button.dataset.jobAction,
+      selection:conversation.selection,status:button.dataset.jobStatus,
+      ...(conversation.textOnly?{turnId:button.dataset.jobTurn}:{queueVersion:Number(button.dataset.jobVersion)})});
     await refreshSecretary();
   });
 });

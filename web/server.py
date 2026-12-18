@@ -103,6 +103,10 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 if path == '/api/secretary/tools-status' and secretary:
                     return self.reply(secretary.tool_status())
                 if path == '/api/secretary/status' and secretary:
+                    # 原接口固定代表执行自动任务的主助手。命令行向导据此核对启用前的积压。
+                    if (hasattr(secretary, 'conversations') and
+                            parse_qs(urlparse(self.path).query).get('scope') == ['conversation']):
+                        return self.reply(secretary.conversations.snapshot())
                     state = secretary.snapshot()
                     if hasattr(config, 'setup'):
                         state['setupReview'] = config.setup.visible(secretary)
@@ -111,7 +115,20 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     query = parse_qs(urlparse(self.path).query)
                     before = int(query['before'][0]) if 'before' in query else None
                     after = int(query['after'][0]) if 'after' in query else None
-                    return self.reply(secretary.history(before, after))
+                    session = secretary
+                    if hasattr(secretary, 'conversations'):
+                        with config.journal.lock:
+                            chats = secretary.conversations
+                            selection = query.get('selection', [chats.selection])[0]
+                            if 'provider' in query:
+                                chats.check_selection(selection)
+                                session = chats.session(query['provider'][0])
+                            elif 'selection' in query:
+                                session = chats.current(selection)
+                    if 'watch' in query:
+                        watch = [int(item) for item in query['watch'][0].split(',')]
+                        return self.reply(session.history(before, after, watch))
+                    return self.reply(session.history(before, after))
                 if path == '/api/secretary/options' and secretary:
                     return self.reply(secretary.options())
                 if path == '/api/dingtalk/account-nicknames':
@@ -138,6 +155,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     return self.reply(list_conversations(DingTalkAccount(**account), keyword, page))
                 files = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
                          '/secretary.js': ('secretary.js', 'text/javascript'), '/tools.js': ('tools.js', 'text/javascript'),
+                         '/connections.js': ('connections.js', 'text/javascript'),
                          '/session-settings.js': ('session-settings.js', 'text/javascript'),
                          '/runtime.js': ('runtime.js', 'text/javascript'),
                          '/style.css': ('style.css', 'text/css')}
@@ -147,6 +165,8 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     filename, mime = files[path]
                     return self.reply((STATIC / filename).read_bytes(), mime=mime + '; charset=utf-8')
                 self.reply({'error': 'Not found'}, 404)
+            except ConfigurationConflict as exc:
+                self.reply({'error': str(exc)}, 409)
             except PermissionError as exc:
                 self.reply({'error': str(exc)}, 403)
             except (ValueError, TypeError, KeyError) as exc:
@@ -172,13 +192,19 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 if not isinstance(document, dict):
                     raise ValueError('请求正文必须为对象')
                 if (path in ('/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond') or (path == '/api/workspace'
-                        and document.get('op') in ('inbox', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask'))):
+                        and document.get('op') in ('inbox', 'connections', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask', 'stop'))):
                     if (self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')
                             or self.headers.get('Sec-Fetch-Site') != 'same-origin'):
                         raise PermissionError('仅允许从本机工作台提交')
                 if path == '/api/secretary/first-use':
                     if not secretary:
                         return self.reply({'error': '秘书服务未启动'}, 503)
+                    if 'provider' in document:
+                        chats = getattr(secretary, 'conversations', None)
+                        key = document.pop('provider')
+                        if not chats or not isinstance(key, str) or key not in chats.providers:
+                            raise ValueError('未知的会话助手')
+                        return self.reply(chats.session(key).first_use.handle(document))
                     return self.reply(secretary.first_use.handle(document))
                 if path == '/api/workspace':
                     return self.reply(workspace(document,config,secretary,agents,messenger))
@@ -246,7 +272,35 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     secretary.respond(document['id'], document['response'])
                     return self.reply({'ok': True})
                 if path == '/api/secretary/resolve' and secretary:
-                    secretary.resolve_job(document['id'], document['action'])
+                    chats = getattr(secretary, 'conversations', None)
+                    target = chats.for_job(document['id']) if chats else secretary
+                    if target is not secretary:
+                        if (self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')
+                                or self.headers.get('Sec-Fetch-Site') != 'same-origin'):
+                            raise PermissionError('仅允许从本机工作台提交')
+                        with chats.lock:
+                            if chats.current(document.get('selection')) is not target:
+                                raise ConfigurationConflict('请先返回原会话')
+                            if (set(document) != {'id','action','selection','status','turnId'}
+                                    or document['status'] not in ('failed','uncertain')
+                                    or not isinstance(document['turnId'], str) or not document['turnId']):
+                                raise ValueError('请核对要处理的轮次和当前结果')
+                            if (document['action'] == 'retry' and
+                                    target.first_use.handle({'action':'status'})['phase'] not in ('idle','ready')):
+                                raise ValueError('请先连接原助手，再重试')
+                            target.resolve_job(document['id'], document['action'], document['turnId'], document['status'])
+                    elif chats:
+                        with chats.lock:
+                            if chats.current(document.get('selection')) is not target:
+                                raise ConfigurationConflict('请先返回原会话')
+                            if (set(document) != {'id','action','selection','status','queueVersion'}
+                                    or type(document['queueVersion']) is not int):
+                                raise ValueError('请核对要处理的消息和当前结果')
+                        # 原生会话可能需要查询未知轮次，等待时不占用投递锁。
+                        target.resolve_job(document['id'], document['action'],
+                                           expected=(document['status'], document['queueVersion']))
+                    else:
+                        target.resolve_job(document['id'], document['action'])
                     return self.reply({'ok': True})
                 return self.reply(config.save(document))
             except ConfigurationConflict as exc:

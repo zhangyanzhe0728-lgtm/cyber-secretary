@@ -31,17 +31,19 @@ def doctor():
             search = True
         except sqlite3.Error:
             search = False
-    codex = False
+    assistants = {}
     if sys.version_info >= (3, 11) and packages['regex']:
         try:
-            from sessions.codex import codex_command
-            codex = bool(codex_command())
-        except (ImportError, RuntimeError):
+            from sessions.agent_cli import registered
+            for engine in registered():
+                assistants[engine.key] = engine.installed()
+        except (ImportError, RuntimeError, OSError):
             pass
     from vendor.dingtalk import installed
     return dict(system=sys.platform, sqlite=sqlite3.sqlite_version, sqliteCore=sqlite_core,
                 python=sys.version.split()[0], pythonSupported=sys.version_info >= (3, 11),
-                packages=packages, recordsSearch=search, codexFound=codex, dingtalkFound=installed(),
+                packages=packages, recordsSearch=search, assistantsFound=assistants,
+                codexFound=assistants.get('codex',False), dingtalkFound=installed(),
                 note='仅检查本机安装情况，未验证登录、网络、模型或外部授权。')
 
 

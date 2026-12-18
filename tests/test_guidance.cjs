@@ -6,6 +6,11 @@ module.exports=async({url,page,snap,get,errors})=>{
   const selections=card.locator('.answer-choices button');
   const button=key=>card.locator('[data-op="guideStep"][data-key="'+key+'"]');
   const idle=()=>page.waitForFunction(()=>!setupBusy&&!sendingOwner);
+  const switchTo=async id=>{
+    await page.click('#first-flag');
+    await page.click('#assistant-list [data-assistant="'+id+'"]:enabled');
+    await page.waitForFunction(k=>conversation.provider===k&&!secretaryLoading&&!connections.busy(),id);
+  };
   const send=async text=>{
     await idle();
     if(text)await input.fill(text);
@@ -104,6 +109,15 @@ module.exports=async({url,page,snap,get,errors})=>{
     await send('每次给你会议纪要时，帮我整理。');
     await selections.first().waitFor();
     await input.fill('保留我的草稿');
+    await switchTo('codebuddy');
+    assert.equal(await input.inputValue(),'保留我的草稿');
+    await switchTo('codex');
+    await input.fill('');
+    await selections.first().click();await selections.first().click();
+    await switchTo('codebuddy');
+    await input.fill('保留我的草稿');
+    await switchTo('codex');
+    assert.equal(await input.inputValue(),'保留我的草稿');
     await selections.nth(1).click();
     assert.equal(await input.inputValue(),'保留我的草稿');
     await page.waitForSelector('#toast',{state:'hidden'});
@@ -112,6 +126,10 @@ module.exports=async({url,page,snap,get,errors})=>{
     await selections.nth(2).click();
     await selections.first().click();
     await selections.first().click();
+    assert.equal(await input.inputValue(),'负责人、截止时间');
+    await switchTo('codebuddy');
+    assert.equal(await input.inputValue(),'');
+    await switchTo('codex');
     assert.equal(await input.inputValue(),'负责人、截止时间');
     await fit(320);
     await snap('06-multi-small');
@@ -140,14 +158,24 @@ module.exports=async({url,page,snap,get,errors})=>{
       else await input.fill('按照建议');
     };
     const second=card.getByText('再确认后续提醒的频率？');
-    const statusUrl=url+'api/secretary/status';
+    const statusUrl=url+'api/secretary/status?scope=conversation';
     const startPair=async(pick,slow=false)=>{
       await send('帮我确定两个偏好');
       await card.getByText('先确认第一次提醒的时间？').waitFor();
       if(slow==='history'){
         await page.evaluate(()=>{
           const original=window.fetch,first=setupReview.id;
+          delete window.releaseHistory;
           window.fetch=async(path,init)=>{
+            // 排除两道题之间的短暂空状态，精确模拟新题已生成、页面仍等待对应历史的时刻。
+            if(path==='/api/secretary/status?scope=conversation'){
+              let response=await original(path,init);
+              for(let n=0;n<100&&response.ok&&!(await response.clone().json()).setupReview;n++){
+                await new Promise(resolve=>setTimeout(resolve,30));
+                response=await original(path,init);
+              }
+              return response;
+            }
             if(path.startsWith('/api/secretary/history')&&setupReview?.mode==='ask'&&setupReview.id!==first){
               window.fetch=original;
               await new Promise(resolve=>{window.releaseHistory=resolve});
@@ -156,7 +184,7 @@ module.exports=async({url,page,snap,get,errors})=>{
           };
         });
       }else if(slow){
-        const frozen=await get('secretary/status');
+        const frozen=await get('secretary/status?scope=conversation');
         await page.route(statusUrl,route=>route.fulfill({json:frozen}));
       }
       await answer(pick);
@@ -229,7 +257,18 @@ module.exports=async({url,page,snap,get,errors})=>{
     await native.locator('.answer-choices button').first().click();
     assert.equal(await native.locator('textarea').first().inputValue(),'要点');
     await native.locator('textarea').first().fill('要点，最多三项');
-    await native.locator('textarea').last().fill('仅内部使用');
+    await native.locator('textarea').nth(1).fill('仅内部使用');
+    const privateAnswer=native.locator('textarea[data-secret]');
+    await privateAnswer.fill('切换时要清空');
+    await switchTo('codebuddy');
+    assert.ok(!await native.isVisible());
+    assert.equal(await input.inputValue(),'');
+    await page.click('#review-primary');
+    await native.waitFor();
+    assert.equal(await native.locator('textarea').first().inputValue(),'要点，最多三项');
+    assert.equal(await native.locator('textarea').nth(1).inputValue(),'仅内部使用');
+    assert.equal(await privateAnswer.inputValue(),'');
+    await privateAnswer.fill('本机处理');
     await snap('09-native');
     await native.locator('[type=submit]').click();
     await native.waitFor({state:'detached'});

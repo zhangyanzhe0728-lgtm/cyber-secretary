@@ -9,7 +9,12 @@
 <nav aria-label="配置"><button data-view="subscriptions"><span class="nav-icon">⇢</span>事件订阅<span class="nav-count" id="subscription-count">0</span></button><button data-view="sources"><span class="nav-icon">◈</span>事件源<span class="nav-count" id="source-count">0</span></button><button data-view="event-types"><span class="nav-icon">◇</span>事件类型<span class="nav-count" id="event-type-count">0</span></button><button data-view="tools"><span class="nav-icon">⚒</span>工具与授权</button><button data-view="secretary"><span class="nav-icon">⚙</span>秘书配置</button></nav>
 <button class="history-link" id="history-link">◷　配置历史</button></aside>
 <main>
-<div class="topline"><button id="menu" aria-label="切换导航" aria-controls="sidebar">☰</button><span>工作空间 <span class="divider">/</span> <span id="breadcrumb">秘书会话</span></span><span id="draft" hidden></span><span class="connection" id="connection">正在连接</span><span id="first-flag"></span></div>
+<div class="topline"><button id="menu" aria-label="切换导航" aria-controls="sidebar">☰</button><span>工作空间 <span class="divider">/</span> <span id="breadcrumb">秘书会话</span></span><span id="draft" hidden></span><span class="connection" id="connection">正在连接</span>
+<div id="assistant-picker" hidden>
+<button id="first-flag" type="button" aria-controls="assistant-menu" aria-expanded="false"><span id="conversation-name">检测助手</span><span id="assistant-plan" hidden></span><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="m3 6 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+<div id="assistant-menu" role="group" aria-label="切换助手" hidden>
+<div id="assistant-list"></div><p id="assistant-hint"></p>
+<div class="assistant-menu-actions"><button id="assistant-refresh" type="button" class="quiet">重新检测</button><button id="chat-settings" type="button" class="quiet">连接设置</button></div></div></div></div>
 <section id="view-inbox" hidden>
 <div class="heading"><div class="line"><h1>站内信</h1><span id="mail-summary" class="muted"></span></div>
 <div class="line"><button data-op="mailNotifications">系统通知</button><button data-op="mailRules">回执订阅</button><button data-op="mailRefresh">刷新</button></div></div>
@@ -44,8 +49,9 @@
 <div id="sub-filter" class="line"></div><div id="subscription-list"></div>
 </section>
 <section id="view-secretary-chat">
-<div class="heading"><h1>秘书会话</h1><div class="card-actions"><span class="badge">Codex</span><button id="manual-request" data-op="manual" class="primary" hidden>发起请求</button><button id="secretary-rebuild" hidden disabled>归档并重建</button></div></div>
+<div class="heading"><h1>秘书会话</h1><div class="card-actions"><button id="manual-request" data-op="manual" class="primary" hidden>发起请求</button><button id="secretary-rebuild" hidden disabled>归档并重建</button></div></div>
 <div id="activity-bar">
+<p class="muted" id="primary-waiting" hidden>原助手有待处理的请求。<button class="quiet" type="button" id="review-primary">切回处理</button></p>
 <div class="line"><div id="tabs" class="seg"><button data-tab="feed" class="on">会话动态</button><button data-tab="tasks">事项</button><button data-tab="log">事件记录</button></div><button id="inbox">待确认</button></div>
 <div class="chat-status"><span id="secretary-loading" class="loading-spinner" role="status" aria-label="正在加载"></span><span id="secretary-state" aria-live="polite">加载中…</span><span id="secretary-counts" class="muted"></span><button id="secretary-refresh" class="quiet">刷新</button></div>
 <div id="filters" class="line"></div></div>
@@ -66,12 +72,14 @@
 <g fill="currentColor"><circle cx="25" cy="29" r="2.6"/><circle cx="35" cy="29" r="2.6"/><circle cx="45" cy="29" r="2.6"/></g>
 <path d="M74 2c.9 7 2.7 9 9 10-6.3 1-8.1 3-9 10-1-7-3-9-9-10 6-1 8-3 9-10Z" fill="#dbb554"/>
 </svg>
-<h2 id="start-title">有什么可以帮你？</h2>
-<p id="start-caption">说说你想做的事，我会和你一起理清需求。</p>
+<h2 id="start-title">欢迎使用赛博秘书</h2>
+<p id="start-caption" aria-live="polite">正在检测助手…</p>
 </section>
 <div id="chat-dock">
+<div id="assistant-start" hidden></div>
+<p id="quota-note" role="status" hidden></p>
 <form id="owner-form" aria-label="给秘书发消息">
-<div id="owner-target" hidden></div>
+<div id="owner-runs" aria-live="polite" hidden></div>
 <label for="owner-text" id="first-label" hidden>第一条消息</label>
 <textarea id="owner-text" aria-label="给秘书的消息" rows="2" maxlength="8000" placeholder="给秘书发消息…" required></textarea>
 <div class="compose-controls">
@@ -88,6 +96,7 @@
 <div aria-live="polite"><strong id="first-heading"></strong><p id="first-note"></p></div>
 </div>
 <span id="owner-hint">Enter 发送，Shift + Enter 换行</span>
+<button type="button" class="quiet" id="chat-capabilities" aria-expanded="false" aria-controls="chat-scope" hidden>能做什么？</button>
 <div id="first-actions" hidden>
 <button type="button" class="primary" id="first-action"></button>
 <button type="button" class="quiet" id="first-alt" hidden></button>
@@ -99,6 +108,7 @@
 </div>
 </div>
 <progress id="first-progress" max="100" hidden aria-label="Codex 下载进度"></progress>
+<p id="chat-scope" class="muted" hidden>可以整理文字、总结纪要和起草回复。当前仅支持对话，不执行工具或自动任务。</p>
 </form>
 <div id="first-foot" hidden><span id="first-help"></span><button class="quiet" type="button" id="first-later">稍后设置</button></div>
 <div class="form-error" role="alert" id="owner-error" hidden></div>
@@ -110,9 +120,21 @@
 <details id="secretary-archives" hidden><summary>已归档会话</summary><div id="secretary-archive-list"></div></details>
 </section>
 <section id="view-secretary" hidden>
-<div class="heading"><h1>秘书配置</h1><span class="badge">Codex</span></div>
+<div class="heading"><h1>秘书配置</h1><button type="button" id="return-chat" class="quiet">返回会话</button></div>
+<section id="conversation-settings" aria-labelledby="conversation-heading">
+<h2 id="conversation-heading">会话助手</h2>
+<div id="conversation-choices" role="group" aria-label="选择会话助手"></div>
+<div id="conversation-note" aria-live="polite"></div>
+<div class="conversation-actions">
+<span id="conversation-current" class="muted"></span>
+<button type="button" id="conversation-check" hidden>重新检测</button>
+<button type="button" id="conversation-select" class="primary" disabled>正在读取</button>
+</div>
+<p id="conversation-error" class="form-error" role="alert" hidden></p>
+</section>
+<h2>Codex 会话与自动任务</h2>
 <form id="secretary-form" class="source-card">
-<label class="check"><input name="enabled" type="checkbox">启用秘书会话</label>
+<label class="check"><input name="enabled" type="checkbox">启用 Codex 处理对话和自动任务</label>
 <p class="muted">停用时可离线编辑。启用后将处理已入队事件，可重新打开此页读取模型列表。暂停接收请另行停用对应订阅。</p>
 <div id="secretary-session-settings"></div>
 <p id="secretary-error" class="form-error" role="alert" hidden></p>
@@ -136,6 +158,11 @@
 <div class="dialog-actions" hidden><button type="submit" class="primary">保存工具配置</button></div>
 </form>
 </section>
+<dialog id="assistant-dialog" aria-labelledby="assistant-title">
+<div class="wizard-top"><h2 id="assistant-title"></h2><button class="quiet" type="button" id="assistant-close" aria-label="关闭接入窗口">×</button></div>
+<ol class="assistant-steps"><li>安装</li><li>账号授权</li><li>连接检测</li></ol>
+<div id="assistant-status"></div><div id="assistant-actions"></div>
+</dialog>
 </main>
 <dialog id="runtime-dialog"><div class="dialog-heading"><h2>会话运行配置</h2><button type="button" data-close="runtime-dialog" class="close" aria-label="关闭运行配置">×</button></div><div class="runtime-toolbar"><label>查看会话<select id="runtime-session"></select></label><button type="button" id="runtime-refresh">刷新</button></div><div id="runtime-content" aria-live="polite"></div></dialog>
 <dialog id="secretary-rebuild-dialog"><form id="secretary-rebuild-form">
@@ -252,4 +279,4 @@
 <dialog id="wizard" aria-labelledby="wizard-title"></dialog>
 <div id="toast" role="status" hidden></div><script src="/connectors.js"></script><script src="/app.js"></script><script src="/runtime.js"></script><script src="/session-settings.js"></script><script src="/reports.js"></script><script src="/secretary.js"></script><script src="/tools.js"></script>
 <script src="/workspace.js"></script><script src="/business.js"></script><script src="/activity.js"></script>
-<script src="/first-use.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/inbox.js"></script></body></html>
+<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/inbox.js"></script></body></html>

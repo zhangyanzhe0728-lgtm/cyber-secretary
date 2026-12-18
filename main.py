@@ -13,7 +13,8 @@ from integrations.dingtalk_messages import DingTalkMessages
 from integrations.dingtalk_reactions import ReplyReferences
 from integrations.dingtalk_streams import DingTalkStreams
 from sessions.agents import AgentTasks
-from sessions.codex import CodexSession
+from sessions.agent_cli import registered
+from sessions.conversations import Conversations
 from web.server import WorkspaceServer, workspace_handler
 
 
@@ -40,7 +41,8 @@ def main() -> None:
 
 def serve(args, server):
     config = ConfigStore(args.config)
-    secretary = CodexSession(config, args.config.parent)
+    conversations = Conversations(config, registered())
+    secretary = conversations.primary
     runtime = EventRuntime(config, secretary.enqueue, streams=[DingTalkStreams(ReplyReferences(config, secretary))],
                            services=[config.mailbox.maintain])
     agents = AgentTasks(config, args.config.parent)
@@ -57,6 +59,7 @@ def serve(args, server):
     worker = threading.Thread(target=runtime.run, args=(stopping,), daemon=True)
     worker.start()
     secretary.start()
+    conversations.start()
     agents.start()
     print(f'配置页面：http://127.0.0.1:{server.server_port}/；Ctrl+C 停止。', flush=True)
     try:
@@ -71,6 +74,7 @@ def serve(args, server):
         config.setup.connections.close()
         worker.join(timeout=40)
         agents.close()
+        conversations.close()
         secretary.close()
         if config.mailbox.notifications:
             config.mailbox.notifications.close()

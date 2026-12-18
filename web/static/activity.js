@@ -65,11 +65,14 @@ function applyFeed(){
       const round=task?.rounds.find(r=>r.id===meta?.job);
       const report=round&&Object.values(activity.jobs).find(x=>x.type==='agent.report'&&x.task===meta.task&&x.job===round.id);
       const warning=job.timeline?.some(t=>['failed','declined'].includes(t.status)&&isDelivery(t.tool));
+      const queued=job.status==='pending';
+      const control=queued?{queueVersion:job.queue_version}:
+        job.status==='running'&&job.turn_id&&job.event.type!=='owner.message'?{provider:job.provider,turnId:job.turn_id}:null;
       const html=(job.event.type==='owner.message'?'':pill('秘书 · '+(stateNames[job.status]||job.status)))+
         (task?cmd('事项 · '+taskLabel(task),'task',task.taskId):'')+
         (delivery(meta?.receipts)||delivery(report?.receipts)||(warning?pill('回复失败','error'):''))
-        +(job.event.type==='owner.message'?'<button class="quiet" data-runtime data-job-id="'+esc(job.id)+'">执行配置</button>':'')
-        +cmd('查看链路','trace',job.id,'quiet')+(['pending','running'].includes(job.status)?cmd('停止本轮','stop',JSON.stringify(['',job.id]),'danger'):'');
+        +(job.event.type==='owner.message'&&!job.textOnly?'<button class="quiet" data-runtime data-job-id="'+esc(job.id)+'">执行配置</button>':'')
+        +cmd('查看链路','trace',job.id,'quiet')+(control?cmd(queued?'取消排队':'停止本轮','stop',JSON.stringify(['',job.id,control]),'danger'):'');
       if(line.dataset.html!==html){line.dataset.html=html;line.innerHTML=html}
     }
     return;
@@ -90,7 +93,8 @@ function applyFeed(){
 actions.moreClosed=async()=>{closedLimit+=100;await updateActivity()};
 async function updateActivity(){
   activity=await ws('activity',{closedLimit});
-  const count=document.querySelectorAll('#agent-confirmations article,#secretary-requests .secretary-request').length;
+  const count=document.querySelectorAll('#agent-confirmations article,#secretary-requests:not([hidden]) .secretary-request').length+
+    Number(!$('#primary-waiting').hidden);
   const held=activity.events.filter(e=>e.state==='held').length;
   const failed=activity.events.filter(e=>e.state==='failed').length+Object.values(activity.jobs).filter(j=>['failed','uncertain'].includes(j.status)||j.receipts?.some(r=>!['success','sent','delivered'].includes(r.status))).length;
   $('#inbox').textContent='待确认 '+(count+held)+'　异常 '+failed;
@@ -98,7 +102,8 @@ async function updateActivity(){
   applyFeed();
 }
 $('#inbox').onclick=()=>{
-  const node=$('#secretary-requests').childElementCount?$('#secretary-requests'):$('#agent-confirmations');
+  if(!$('#primary-waiting').hidden){$('#review-primary').focus();return}
+  const node=!$('#secretary-requests').hidden&&$('#secretary-requests').childElementCount?$('#secretary-requests'):$('#agent-confirmations');
   if(node.childElementCount){node.scrollIntoView({block:'center'});node.querySelector('textarea,button')?.focus();return}
   const ids=new Set([...activity.events.filter(e=>['failed','held'].includes(e.state)).map(e=>e.id),
     ...Object.entries(activity.jobs).filter(([,j])=>['failed','uncertain'].includes(j.status)||j.receipts?.some(r=>!['success','sent','delivered'].includes(r.status))).map(([id])=>id)]);
@@ -176,9 +181,10 @@ actions.retryDelivery=async id=>{
 };
 actions.resolve=async key=>{const [id,action]=JSON.parse(key);await ws('resolve',{id,action});$('#panel').close();await updateActivity()};
 actions.stop=async key=>{
-  const [task,id]=JSON.parse(key),related=activity.tasks.filter(t=>t.rounds.some(r=>r.origin===id));
-  if(!confirm('停止指定轮次？已完成的外部操作无法撤销。'+(related.length?'以下子任务需单独停止。\n'+related.map(t=>t.title).join('\n'):'')))return;
-  const res=await ws('stop',{task,id});
+  const [task,id,control]=JSON.parse(key),related=activity.tasks.filter(t=>t.rounds.some(r=>r.origin===id));
+  const question=control?.queueVersion!=null?'取消这条排队中的消息？':'停止指定轮次？已完成的外部操作无法撤销。';
+  if(!confirm(question+(related.length?'以下子任务需单独停止。\n'+related.map(t=>t.title).join('\n'):'')))return;
+  const res=await ws('stop',control?{id,...control}:{task,id});
   $('#panel').close();toast(stateNames[res.status]);await updateActivity();
 };
 

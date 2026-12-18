@@ -193,6 +193,8 @@ class Access(unittest.TestCase):
         if method=='account/read':
             self.assertEqual(params,{'refreshToken':False})
             return {'account': self.account, 'requiresOpenaiAuth': True}
+        if method=='account/rateLimits/read':
+            return {}
         if method=='account/login/start':
             self.assertEqual(params,{'type':'chatgpt'})
             return {'type':'chatgpt','loginId':'first','authUrl':self.address}
@@ -260,7 +262,7 @@ class Access(unittest.TestCase):
         self.notify()
         self.wait('chatgpt')
         self.assertEqual([call.args[0] for call in self.native.rpc.call_args_list],
-                         ['account/read','account/login/start','account/read'])
+                         ['account/read','account/login/start','account/read','account/rateLimits/read'])
 
     def test_install_reuses_existing_key_and_never_prompts(self):
         self.native.connect.side_effect=[distribution.MissingCLI(),distribution.MissingCLI(),None]
@@ -389,14 +391,44 @@ class Access(unittest.TestCase):
             blocking=True
             self.act('check')
             self.assertTrue(checking.wait(2))
-            self.act(action,attempt)
-            self.act(action,attempt)
+            reserved=self.act(action,attempt)
+            self.assertTrue(reserved['started'])
+            self.assertNotEqual(reserved['attempt'],attempt)
+            self.assertNotIn('started',self.act(action,attempt))
             release.set()
-            self.wait('authorizing')
+            self.assertEqual(self.wait('authorizing')['attempt'],reserved['attempt'])
             self.browser.assert_called_once()
             self.assertEqual(self.install.call_count, int(missing))
             self.act('cancel')
             self.wait('cancelled')
+
+    def test_deferred_setup_stops_if_withdrawn_or_already_connected(self):
+        for action, phase in [('install','missing'),('login','login')]:
+            for withdraw in (True,False):
+                with self.subTest(action=action,withdraw=withdraw):
+                    self.account = None
+                    self.native.connect.side_effect = distribution.MissingCLI() if phase=='missing' else None
+                    self.act('check')
+                    previous = self.wait(phase)['attempt']
+                    started, release = threading.Event(), threading.Event()
+                    def wait_for_check(timeout):
+                        started.set()
+                        release.wait(2)
+                        if withdraw and phase=='missing':
+                            raise distribution.MissingCLI()
+                    self.native.connect.side_effect = wait_for_check
+                    self.act('check')
+                    self.assertTrue(started.wait(2))
+                    deferred = self.act(action, previous)
+                    self.assertTrue(deferred['started'])
+                    if withdraw:
+                        self.act('cancel', deferred['attempt'])
+                    else:
+                        self.account={'type':'chatgpt'}
+                    release.set()
+                    self.wait('cancelled' if withdraw else 'chatgpt')
+                    self.install.assert_not_called()
+                    self.browser.assert_not_called()
 
     def test_login_completed_while_cancelling_keeps_verified_account(self):
         self.act('check')

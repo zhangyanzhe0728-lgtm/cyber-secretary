@@ -13,8 +13,13 @@ async function start(){
   const scratch=fs.mkdtempSync(path.join(tmpRoot,'starter-ui-'));
   const python=process.env.PYTHON||'python';
   const groups=process.argv.includes('--group-watch'),guidance=process.argv.includes('--guidance');
+  const unsent=process.argv.includes('--unsent');
+  const recovery=unsent||process.argv.includes('--recovery');
+  const connections=recovery||process.argv.includes('--connections');
+  const first=process.argv.find(arg=>arg.startsWith('--first='))?.slice(8)||'';
   const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
     {cwd:root,stdio:['ignore','pipe','inherit'],windowsHide:true,env:{...process.env,
+      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:first,
       SECRETARY_UI_GROUP_WATCH:groups||guidance?'1':'0',SECRETARY_UI_GUIDANCE:guidance?'1':'0'}});
   let browser;
   try{
@@ -33,7 +38,7 @@ async function start(){
     const ctx=await browser.newContext({viewport:{width:1366,height:900},permissions:[]});
     const page=await ctx.newPage();
     const errors=[];
-    page.on('pageerror',e=>errors.push(e.message));
+    page.on('pageerror',e=>{errors.push(e.message);console.error(e.message)});
     page.on('response',r=>{if(r.status()>=400)errors.push(r.url()+' '+r.status())});
     page.on('request',r=>{if(!r.url().startsWith(url))errors.push(r.url())});
     page.setDefaultTimeout(6000);
@@ -41,6 +46,142 @@ async function start(){
       if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false,animations:'disabled'});
     };
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    if(first){
+      const cx='当前使用 Codex',cb='当前使用 CodeBuddy';
+      const states={empty:['codex','选择一个助手，安装并登录。'],both:['codex',cx+'，右上角可切换'],
+        codebuddy:['codebuddy',cb],login:['codebuddy','选择一个助手，完成连接。'],codexOnly:['codex',cx],
+        buddyOnly:['codebuddy',cb],limited:['codebuddy',cb]};
+      if(first==='slow'){
+        // 只有无人编辑、没有手动选择的新工作台，才能采用较晚确认的可用套餐。
+        for(const editing of [false,true]){
+          await page.goto(url);
+          await page.waitForFunction(()=>conversation.provider==='codebuddy'&&firstUse.detecting()&&!connections.busy());
+          if(editing)await page.fill('#owner-text','保持接收方');
+          await page.waitForFunction(()=>!firstUse.detecting()&&!connections.busy()&&!secretaryLoading);
+          assert.equal(await page.evaluate(()=>conversation.provider),editing?'codebuddy':'codex');
+        }
+        // 第一轮推荐回包时，刚好已经检测到另一个助手的可用额度。
+        await page.addInitScript(()=>{
+          const original=window.fetch;
+          window.recommendations=0;
+          window.fetch=async (path,init)=>{
+            const response=await original(path,init);
+            if(path==='/api/workspace'){
+              const data=JSON.parse(init.body);
+              if(data.op==='connections'&&data.action==='recommend'&&++window.recommendations===1)
+                while(firstUse.detecting())await new Promise(resolve=>setTimeout(resolve,25));
+            }
+            return response;
+          };
+        });
+        await page.reload();
+        await page.waitForFunction(()=>conversation.provider==='codex'&&!conversation.textOnly&&
+          !firstUse.detecting()&&!connections.busy()&&firstUse.mode()==='chatgpt'&&
+          document.querySelector('#start-caption').textContent.includes('右上角可切换'),null,{timeout:12000});
+        assert.equal(await page.evaluate(()=>window.recommendations),2);
+        assert.deepEqual(errors,[]);
+        console.log('慢连接的推荐与编辑保护通过');
+        return;
+      }
+      const [id,expected]=states[first];
+      await page.goto(url);
+      await page.waitForFunction(t=>secretaryHistoryLoaded&&document.querySelector('#start-caption').textContent===t,expected);
+      assert.equal((await get('secretary/status?scope=conversation')).conversation.provider,id);
+      assert.equal(await page.inputValue('#owner-text'),'');
+      assert.equal(await page.isVisible('#owner-send'),!['empty','login'].includes(first));
+      assert.equal((await get('config')).secretary.enabled,false);
+      await snap('first-'+first);
+      await page.emulateMedia({colorScheme:'dark'});await snap('first-'+first+'-dark');
+      const access=url+'api/secretary/first-use';
+      if(first==='empty'){
+        // 模拟另一页正在等待 Codex 授权。刷新后也要能独立安装另一个助手。
+        await page.route(access,route=>route.request().postDataJSON().provider?route.continue():
+          route.fulfill({json:{phase:'authorizing',attempt:'other'}}));
+        await page.reload();
+        await page.waitForSelector('#assistant-start [data-assistant=codebuddy]:enabled');
+        assert.ok(await page.isDisabled('#assistant-start [data-assistant=codex]'));
+        await page.unroute(access);
+        await page.waitForSelector('#assistant-start [data-assistant=codex]:enabled');
+      }
+      if(first==='empty'||first==='login'){
+        const before=await get('config');
+        const pick=page.locator('#assistant-start [data-assistant=codebuddy]');
+        assert.match(await pick.innerText(),first==='empty'?/安装并登录/:/仅对话.*\n登录/);
+        assert.match(await page.innerText('#assistant-start [data-assistant=codex]'),/安装并登录/);
+        if(first==='login'){
+          await page.click('#first-flag');
+          await page.click('#chat-settings');
+          await page.click('#conversation-choices [data-assistant=codebuddy]');
+          assert.equal(await page.innerText('#conversation-select'),'登录');
+          await page.click('#conversation-select');
+        }else await pick.click();
+        if(first==='empty'){
+          await page.waitForSelector('#first-progress:visible');
+          await snap('buddy-install');
+        }
+        await page.waitForSelector('#assistant-dialog[open] #first-heading:has-text("请在官方页面完成授权")');
+        await snap('buddy-auth');
+        await page.waitForFunction(t=>conversation.provider==='codebuddy'&&document.querySelector('#start-caption').textContent===t,cb);
+        assert.ok(await page.isVisible('#owner-text'));
+        assert.deepEqual(await get('config'),before);
+        assert.deepEqual((await get('secretary/history')).items,[]);
+      }
+      if(first==='codexOnly'){
+        // 取消和授权回执交错，或另一页在旧弹窗还开着时重新授权。
+        for(const replaced of [true,false]){
+          await page.fill('#owner-text','保留给原助手');
+          const commands=[];
+          await page.route(access,async route=>{
+            const payload=route.request().postDataJSON();
+            if(payload.provider!=='codebuddy')return route.continue();
+            commands.push(payload.action);
+            if(payload.action==='login')return route.fulfill({json:{phase:'authorizing',attempt:'old',started:true}});
+            if(payload.action==='cancel'){
+              assert.equal(payload.attempt,'old');
+              return route.fulfill({json:{phase:'ready',attempt:'old'}});
+            }
+            return route.fulfill({json:replaced?{phase:'ready',attempt:'other'}:{phase:'authorizing',attempt:'old'}});
+          });
+          await page.click('#first-flag');
+          await page.click('#assistant-list [data-assistant=codebuddy]');
+          await page.waitForSelector('#assistant-dialog[open] #first-heading:has-text("请在官方页面完成授权")');
+          if(!replaced)await page.click('#first-action:enabled');
+          await page.waitForSelector('#assistant-dialog[open]',{state:'detached'});
+          await page.waitForFunction(()=>!connections.busy()&&!secretaryLoading);
+          assert.equal(commands.includes('cancel'),!replaced);
+          assert.equal(await page.inputValue('#owner-text'),'保留给原助手');
+          assert.equal((await get('secretary/status?scope=conversation')).conversation.provider,'codex');
+          await page.unroute(access);
+          await page.evaluate(()=>firstUse.refresh());
+        }
+        await page.fill('#owner-text','');
+      }
+      await page.click('#first-flag');
+      if(first==='both'){
+        assert.match(await page.innerText('#assistant-menu'),/ChatGPT Plus · 额度可用/);
+        assert.match(await page.innerText('#assistant-menu'),/套餐与额度未核实/);
+      }
+      if(first==='limited')assert.match(await page.innerText('#assistant-menu'),/额度受限/);
+      await snap('menu-'+first);
+      for(const width of [390,320]){
+        await page.setViewportSize({width,height:780});
+        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+        const rect=await page.locator('#assistant-menu').boundingBox();
+        assert.ok(rect.x>=0&&rect.x+rect.width<=width+1);
+        if(width===320)await snap('menu-small-'+first);
+      }
+      await page.click('#chat-settings');await page.waitForSelector('#conversation-select:enabled');
+      await snap('settings-'+first);
+      assert.deepEqual(errors,[]);
+      console.log('新工作台首屏通过',first);
+      return;
+    }
+    if(connections){
+      const scenario=require('./test_connections.cjs');
+      await (recovery?scenario.recovery:scenario)({url,page,ctx,snap,get,errors,unsent});
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if(guidance){
       await require('./test_guidance.cjs')({url,page,snap,get,errors});
       assert.deepEqual(errors,[]);
@@ -75,8 +216,6 @@ async function start(){
     assert.equal(await page.innerText('#first-help'),'登录时会打开官方页面。');
     assert.ok(!await page.isVisible('#owner-send'));
     await snap('first');
-    await page.fill('#owner-text',draft);
-    await page.press('#owner-text','Enter');
     assert.ok(setupRequests.every(r=>['check','status'].includes(r.action)));
     await page.emulateMedia({colorScheme:'dark'});
     await snap('first-dark');
@@ -84,6 +223,9 @@ async function start(){
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
     await page.click('#first-later');
     await heading('秘书尚未连接');
+    await page.fill('#owner-text',draft);
+    await page.press('#owner-text','Enter');
+    assert.ok(setupRequests.every(r=>['check','status'].includes(r.action)));
     await page.setViewportSize({width:390,height:844});
     await page.click('[data-op=startSource]');
     await page.waitForSelector('#view-sources:not([hidden])');
@@ -115,8 +257,9 @@ async function start(){
     await page.click('#first-action');
     await heading('已连接 ChatGPT');
     assert.equal(await page.inputValue('#owner-text'),draft);
+    await page.waitForSelector('#owner-send:enabled');
     assert.ok(await page.isEnabled('#owner-send'));
-    assert.ok(setupRequests.every(r=>Object.keys(r).every(k=>['action','attempt'].includes(k))));
+    assert.ok(setupRequests.every(r=>Object.keys(r).every(k=>['action','attempt','provider'].includes(k))));
     assert.equal(setupRequests.filter(r=>r.action==='install').length,3);
     assert.equal((await get('config')).secretary.enabled,false);
     assert.deepEqual((await get('secretary/history')).items,[]);
@@ -210,9 +353,9 @@ async function start(){
     await page.evaluate(()=>{firstUse.retry();updateComposer()});
     await page.waitForSelector('#owner-receipt');
     assert.ok(!await page.isVisible('#owner-send'));
+    await page.unroute(accessURL);
     await page.click('#owner-receipt');
     await page.waitForFunction(()=>!sendingOwner&&pendingOwner===null);
-    await page.unroute(accessURL);
     assert.equal(posted.length,2);
     await page.waitForSelector('.owner-turn .chat-answer');
     await page.waitForFunction(()=>!document.querySelector('#owner-text').value);
@@ -227,6 +370,7 @@ async function start(){
     await page.locator('#owner-text').blur();
     await snap('conversation');
     await page.fill('#owner-text','分成三点');
+    await page.waitForSelector('#owner-send:enabled');
     await page.press('#owner-text','Enter');
     await page.waitForSelector('#secretary-turn-2 .chat-answer');
     assert.equal(posted[2].threadId,'test-thread');
@@ -262,7 +406,7 @@ async function start(){
     await page.waitForSelector('#owner-steer');
     // 会话刷新时先显示补充按钮，发送结束后才恢复输入框和队列文案。
     await page.waitForSelector('#owner-text:not([readonly])');
-    assert.match(await page.innerText('#owner-target'),/本周进展/);
+    assert.match(await page.innerText('#owner-runs'),/本周进展/);
     assert.equal(await page.innerText('#owner-send span'),'排到队尾');
     assert.ok(!await page.locator('#owner-priority').isVisible());
     const target=(await get('secretary/status')).activeTurn;
@@ -419,7 +563,7 @@ async function start(){
     await page.fill('#owner-text','保留草稿，不能自动重新启用。');
     const beforeDisable=posted.length;
     await page.evaluate(()=>{
-      const job={id:'synthetic',sequence:999,status:'failed',event:{type:'owner.message',
+      const job={id:'synthetic',sequence:999,provider:'codex',localSequence:999,status:'failed',event:{type:'owner.message',
         occurredAt:new Date().toISOString(),data:{text:'换一种连接方式后重新确认。'}}};
       const row=document.createElement('div');
       row.innerHTML=conversationRecord(job);
@@ -471,7 +615,7 @@ async function start(){
     await heading('已识别现有 API Key');
     const retryFailed=key=>page.evaluate(requestKey=>{
       const text='请使用新确认的方式发送。';
-      const job={id:'failed-job',sequence:999,status:'failed',event:{type:'owner.message',
+      const job={id:'failed-job',sequence:999,provider:'codex',localSequence:999,status:'failed',event:{type:'owner.message',
         occurredAt:new Date().toISOString(),data:{text}}};
       ownerText.value='';
       pendingOwner={text,mode:'queue',payload:{text,requestKey,connection:'chatgpt',enable:true}};

@@ -55,6 +55,19 @@
 
 可用 `python -B -X utf8 tests/probe_local.py` 检查 CLI 和本地 MCP 子进程。该脚本用临时 CODEX_HOME 与本机模拟响应验证协议，不使用真实业务数据。若宿主环境拦截子进程，先核对系统限制，不通过给秘书开放完全访问来解决安装问题。
 
+### CodeBuddy Code
+
+从「秘书会话」右上角选择 **CodeBuddy Code**，或按[腾讯官方安装说明](https://www.workbuddy.cn/docs/cli/installation)手动安装。先查看[软件许可和服务条款](THIRD_PARTY.md#命令行工具)。默认接入使用官方 CLI 提供的国内微信登录。使用其他登录方式时，可先在终端运行 `codebuddy` 完成官方授权，再回工作台重新检测。工作台需要能启动支持 [ACP](https://www.workbuddy.cn/docs/cli/acp) 的命令行版本。只安装 WorkBuddy 桌面端时请单独核实 CLI。
+
+工作台先查系统命令、常用安装位置，再查 `.local/codebuddy/`。项目内安装不修改 PATH。更新[固定版本](vendor/codebuddy.py)时核实每个平台的归档名称、大小、SHA-256、文件布局和登录方式，运行[原生探针](tests/probe_codebuddy.py)。只支持文字对话，不开放工具、文件或任务执行。
+
+### 新增文字助手
+
+1. 继承 [TextCLI](sessions/agent_cli.py)，提供稳定的标识、显示名、检查、发送和取消能力。在 `registered()` 中注册一次。只支持手动安装的适配器提供官方说明链接和登录提示即可。
+2. 可选安装器提供 `current_package` 和 `install`，使用[共用安装流程](vendor/native.py)，不要接受用户输入的下载命令。授权由官方程序完成，返回后重新核验。
+3. 发送前调用一次 `before_send()`。只有确认取消才抛出 `Cancelled`，否则保留结果未知供本人核对。不要把命令行参数、工具凭据、另一助手的会话或错误原文交给模型。
+4. 运行[多助手测试](tests/test_conversations.py)和自己的隔离探针。已在运行的目标和持久队列需要保留旧标识。需要工具或自动任务的适配器必须另行实现对应的授权、交付和锁语义。
+
 ### GitLab 与钉钉
 
 GitLab 使用 Python HTTPS 客户端，不需要安装 GitLab CLI。用户在可信环境单独配置最小只读权限的令牌。只在 `tokenEnv` 写变量名，服务进程需继承变量。不要把令牌拼入 URL。检查 `feed` 与事件契约是否相符，尤其注意流水线编号是字符串。

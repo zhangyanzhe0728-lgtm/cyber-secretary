@@ -17,6 +17,7 @@ from integrations.dingtalk_images import verified_download
 from configuration import ConfigurationConflict, validate_config, assess_sample, missing_tools
 from sessions import codex, turn_control
 from sessions.first_use import READY, needs_confirmation
+from sessions.text_session import require_lookup
 
 
 def records(directory, data):
@@ -113,6 +114,14 @@ def activity(config, secretary, agents, closed_limit=100):
                 if info.get('error'):
                     info['error']=mask(info['error'])
                 jobs[ident]['receipts'].append(dict(part=part, **info))
+    # 纯对话没有外发回执，每个会话单独读取，避免把多份记录合并进一次 SQL 参数列表。
+    if hasattr(secretary, 'conversations'):
+        for session in secretary.conversations.text.values():
+            with session.db() as db:
+                for row in db.execute('SELECT id,status,created_at FROM jobs ORDER BY rowid DESC LIMIT 500'):
+                    jobs[row['id']] = dict(status=row['status'], type=OWNER_MESSAGE, source=CHAT_SOURCE['id'],
+                        sender=session.engine.label, at=row['created_at'], task=None, provider=session.engine.key,
+                        receipts=[])
     if type(closed_limit) is not int or not 1<=closed_limit<=2**31-1:
         raise ValueError('请指定有效的已完成事项数量')
     with agents.db() as db:
@@ -188,6 +197,8 @@ def owner_message(data, config, secretary):
     """只接收本页的文本。目标、事件类型和授权均由工作台确定。"""
     steering = data['op']=='steerTurn'
     base = {'op', 'requestKey', 'text', 'threadId', 'revision'}
+    if 'selection' in data and hasattr(secretary, 'conversations'):
+        base.add('selection')
     if steering:
         if set(data) != base | {'jobId','turnId'}:
             raise ValueError('引导只接受当前目标和消息正文')
@@ -225,13 +236,43 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
                  if 'answerTo' in data else None)
     # 与正常投递保持相同加锁顺序。在核对目标与入队之间，禁止归档或切换配置。
     with journal.lock, secretary.lock, config.lock:
+        chats = getattr(secretary, 'conversations', None)
+        session = chats.current(data.get('selection', chats.primary_key)) if chats else secretary
+        target = 'secretary' if session is secretary else 'chat/' + session.engine.key
+        with journal.db() as db:
+            prior = db.execute('SELECT state,payload,target FROM inbox WHERE id=?', (event.id,)).fetchone()
+        if prior and prior['target'] != target:
+            raise ValueError('同一事件标识不能更换目标或提交内容')
         with secretary.db() as db:
             if db.execute('SELECT 1 FROM turn_guidance WHERE id=?',(event.id,)).fetchone():
                 raise ValueError('消息已作为本轮引导提交，不能再次入队')
+        with session.db() as db:
             delivered = db.execute('SELECT 1 FROM jobs WHERE id=?', (event.id,)).fetchone()
         doc = config.read()
-        with journal.db() as db:
-            prior = db.execute('SELECT state,payload FROM inbox WHERE id=?', (event.id,)).fetchone()
+        if session is not secretary:
+            if data['enable'] or 'answerTo' in data or 'connection' in data:
+                raise ValueError('纯对话不能启用其他助手或回答其他会话的问题')
+            if prior and (delivered or prior['state'] not in ('pending', 'failed')):
+                # 原投递已落库时仅核对不可变的目标及正文，配置更新或撤权不能使回执丢失。
+                matches, state = journal.route(doc, event, session.enqueue, target)
+                return dict(id=event.id, state=state, matches=matches, revision=doc['revision'],
+                            enabled=doc['secretary']['enabled'])
+            if data['revision'] != doc['revision'] or data['threadId'] != session.thread_id:
+                raise ConfigurationConflict('当前配置或会话已变化，请核对后再发')
+            require_lookup(doc)
+            phase = session.first_use.handle({'action': 'status'})['phase']
+            if phase not in ('idle', 'ready', 'checking'):
+                raise ValueError('原助手尚未连接，请先完成登录并重新检测')
+            with session.lock, session.db() as db:
+                if session.error or session.stopping.is_set():
+                    raise ValueError('会话暂不可用，请检查连接设置')
+                if (db.execute("SELECT 1 FROM jobs WHERE status='uncertain' LIMIT 1").fetchone()
+                        and not db.execute('SELECT 1 FROM jobs WHERE id=?', (event.id,)).fetchone()):
+                    raise ValueError('请先核对上一条消息的结果，再发送')
+                chats.remember()
+                matches, state = journal.route(doc, event, session.enqueue, target)
+            return dict(id=event.id, state=state, matches=matches, revision=doc['revision'],
+                        enabled=doc['secretary']['enabled'])
         # 响应丢失后即使已建会或用户已停用，也只返回原凭据，绝不重新启用。
         if not prior or (prior['state'] in ('pending', 'failed') and not delivered):
             if prior:
@@ -249,10 +290,7 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
             if 'answerTo' in data:
                 config.setup.check_question(secretary, data)
             settings = doc['secretary']
-            tools = settings['mcpServers']['events']
-            if (not tools['enabled'] or 'get_event_definition' not in settings['availableTools']
-                    or not any(t['name'] == 'get_event_definition' for t in tools['tools'])):
-                raise ValueError('请在工具与授权和秘书配置中启用事件定义查询，再发送')
+            require_lookup(doc)
             with secretary.db() as db:
                 waiting = {r[0] for r in db.execute(
                     "SELECT DISTINCT status FROM jobs WHERE status IN ('pending','running','uncertain')")}
@@ -277,6 +315,8 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
             if not prior:
                 # 建会期间的追加消息可能优先出队。投递前逐条绑定，失败重投不得覆盖原确认。
                 secretary.bind_connection(event.id, data.get('connection'))
+        if chats:
+            chats.remember()
         matches, state = journal.route(doc, event, secretary.enqueue, condition=condition)
         return dict(id=event.id, state=state, matches=matches, revision=doc['revision'],
                     enabled=doc['secretary']['enabled'])
@@ -284,6 +324,9 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
 
 def workspace(data, config, secretary, agents, messenger):
     method = data['op']
+    chats = getattr(secretary, 'conversations', None)
+    if method == 'connections' and chats:
+        return chats.configure(data)
     if method=='taskDetail':
         task=agents.task(data['taskId'])
         info=agents.snapshot(task,read_only=True)
@@ -310,7 +353,8 @@ def workspace(data, config, secretary, agents, messenger):
         with journal.lock, secretary.lock, journal.db() as db:
             row = db.execute('SELECT state FROM inbox WHERE id=? AND source=? AND type=?',
                              (event.id, event.sourceId, event.type)).fetchone()
-            with secretary.db() as jobs:
+            target = chats.for_job(event.id) if chats else secretary
+            with target.db() as jobs:
                 job = jobs.execute('SELECT status FROM jobs WHERE id=?',(event.id,)).fetchone()
             doc = config.read()
         return dict(id=event.id, state=row['state'] if row else 'unknown', revision=doc['revision'],
@@ -380,8 +424,22 @@ def workspace(data, config, secretary, agents, messenger):
     if method == 'retryDelivery':
         return messenger.reply_origin({'reportId':data['id']}, agents, retry=True)
     if method in ('stop','resume'):
+        if method == 'stop' and ('provider' in data or 'turnId' in data):
+            if (not chats or set(data) != {'op','id','provider','turnId'}
+                    or not all(isinstance(data[k], str) and data[k] for k in ('provider', 'turnId', 'id'))):
+                raise ValueError('请指定要中断的原始轮次')
+            target = chats.for_job(data['id'])
+            if target is not chats.session(data['provider']):
+                raise ConfigurationConflict('消息与助手不匹配，请刷新会话')
+            return dict(status=target.interrupt(data['id'], data['turnId']))
         target = agents.session(agents.task(data['task'])) if data.get('task') else secretary
         if method == 'stop':
+            if target is secretary and chats:
+                target = chats.for_job(data['id'])
+                # 旧页没有轮次和排队版本，仅允许取消首次排队，绝不兜底为中断运行中的轮次。
+                if not target.cancel_queued(data['id'], data.get('queueVersion', 0)):
+                    raise ConfigurationConflict('这次排队已结束，请刷新后核对当前任务')
+                return dict(status='stopped')
             return dict(status=target.interrupt(data['id']))
         if target.turn_id or target.requests:
             raise ValueError('会话仍在执行或等待确认')

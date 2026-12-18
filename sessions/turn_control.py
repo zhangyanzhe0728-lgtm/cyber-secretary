@@ -54,6 +54,9 @@ def steer(session, config, ident, data):
     if not all(isinstance(s,str) and 0<len(s)<=256 for s in (thread,job,turn)):
         raise ValueError('请核对当前秘书会话和执行轮次')
     with config.journal.lock, session.lock, config.lock:
+        chats = getattr(session, 'conversations', None)
+        if chats and chats.current(data.get('selection', chats.primary_key)) is not session:
+            raise ValueError('当前助手不支持补充正在执行的任务')
         if session.identity_task_id!='secretary':
             raise PermissionError('只允许引导秘书本轮')
         with session.db() as db:

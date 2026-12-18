@@ -1,0 +1,245 @@
+'use strict';
+// 助手选择只决定下一次投递。消息、审批和中断由其原始的会话处理。
+let conversation={selection:'codex',provider:'codex',name:'Codex',textOnly:false,providers:[]};
+const connections=(()=>{
+  const choices=$('#conversation-choices'),select=$('#conversation-select'),check=$('#conversation-check');
+  const picker=$('#assistant-picker'),flag=$('#first-flag'),menu=$('#assistant-menu');
+  const stored=new Map(),stopping=new Set();
+  let picked='',switching=false,expected='',savedRuns=[],loaded=false,externalDraft=false,preparing=null;
+  const entries=()=>conversation.providers||[];
+  const current=()=>entries().find(item=>item.id===conversation.provider);
+  const capability=p=>p.textOnly?'仅对话':'对话与自动任务';
+  function row(p,where){
+    const selected=p.id===(where==='settings'?picked:conversation.provider);
+    const ready=firstUse.ready(p),status=firstUse.label(p);
+    const action=firstUse.labelAction(p);
+    const summary=where==='start'&&firstUse.simpleAction(p)?capability(p):[status,capability(p)].join(' · ');
+    const next=where==='settings'?'':ready?selected?'✓':'›':action;
+    const icon=p.textOnly?'<path d="M7 7 2 12l5 5M17 7l5 5-5 5M15 3 9 21"/>':
+      '<rect x="2" y="3" width="20" height="18" rx="4"/><path d="m7 9 3 3-3 3m6 0h4"/>';
+    return '<button type="button" data-assistant="'+esc(p.id)+'"'+
+      (where==='settings'?' aria-pressed="'+selected+'"':ready&&selected?' aria-current="true"':'')+
+      (switching||firstUse.busy(p)?' disabled':'')+'>'+
+      (where==='settings'?'':'<span class="assistant-mark" aria-hidden="true"><svg viewBox="0 0 24 24">'+icon+'</svg></span>')+
+      '<span><strong>'+esc(p.name)+'</strong><small>'+esc(summary)+'</small></span>'+
+      (next?'<span class="assistant-next">'+esc(next)+'</span>':'')+'</button>';
+  }
+  function paintList(box,where){
+    const html=entries().map(p=>row(p,where)).join('');
+    if(box.dataset.render===html)return;
+    const focused=box.contains(document.activeElement)?document.activeElement.dataset.assistant:null;
+    box.innerHTML=html;box.dataset.render=html;
+    if(focused)[...box.children].find(b=>b.dataset.assistant===focused)?.focus({preventScroll:true});
+  }
+  function paint(){
+    const active=current(),usable=entries().some(p=>firstUse.ready(p));
+    const vague=!active||(!usable&&conversation.automatic&&!secretaryMessages.size);
+    const waiting=firstUse.busy(),plan=$('#assistant-plan');
+    picker.hidden=!entries().length;
+    flag.disabled=switching||!entries().length;
+    const name=preparing?preparing.entry.shortName+' 连接中…':vague?(waiting?'正在检测':'选择助手'):active.name;
+    $('#conversation-name').textContent=name;
+    plan.textContent=preparing||vague?'':firstUse.label(active,true);
+    plan.hidden=!plan.textContent;
+    flag.dataset.tone=vague||preparing?'idle':firstUse.ready(active)?'ready':'warn';
+    flag.setAttribute('aria-label',[name,plan.textContent,'切换助手'].filter(Boolean).join('，'));
+    paintList($('#assistant-list'),'menu');
+    $('#assistant-refresh').disabled=waiting||switching||firstUse.detecting();
+    $('#assistant-hint').textContent=savedRuns.length?'切换只影响新消息，原任务继续处理。':'保留本机聊天记录，不会自动转发给其他助手。';
+    if(!$('#assistant-start').hidden)paintList($('#assistant-start'),'start');
+    if(!entries().some(p=>p.id===picked))picked=active?.id||entries()[0]?.id;
+    const entry=entries().find(p=>p.id===picked);
+    if(!entry)return;
+    paintList(choices,'settings');
+    const same=entry===active,ready=firstUse.ready(entry);
+    check.disabled=waiting||switching||firstUse.detecting();
+    select.disabled=firstUse.busy(entry)||switching;
+    check.hidden=false;
+    select.textContent=waiting?'正在检测…':!ready?firstUse.labelAction(entry):same?'进入会话':'切换并返回会话';
+    $('#conversation-current').textContent=active?'当前使用 '+active.shortName:'请选择助手';
+    const note=$('#conversation-note');
+    let html='<p>切换只影响新消息。已接收的任务、审批和授权仍由原助手处理。</p>';
+    if(entry.textOnly)html+='<p>仅支持文字对话，不执行工具或自动任务。'+esc(entry.loginHint)+'</p>';
+    if(entry.installUrl&&!ready)html+='<a href="'+esc(entry.installUrl)+'" target="_blank" rel="noopener noreferrer">官方安装说明 ↗</a>';
+    if(note.dataset.render!==html){note.innerHTML=html;note.dataset.render=html}
+  }
+  function openMenu(open){
+    menu.hidden=!open;
+    flag.setAttribute('aria-expanded',String(open));
+    if(open)paint();
+  }
+  function returnToChat(){
+    openMenu(false);
+    navigate('secretary-chat');
+    action(()=>refreshSecretary(true));
+  }
+  async function choose(entry,automatic=false,review=false){
+    if(switching||!entry&&!automatic)return;
+    openMenu(false);
+    const settings=!$('#view-secretary').hidden;
+    const errorBox=settings?'#conversation-error':'#owner-error';
+    if(sendingOwner||checkingReceipt||setupBusy)
+      return showError(errorBox,Error('正在核对当前操作，请稍后切换。'));
+    if(preparing){
+      preparing=null;updateComposer();
+      if(entry===current()&&!settings)return;
+    }
+    if(!automatic&&!review&&!firstUse.ready(entry))return firstUse.begin(entry);
+    const previous=conversation.selection;
+    // 检测结果可能已由另一页使用。只主动复查一次，等待期间仍可选回原助手。
+    for(let n=0;n<2;n++){
+      let proof={};
+      if(!automatic&&!review&&entry.textOnly){
+        // 连接较慢时允许随时选回原助手，不让等待中的检测替用户保存偏好。
+        const intent=preparing={entry};
+        const status=await firstUse.verify(entry);
+        if(preparing!==intent)return;
+        preparing=null;
+        if(previous!==conversation.selection||!firstUse.ready(entry)){
+          updateComposer();
+          if(previous===conversation.selection)showError(errorBox,Error('连接状态已变化，请核对后重新连接。'));
+          return;
+        }
+        proof={verified:status.attempt||''};
+      }
+      switching=true;
+      showError(errorBox,null);updateComposer();
+      try{
+        const data=await ws('connections',automatic?{action:'recommend',selection:previous}:
+          {action:review?'review':'select',provider:entry.id,selection:previous,...proof});
+        if(data.recheck){
+          if(!n&&previous===conversation.selection)continue;
+          throw Error('连接检测结果已过期，请重新选择助手。');
+        }
+        if(!automatic){
+          const checked=data.providers.find(p=>p.id===entry.id);
+          firstUse.update(checked);
+          if(data.current!==entry.id)throw Error('连接状态已变化，请核对后重新连接。');
+        }
+        if(!automatic&&data.selection!==previous)expected=data.selection;
+        if(!automatic)firstUse.resume();
+        if(!automatic&&settings&&!$('#view-secretary').hidden)navigate('secretary-chat');
+        if(automatic&&data.selection===previous)return;
+        await refreshSecretary(true);
+        return;
+      }catch(error){
+        showError(errorBox,error);
+        if(error.status===409)action(refreshSecretary);
+        return;
+      }finally{
+        switching=false;updateComposer();
+      }
+    }
+  }
+  function adopt(next,runs=[]){
+    if(!next)return;
+    const changed=conversation.selection!==next.selection;
+    if(loaded&&changed){
+      const different=conversation.provider!==next.provider;
+      if(different){
+        // 普通草稿留在输入框。与审批、旧轮次或丢失回执绑定的草稿仅在原助手恢复。
+        const own=stored.get(next.provider);
+        const bound=questionDraft||pendingSubmission(ownerText.value.trim());
+        // 已改写的普通草稿可以随用户切换。旧回执单独保存，不用空白覆盖新稿。
+        const keep=bound||own?.text&&ownerText.value;
+        if(keep||pendingOwner){
+          stored.set(conversation.provider,{pendingOwner,...(keep?{
+            text:ownerText.value,draftTurn,questionDraft,questionAtEdit}: {})});
+        }
+        if(bound||own?.text){
+          ownerText.value=own?.text||'';
+          draftTurn=own?.draftTurn||null;
+        }
+        pendingOwner=own?.pendingOwner||null;
+        questionDraft=own?.questionDraft||null;
+        questionAtEdit=own?.questionAtEdit||null;
+        if(pendingOwner)pendingOwner.payload.selection=next.selection;
+        stored.delete(next.provider);
+        externalDraft=!!ownerText.value&&!own?.text&&expected!==next.selection;
+      }else if(pendingOwner)pendingOwner.payload.selection=next.selection;
+      setupReview=null;setupCard.remove();delete setupCard.dataset.signature;
+      const requests=$('#secretary-requests');
+      requests.hidden=true;
+      for(const input of requests.querySelectorAll('[data-secret]'))input.value='';
+      secretaryThreadId=null;ownerTurn=null;ownerBacklog=0;
+      showError('#owner-error',externalDraft?Error('当前助手已变化，请核对草稿接收方。'):null);
+      $('#chat-scope').hidden=true;$('#chat-capabilities').setAttribute('aria-expanded','false');
+      ownerText.style.height='auto';
+    }
+    if(changed||expected===next.selection)expected='';
+    if(loaded&&conversation.primaryThreadId&&conversation.primaryThreadId!==next.primaryThreadId){
+      secretaryMessages.clear();secretaryHistoryLoaded=false;secretaryHasOlder=false;
+      $('#secretary-jobs').replaceChildren();secretaryScrollToLatest=true;
+    }
+    conversation=next;loaded=true;
+    if(changed||!picked)picked=next.provider;
+    $('#chat-info .runtime-status')?.toggleAttribute('hidden',next.textOnly);
+    savedRuns=runs;paintRuns();
+  }
+  function paintRuns(){
+    const box=$('#owner-runs');
+    const key=run=>JSON.stringify([run.jobId,run.turnId]);
+    for(const k of stopping)if(!savedRuns.some(run=>key(run)===k))stopping.delete(k);
+    box.hidden=!savedRuns.length;
+    const signature=JSON.stringify([savedRuns,conversation.provider,[...stopping]]);
+    if(box.dataset.render===signature)return;
+    box.dataset.render=signature;
+    box.replaceChildren();
+    for(const run of savedRuns){
+      const row=document.createElement('div'),title=document.createElement('strong');
+      const state=document.createElement('span'),button=document.createElement('button');
+      const background=run.provider!==conversation.provider;
+      const label=run.name+' · '+(run.preview||eventType(run.type)?.name||'当前任务');
+      title.textContent=label;
+      state.textContent=stopping.has(key(run))?'中断中…':background?'后台处理中':'处理中';
+      button.type='button';button.className='interrupt-turn';
+      button.textContent='中断本轮';button.dataset.interrupt=run.provider;
+      button.setAttribute('aria-label','中断本轮，'+label);
+      button.disabled=!run.turnId||stopping.has(key(run));
+      button.onclick=async()=>{
+        if(button.disabled)return;
+        stopping.add(key(run));paintRuns();
+        try{
+          const result=await ws('stop',{provider:run.provider,id:run.jobId,turnId:run.turnId});
+          if(result.status!=='interrupting')throw Error('尚未确认中断，请刷新核对。');
+        }catch(error){
+          stopping.delete(key(run));paintRuns();showError('#owner-error',error);
+        }
+        action(refreshSecretary);
+      };
+      row.append(title,state,button);box.append(row);
+    }
+  }
+  $('#review-primary').onclick=()=>choose(entries().find(p=>!p.textOnly),false,true);
+  flag.onclick=()=>openMenu(menu.hidden);
+  document.addEventListener('click',e=>{if(!picker.contains(e.target))openMenu(false)});
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&!menu.hidden){openMenu(false);flag.focus()}
+  });
+  picker.addEventListener('focusout',e=>{if(e.relatedTarget&&!picker.contains(e.relatedTarget))openMenu(false)});
+  $('#assistant-refresh').onclick=()=>firstUse.refresh();
+  for(const area of [$('#assistant-start'),$('#assistant-list'),choices])area.onclick=e=>{
+    const button=e.target.closest('button[data-assistant]');
+    if(!button||button.disabled)return;
+    const key=button.dataset.assistant;
+    if(area===choices){picked=key;paint();return}
+    choose(entries().find(p=>p.id===key));
+  };
+  $('#chat-capabilities').onclick=()=>{
+    const scope=$('#chat-scope');scope.hidden=!scope.hidden;
+    $('#chat-capabilities').setAttribute('aria-expanded',String(!scope.hidden));
+  };
+  $('#chat-settings').onclick=()=>{openMenu(false);$('[data-view="secretary"]').click()};
+  $('#return-chat').onclick=returnToChat;
+  check.onclick=()=>firstUse.refresh();
+  select.onclick=()=>choose(entries().find(p=>p.id===picked));
+  function verifyDraft(){
+    if(externalDraft&&!confirm('当前助手已变化。确认将这份草稿发送给 '+conversation.name+' 吗？'))return false;
+    externalDraft=false;return true;
+  }
+  ownerText.addEventListener('input',()=>{if(!ownerText.value)externalDraft=false});
+  return {adopt,paint,choose,current,entries,openMenu,verifyDraft,
+    review:id=>choose(entries().find(p=>p.id===id),false,true),
+    busy:()=>switching||!!preparing||!!expected,running:()=>savedRuns.some(r=>r.provider===conversation.provider),
+    load:()=>{picked=conversation.provider;paint()}};
+})();

@@ -44,6 +44,7 @@ class Journal:
     def __init__(self, path):
         self.path = path
         self.lock = threading.RLock()
+        self.destinations = {}
         with self.db() as db:
             db.executescript('''
             CREATE TABLE IF NOT EXISTS inbox(
@@ -197,7 +198,12 @@ class Journal:
                     if action != 'internal':
                         raise ValueError('冲突只能选择仅内部处理或忽略')
                 try:
-                    self.deliver(json.loads(row['payload']), deliver)
+                    # 非默认目标只能恢复到原队列。没有装配相应连接时继续保留，禁止回退。
+                    target = row['target'] or 'secretary'
+                    destination = deliver if target == 'secretary' else self.destinations.get(target)
+                    if destination is None:
+                        raise ValueError('原投递目标不可用，已保留原事件')
+                    self.deliver(json.loads(row['payload']), destination)
                 except Exception:
                     if ident:
                         raise

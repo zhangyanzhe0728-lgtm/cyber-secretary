@@ -4,12 +4,15 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from unittest.mock import Mock, patch
 from urllib.request import Request, build_opener, ProxyHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from main import main
 from sessions.codex import CodexConnection, CodexSession
+from sessions.agent_cli import Cancelled, ConnectionIssue
+from sessions.codebuddy import CodeBuddy
 from vendor import codex as distribution
 from directory_fixture import Directory, alternative_guide
 
@@ -43,6 +46,51 @@ class LocalLogin:
 
 
 local_login = LocalLogin()
+
+
+class ChatFixture(CodeBuddy):
+    def __init__(self):
+        self.case = os.environ.get('SECRETARY_UI_FIRST')
+        self.available = self.case in ('both','slow','codebuddy','login','codexOnly','buddyOnly','limited') or (
+            os.environ.get('SECRETARY_UI_CONNECTIONS') == '1' or os.environ.get('SECRETARY_UI_GUIDANCE') == '1')
+        self.logged = self.available and self.case not in ('login', 'codexOnly')
+        self.installer = self
+
+    def current_package(self):
+        return True
+
+    def install(self, cancel, progress):
+        progress(54)
+        if cancel.wait(.65):
+            raise InterruptedError()
+        self.available = True
+
+    def installed(self):
+        return self.available
+
+    def check(self):
+        if not self.logged:
+            raise ConnectionIssue('login')
+
+    def check_access(self, cancel):
+        self.check()
+
+    def authorize(self, cancel):
+        if cancel.wait(.8):
+            raise InterruptedError()
+        self.logged = True
+
+    def complete(self, prompt, before_send, cancel):
+        doc = json.loads(prompt)
+        assert 'Codex 专用草稿' not in prompt
+        before_send()
+        if doc['event']['data']['text'] == '停止测试':
+            if cancel.wait(25):
+                raise Cancelled()
+            raise AssertionError('缺少停止请求')
+        if doc['history']:
+            return '已按上次对话整理成一句话。'
+        return '周三　小林提交初稿。周五　小周核对数据。'
 
 
 class BrowserDirectory(Directory):
@@ -168,7 +216,13 @@ def simulate_guidance(session, text):
 
 def respond(session, method, params, timeout=None):
     if method == 'account/read':
-        return dict(account=dict(type='chatgpt') if local_login.logged_in else None, requiresOpenaiAuth=True)
+        if os.environ.get('SECRETARY_UI_FIRST')=='slow':
+            time.sleep(3.6)
+        return dict(account=dict(type='chatgpt',planType='plus') if local_login.logged_in else None,
+                    requiresOpenaiAuth=True)
+    if method == 'account/rateLimits/read':
+        used = 100 if os.environ.get('SECRETARY_UI_FIRST')=='limited' else 28
+        return {'rateLimits':{'primary':{'usedPercent':used}}}
     if method == 'account/login/start':
         local_login.logins += 1
         local_login.opens = 0
@@ -180,6 +234,11 @@ def respond(session, method, params, timeout=None):
         assert '只保留三点' in params['input'][0]['text']
         finish(session,session.turn_id,'好的，这份简报只保留三点。')
         return dict(turnId=params['expectedTurnId'])
+    if method=='turn/interrupt':
+        assert params['threadId']==session.thread_id and params['turnId']==session.turn_id
+        session.notifications.put(dict(method='turn/completed', params=dict(threadId=session.thread_id,
+                                         turn=dict(id=session.turn_id, status='interrupted'))))
+        return {}
     if method == 'thread/loaded/list':
         return dict(data=[session.thread_id])
     if method == 'mcpServerStatus/list':
@@ -215,7 +274,8 @@ def respond(session, method, params, timeout=None):
                 'threadId':session.thread_id,'turnId':turn, 'itemId':'question','isBlocking':True,
                 'questions':[dict(id='format',header='格式',question='怎样呈现？',
                     options=[dict(label='要点',description='便于浏览'),dict(label='段落',description='连续说明')]),
-                    dict(id='note',header='补充',question='补充说明',options=None)]})
+                    dict(id='note',header='补充',question='补充说明',options=None),
+                    dict(id='local',header='本机',question='授权方式',isSecret=True)]})
         else:
             finish(session,turn,simulate_guidance(session, event['data']['text']))
         return dict(turn=dict(id=turn))
@@ -237,7 +297,8 @@ def respond(session, method, params, timeout=None):
 
 def approve(session,message):
     if message['id']==9:
-        assert message['result']['answers']=={'format':{'answers':['要点，最多三项']},'note':{'answers':['仅内部使用']}}
+        assert message['result']['answers']=={'format':{'answers':['要点，最多三项']},'note':{'answers':['仅内部使用']},
+                                             'local':{'answers':['本机处理']}}
         finish(session,session.requests['9']['params']['turnId'],'已收到格式要求。')
         return
     assert message['id']==0 and message['result']==dict(action='accept',content={})
@@ -267,7 +328,15 @@ if __name__ == '__main__':
         demo.installed = demo.logged_in = False
         directory = demo.mocks()
         directory.enter_context(patch('integrations.dingtalk.DingTalkStream.start', stream_start))
-    with (directory, patch('sessions.codex.codex_command', return_value=['mock']),
+    connections = os.environ.get('SECRETARY_UI_CONNECTIONS') == '1'
+    first = os.environ.get('SECRETARY_UI_FIRST')
+    if connections or first in ('both','slow','codexOnly','limited'):
+        local_login.installed = local_login.logged_in = True
+    elif first == 'buddyOnly':
+        local_login.installed = True
+    with (directory, patch('sessions.codex.codex_command', return_value=['mock'],
+                           side_effect=distribution.MissingCLI if first in ('empty','codebuddy','login') else None),
+          patch('sessions.codebuddy.CodeBuddy', ChatFixture),
           patch.object(distribution, 'current_package', return_value=distribution.PACKAGES['win32','x64']),
           patch.object(distribution, 'install', local_login.install),
           patch('sessions.first_use.webbrowser.open',local_login.open),

@@ -1,19 +1,17 @@
 """工作台本人首次使用 Codex。只检查接入和登录，不创建会话或投递事件。"""
 from contextlib import contextmanager
 import queue
-import secrets
 import threading
 import time
 from urllib.parse import urlsplit
 import webbrowser
 
 from vendor import codex as distribution
+from .access import CancellationUnknown, SetupAttempt
 
 
 READY = ('chatgpt', 'apiKey', 'provider')
 LOGIN_SECONDS = 300
-NEXT_ACTION = {'missing':'install', 'installFailed':'install', 'login':'login',
-               'timeout':'login', 'loginFailed':'login'}
 
 
 def account_mode(result, provider):
@@ -52,22 +50,46 @@ def needs_confirmation(thread_id, statuses, review, pending_mode):
     return bool(review or (not thread_id or pending_mode) and not waiting)
 
 
-class CancellationUnknown(Exception):
-    pass
+# 只向工作台返回已识别的套餐及粗粒度状态。无额度凭据时不推断可用或付费。
+PLANS = {'free': 'Free', 'go': 'Go', 'plus': 'Plus', 'pro': 'Pro', 'prolite': 'Pro Lite',
+         'team': 'Team', 'business': 'Business', 'enterprise': 'Enterprise', 'edu': 'Edu',
+         'businessusagebased': 'Business', 'enterpriseusagebased': 'Enterprise'}
 
 
-class FirstUse:
+def account_details(account, limits):
+    def plan(value):
+        return PLANS.get(value.lower().replace('_', '')) if isinstance(value, str) else None
+
+    buckets = limits.get('rateLimitsByLimitId')
+    bucket = buckets.get('codex') if isinstance(buckets, dict) else None
+    if not isinstance(bucket, dict):
+        bucket = limits.get('rateLimits')
+        if not isinstance(bucket, dict) or bucket.get('limitId') not in (None, 'codex'):
+            bucket = {}
+    label = plan(account.get('planType')) or plan(bucket.get('planType'))
+    result = {'plan': label} if label else {}
+    windows = [w for w in (bucket.get('primary'), bucket.get('secondary'))
+               if isinstance(w, dict) and type(w.get('usedPercent')) in (int, float)
+               and w['usedPercent'] >= 0 and (not w.get('resetsAt') or
+               type(w['resetsAt']) in (int, float) and w['resetsAt'] > time.time())]
+    credits = bucket.get('credits')
+    extra = isinstance(credits, dict) and (credits.get('unlimited') is True or credits.get('hasCredits') is True)
+    if bucket.get('rateLimitReachedType') or (not extra and any(w['usedPercent'] >= 100 for w in windows)):
+        result['quota'] = 'limited'
+    elif windows and all(w['usedPercent'] < 100 for w in windows):
+        result['quota'] = 'available'
+    return result
+
+
+class FirstUse(SetupAttempt):
+    can_reopen = True
+
     def __init__(self, client):
+        super().__init__(client.stopping, distribution)
         self.client = client
         self.client.login_completed = self.completed
         self.connection = threading.Lock()
-        self.lock = threading.Lock()
-        self.worker = None
-        self.offered = self.deferred = None
-        self.cancel = threading.Event()
-        self.reopen = threading.Event()
         self.results = None
-        self.state = {'phase': 'idle', 'attempt': ''}
 
     @contextmanager
     def _probe(self, *, wait=True):
@@ -86,7 +108,14 @@ class FirstUse:
         self.client.connect(timeout=15)
         provider = self.client.config.read()['secretary']['modelProvider']
         result = self.client.rpc('account/read', {'refreshToken': False}, timeout=10)
-        return account_mode(result, provider)
+        mode = account_mode(result, provider)
+        if mode == 'chatgpt' and threading.current_thread() is self.worker:
+            try:
+                limits = self.client.rpc('account/rateLimits/read', {}, timeout=5)
+            except Exception:
+                limits = {}
+            self.details = account_details(result['account'], limits if isinstance(limits, dict) else {})
+        return mode
 
     def require_ready(self, expected):
         """在配置锁之外再次核对，避免在不同计费方式下发送。"""
@@ -99,90 +128,6 @@ class FirstUse:
         except Exception:
             raise ValueError('无法核实 Codex 登录状态，请重新检测') from None
         verify_mode(mode, expected)
-
-    def handle(self, data):
-        action = data.get('action')
-        if action in ('status', 'check'):
-            if set(data) != {'action'}:
-                raise ValueError('检测请求无效')
-        elif action not in ('login', 'install', 'cancel', 'reopen') or set(data) != {'action', 'attempt'}:
-            raise ValueError('不支持的接入操作')
-        with self.lock:
-            if self.client.stopping.is_set():
-                raise ValueError('服务正在停止')
-            if action == 'status' or data.get('attempt', self.state['attempt']) != self.state['attempt']:
-                return self.state.copy()
-            phase = self.state['phase']
-            if self.worker:
-                if action == 'cancel':
-                    self.cancel.set()
-                    self.state['phase'] = 'cancelling'
-                elif action == 'reopen' and phase == 'authorizing':
-                    self.reopen.set()
-                elif action == self.offered:
-                    # 另一页正在自动检测。保留原页面的一次点击，检测结果仍然适用才执行。
-                    self.deferred = action
-                return self.state.copy()
-            if action in ('cancel', 'reopen'):
-                return self.state.copy()
-            if action != 'check' and action != NEXT_ACTION.get(phase):
-                raise ValueError('请先重新检测 Codex')
-            self._start(action)
-            return self.state.copy()
-
-    def _start(self, action):
-        self.cancel.clear()
-        self.reopen.clear()
-        self.deferred = None
-        self.offered = NEXT_ACTION.get(self.state['phase']) if action == 'check' else None
-        attempt = self.state['attempt'] if action == 'check' else ''
-        self.state = {'phase': 'checking', 'attempt': attempt or secrets.token_hex(12)}
-        self.worker = threading.Thread(target=self._run, args=(action,), daemon=True)
-        self.worker.start()
-
-    def _update(self, **changes):
-        with self.lock:
-            if self.cancel.is_set() or self.client.stopping.is_set():
-                raise InterruptedError()
-            if 'phase' in changes:
-                self.state = {'attempt': self.state['attempt']}
-            self.state.update(changes)
-
-    def _run(self, action):
-        phase = 'checkFailed'
-        failure = 'checkFailed'
-        try:
-            with self._probe():
-                try:
-                    phase = self._account()
-                except distribution.MissingCLI:
-                    if not distribution.current_package():
-                        phase = 'unsupported'
-                    elif action != 'install':
-                        phase = 'missing'
-                    else:
-                        failure = 'installFailed'
-                        self._update(phase='installing', progress=0)
-                        distribution.install(self.cancel, lambda n: self._update(progress=n))
-                        failure = 'checkFailed'
-                        self._update(phase='checking')
-                        phase = self._account()
-                if phase == 'login' and action in ('install', 'login'):
-                    failure = 'loginFailed'
-                    phase = self._login()
-        except CancellationUnknown:
-            phase = 'cancelUnknown'
-        except Exception:
-            # 原生错误可能携带本机路径、授权地址等内容。页面只看对应阶段。
-            phase = failure
-        finally:
-            with self.lock:
-                if self.cancel.is_set() and phase not in (*READY, 'cancelUnknown'):
-                    phase = 'cancelled'
-                self.state = {'phase': phase, 'attempt': self.state['attempt']}
-                self.worker = None
-                if self.deferred and NEXT_ACTION.get(phase) == self.deferred and not self.client.stopping.is_set():
-                    self._start(self.deferred)
 
     def completed(self, process, params):
         with self.lock:
@@ -237,10 +182,3 @@ class FirstUse:
                         raise CancellationUnknown()
                 except Exception:
                     raise CancellationUnknown() from None
-
-    def close(self):
-        with self.lock:
-            self.cancel.set()
-            worker = self.worker
-        if worker:
-            worker.join(timeout=4)

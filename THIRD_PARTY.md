@@ -4,17 +4,19 @@
 
 ## 命令行工具
 
-仓库和 GitHub 源码包包含本项目编写的接入代码与安装器，不包含以下两款 CLI 的源码或可执行文件。
+仓库和 GitHub 源码包包含本项目编写的接入代码与安装器，不包含以下 CLI 的源码或可执行文件。
 
 | 工具 | 版本 | 上游许可与声明 |
 | --- | --- | --- |
 | [OpenAI Codex CLI](https://github.com/openai/codex) | 优先使用本机版本。一键安装固定为 [0.179.0](https://github.com/openai/codex/releases/tag/rust-v0.179.0) | [Apache-2.0](https://github.com/openai/codex/blob/rust-v0.179.0/LICENSE) · [NOTICE](https://github.com/openai/codex/blob/rust-v0.179.0/NOTICE) |
+| [腾讯 CodeBuddy Code](https://www.workbuddy.cn/docs/cli/installation) | 优先使用本机版本。一键安装固定为 2.191.3 | [腾讯云代码助手软件许可及服务协议](https://cloud.tencent.com/document/product/301/106125) · [国际版服务协议](https://www.codebuddy.cn/document/term) |
 | [DingTalk Workspace CLI（dws）](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli) | 可选，安装脚本固定为 v1.0.71 | [Apache-2.0](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/v1.0.71/LICENSE) · [NOTICE](https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/v1.0.71/NOTICE) |
 
 - **Codex CLI** 仅在本人点击安装时，由[安装器](vendor/codex.py)从 npm 官方仓库下载 OpenAI 发布的 [@openai/codex](https://www.npmjs.com/package/@openai/codex) 对应平台包。安装器核对大小和预置 SHA-512 摘要，将原包内程序、资源和随附许可保存在本机 `.local/codex/`。也可自行[安装并登录](https://learn.chatgpt.com/docs/codex/cli)。[会话模块](sessions/codex.py) 通过标准输入输出调用本机的 [Codex App Server](https://learn.chatgpt.com/docs/app-server)。表中许可对应 [Codex 开源组件](https://learn.chatgpt.com/docs/open-source)。请按实际安装版本核对随附声明。客户端和云服务另有使用条款，模型访问和用量取决于用户的账号。
+- **CodeBuddy Code** 由[安装器](vendor/codebuddy.py)在本人选择安装后从腾讯的官方发行地址下载独立版，核对字节数和预置 [SHA-256](https://acc-1258344699.cos.accelerate.myqcloud.com/@tencent-ai/codebuddy-code/releases/download/2.191.3/checksums.txt)，在 `.local/codebuddy/` 保留原包文件。适配器使用官方公开的 [ACP 接口](https://www.workbuddy.cn/docs/cli/acp)与用户本机程序通信，授权、登录凭据和模型访问由该程序处理。安装前请阅读所用地区、账号和版本的适用条款。本项目不提供腾讯账号、服务或程序的再分发授权。
 - **钉钉 CLI** 仅在用户通过会话卡选择安装或手动运行[安装脚本](vendor/dingtalk/install.py)时从[上游发行页](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71)下载。脚本校验 SHA-256，将程序及原包的 `LICENSE`、`NOTICE` 一起保存在本机 `vendor/dingtalk/` 目录。[授权和目录](integrations/dingtalk_access.py)与[消息接入](integrations/dingtalk.py)调用该程序。访问企业数据须先取得[企业管理员授权](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/v1.0.71/README_zh.md)。将消息或附件交给模型前，另请核对[数据去向](SECURITY.md#数据去向)和组织规定。
 
-分享时建议直接转发仓库链接。若自行把 CLI 或其代码打包分发，请核对实际版本及其依赖的许可，随包提供适用的许可文本，保留相关版权和 `NOTICE` 声明，并在修改过的上游文件中标明改动。参见 [Apache-2.0 第 4 条](https://www.apache.org/licenses/LICENSE-2.0)。
+分享时建议直接转发仓库链接。若另行打包分发，先核实具体发行物和依赖是否允许再分发。对于上述 Apache-2.0 组件，请随包提供适用的许可文本，保留相关版权和 `NOTICE` 声明，并在修改过的上游文件中标明改动。参见 [Apache-2.0 第 4 条](https://www.apache.org/licenses/LICENSE-2.0)。
 
 ## Python 运行依赖
 

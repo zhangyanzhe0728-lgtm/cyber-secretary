@@ -1,41 +1,189 @@
 'use strict';
-// 复用本人消息表单。接入请求只携带操作名与本次尝试标识，不读写消息正文。
+// 检查、安装和授权不读取草稿，也不调用消息接口。每个助手只轮询自己的接入尝试。
 const firstUse=(()=>{
-  const ready=new Set(['chatgpt','apiKey','provider']);
-  const busy=new Set(['checking','installing','authorizing','cancelling']);
-  const canSkip=new Set(['missing','login','timeout','installFailed','loginFailed','cancelUnknown','checkFailed','unsupported','offline']);
+  const connected=new Set(['chatgpt','apiKey','provider','ready']);
+  const working=new Set(['checking','installing','authorizing','cancelling']);
   const account=$('#first-account'),primary=$('#first-action'),alternate=$('#first-alt');
-  const progress=$('#first-progress'),later=$('#first-later');
-  const idle={phase:'checking'};
-  let state=idle,context='',timer=0,serial=0,skipped=false,pending=false,painted='';
-
-  function reset(key){
-    clearTimeout(timer);serial++;
-    state=idle;context=key;skipped=false;pending=false;painted='';
+  const progress=$('#first-progress'),later=$('#first-later'),dialog=$('#assistant-dialog');
+  const buttons=$('#first-actions'),foot=$('#first-foot'),form=$('#owner-form');
+  const phases={checking:'正在检测',missing:'未安装',login:'已安装 · 待登录',authorizing:'等待授权',
+    apiKey:'API Key',provider:'自定义服务',chatgpt:'ChatGPT',ready:'已连接',unsupported:'需手动安装',
+    timeout:'检测超时',loginFailed:'登录未完成',installFailed:'安装未完成',installing:'正在安装',
+    cancelling:'正在取消',cancelUnknown:'待核对',restricted:'需要核对权限',launch:'启动失败',
+    cancelled:'已取消',offline:'暂时离线'};
+  const states=new Map(),pending=new Set(),timers=new Map(),probing=new Set(),checkedAt=new Map();
+  let modalAttempt='',closeRequested=false;
+  let scanning=false,started=false,modal=null,skipped=false,state={},lastContext='',mode=null;
+  const access=p=>states.get(p?.id)||{phase:'checking'};
+  const ready=p=>connected.has(access(p).phase)&&access(p).quota!=='limited';
+  const busy=p=>scanning||!!modal||probing.has(p?.id);
+  const detecting=()=>!!probing.size;
+  function label(p,short=false){
+    const {phase,plan,quota}=access(p);
+    if(quota==='limited')return !short&&plan?'ChatGPT '+plan+' · 额度受限':'额度受限';
+    if(phase==='chatgpt'){
+      const title=plan?'ChatGPT '+plan:'已登录 ChatGPT';
+      if(short)return plan||'已登录';
+      return title+(quota==='available'?' · 额度可用':' · 额度未核实');
+    }
+    if(!short&&phase==='ready')return '已连接 · 套餐与额度未核实';
+    if(!short&&phase==='apiKey')return 'API Key · 按量计费';
+    return phases[phase]||'检测失败';
   }
-  async function request(action){
-    const id=++serial;
-    clearTimeout(timer);
+  function next(p){
+    const phase=access(p).phase;
+    if(!p?.managed||access(p).quota==='limited')return 'check';
+    if(['missing','installFailed'].includes(phase))return 'install';
+    if(['login','loginFailed'].includes(phase))return 'login';
+    return 'check';
+  }
+  function labelAction(p){
+    if(probing.has(p.id))return '检测中…';
+    if(access(p).phase==='unsupported'||!p.managed)return '查看安装说明';
+    return {check:'重新检测',install:'安装并登录',login:'登录'}[next(p)];
+  }
+  async function request(p,action){
     const data={action};
-    if(!['check','status'].includes(action))data.attempt=state.attempt;
-    if(action!=='status'){
-      pending=true;painted='';primary.disabled=alternate.disabled=later.disabled=true;
+    if(p.textOnly)data.provider=p.id;
+    if(!['check','status'].includes(action))data.attempt=access(p).attempt;
+    try{return await api('secretary/first-use',data)}
+    catch{return {phase:'offline'}}
+  }
+  function update(p){
+    if(p?.phase&&!['idle','installed'].includes(p.phase)&&!probing.has(p.id))
+      states.set(p.id,p);
+  }
+  function recommend(){
+    if(conversation.automatic&&!modal&&!skipped&&!pendingOwner&&!sendingOwner&&!checkingReceipt&&
+       !secretaryMessages.size&&!ownerText.value.trim()&&!connections.busy())
+      return connections.choose(null,true);
+  }
+  function remember(p,result){
+    states.set(p.id,result);
+    if(result.phase==='ready')checkedAt.set(p.id,performance.now());
+    else checkedAt.delete(p.id);
+  }
+  async function probe(p,result){
+    probing.add(p.id);
+    if(!result)result=await request(p,'check');
+    while(working.has(result.phase)){
+      states.set(p.id,result);
+      await new Promise(resolve=>setTimeout(resolve,350));
+      result=await request(p,'status');
     }
+    remember(p,result);
+    probing.delete(p.id);
+    if(!scanning)updateComposer();
+  }
+  async function verify(p){
+    if(!checkedAt.has(p.id)||performance.now()-checkedAt.get(p.id)>4000){
+      const checking=probe(p);
+      updateComposer();
+      await checking;
+    }
+    checkedAt.delete(p.id);
+    return access(p);
+  }
+  async function refresh(){
+    if(busy()||detecting()||!connections.entries().length)return;
+    started=true;scanning=true;skipped=false;
+    const at=conversation.selection;
+    for(const p of connections.entries())states.set(p.id,{phase:'checking'});
+    updateComposer();
+    let remaining;
     try{
-      const result=await api('secretary/first-use',data);
-      if(id!==serial)return;
-      state=result;
-      if(state.phase==='cancelled')return request('check');
-      if(busy.has(state.phase))timer=setTimeout(()=>request('status'),state.phase==='checking'?220:650);
-    }catch{
-      if(id!==serial)return;
-      state={phase:'offline'};
+      // 不让慢启动或另一页未完成的授权挡住其他助手，迟到的检测也不能换走正在编辑的草稿。
+      const grace=new Promise(resolve=>setTimeout(resolve,1800));
+      const all=Promise.all(connections.entries().map(p=>probe(p)));
+      await Promise.race([all,grace]);
+      if(probing.size)remaining=all;
+      if(at===conversation.selection)await recommend();
+    }finally{
+      scanning=false;updateComposer();
     }
-    pending=false;
+    // 较晚的额度可能在推荐请求已发出、页面还未收到响应时返回。
+    if(remaining){
+      await remaining;
+      await recommend();
+      updateComposer();
+    }
+  }
+  function close(){
+    if(dialog.open)dialog.close();
+    if(!modal)return;
+    clearTimeout(timers.get(modal.id));
+    modal=null;modalAttempt='';closeRequested=false;
+    $('.compose-controls').prepend(account);
+    $('.send-options').before(buttons);
+    $('#chat-scope').before(progress);
+    $('#owner-error').before(foot);
     updateComposer();
   }
+  function dismiss(){
+    if(!modal)return;
+    if(pending.has(modal.id)){closeRequested=true;return}
+    if(modalAttempt&&working.has(access(modal).phase))advance('cancel',true);
+    else close();
+  }
+  async function advance(action,dismissing=false){
+    const p=modal;
+    if(!p||pending.has(p.id))return;
+    clearTimeout(timers.get(p.id));
+    pending.add(p.id);
+    if(action!=='status')primary.disabled=alternate.disabled=true;
+    if(action==='cancel')dismissing=true;
+    const result=await request(p,action);
+    pending.delete(p.id);
+    if(modal!==p)return;
+    const starting=action==='install'||action==='login';
+    const foreign=starting?!result.started:modalAttempt?result.attempt!==modalAttempt:
+      ['installing','authorizing','cancelling'].includes(result.phase);
+    if(result.phase!=='offline'&&foreign){
+      // 另一页已开始新尝试。旧弹窗只能观察，不能继续授权、取消或改投。
+      remember(p,result);
+      close();
+      if(working.has(result.phase))await probe(p,result);
+      return;
+    }
+    if(starting&&result.started)modalAttempt=result.attempt;
+    remember(p,result);
+    if(closeRequested){
+      closeRequested=false;
+      if(working.has(result.phase)&&!dismissing)return dismiss();
+      dismissing=true;
+    }
+    if(working.has(result.phase)){
+      timers.set(p.id,setTimeout(()=>advance('status',dismissing),result.phase==='checking'?250:550));
+    }else if(result.phase==='cancelled'){
+      if(dismissing){close();await probe(p);return}
+      return advance('check');
+    }else if(connected.has(result.phase)){
+      close();
+      if(dismissing)return;
+      if(ready(p))await connections.choose(p);
+      else connections.openMenu(true);
+      return;
+    }
+    updateComposer();
+  }
+  function begin(p){
+    if(busy(p))return;
+    const action=next(p);
+    if(!p.managed||access(p).phase==='unsupported'){
+      if(p.installUrl)window.open(p.installUrl,'_blank','noopener,noreferrer');
+      return;
+    }
+    modal=p;modalAttempt='';skipped=false;
+    $('#assistant-status').append(account,progress,foot);
+    $('#assistant-actions').append(buttons);
+    updateComposer();
+    dialog.showModal();
+    advance(action);
+  }
+  dialog.oncancel=e=>{e.preventDefault();dismiss()};
+  $('#assistant-close').onclick=dismiss;
   function button(node,label,action){
-    node.hidden=!label;node.disabled=pending||!action;
+    node.hidden=!label;node.disabled=!!modal&&pending.has(modal.id)||!action;
     node.textContent=label||'';node.dataset.action=action||'';
   }
   function show(title,note,icon,foot,action,label,alt,altLabel){
@@ -48,7 +196,26 @@ const firstUse=(()=>{
     button(primary,label,action);
     button(alternate,altLabel,alt);
   }
-  function render(phase,enable){
+  function render(phase,enable,p){
+    const name=p.name;
+    if(p.textOnly){
+      const hint=p.loginHint;
+      switch(phase){
+        case 'missing':return show('需要安装 '+name,'','download',hint,'install','安装并登录');
+        case 'installing':return show('正在下载 '+name+' · '+(state.progress||0)+'%','','clock',hint,'cancel','取消安装');
+        case 'login':return show('请登录 '+name,'','login',hint,'login','登录','check','我已登录');
+        case 'authorizing':return show('请在官方页面完成授权','登录后将自动检测连接。','login',hint,'cancel','取消登录');
+        case 'installFailed':return show('安装未完成','请检查网络和磁盘空间。','alert',hint,'install','重新下载','check','重新检测');
+        case 'loginFailed':return show('登录未完成','可以重试或使用已登录的官方 CLI。','alert',hint,'login','重新登录','check','重新检测');
+        case 'ready':return show('已连接 '+name,'','done','');
+        case 'cancelling':return show('正在取消','','clock','','','请稍候');
+        case 'checking':return show('正在检测 '+name,'','clock','','','检测中…');
+        case 'later':return show('秘书尚未连接','','clock','','check','继续设置');
+        case 'cancelUnknown':return show('请关闭授权页后重新检测','未能确认授权是否取消。','alert','','check','重新检测');
+        case 'unsupported':return show('当前系统需要手动安装','请参考连接设置中的官方安装说明。','alert','','check','重新检测');
+        default:return show(label(p),'请检查本机 CLI 版本和连接。','alert',hint,'check','重新检测');
+      }
+    }
     const billing=enable?'发出第一条消息后将启用秘书。可在「秘书配置」中停用。':'确认后发送给当前模型。';
     const loginHint='登录时会打开官方页面。';
     const retry='请检查网络或稍后重试。';
@@ -98,49 +265,80 @@ const firstUse=(()=>{
     }
   }
   function sync(){
-    const empty=!secretaryThreadId&&!secretaryMessages.size;
-    const enable=!config.secretary?.enabled;
-    const visible=secretaryHistoryLoaded&&(enable||empty||reviewConnection);
-    const key=visible?JSON.stringify([config.revision,secretaryThreadId,reviewConnection]):'';
-    if(key!==context){
-      reset(key);
-      if(visible)request('check');
+    const active=connections.current(),all=connections.entries();
+    const first=secretaryHistoryLoaded&&!secretaryMessages.size;
+    const enable=!config.secretary?.enabled&&!conversation.textOnly;
+    const confirmation=!conversation.textOnly&&(enable||!secretaryThreadId||reviewConnection);
+    const key=JSON.stringify([config.secretary?.modelProvider,config.secretary?.cwd]);
+    if(secretaryHistoryLoaded&&all.length&&(!started||lastContext!==key)&&!busy()&&!detecting()){
+      lastContext=key;refresh();
     }
-    const phase=skipped?'later':state.phase;
-    const active=visible&&!ready.has(phase);
-    // 输入、历史轮询不会反复改写读屏区域。只按接入状态刷新。
-    const signature=JSON.stringify([visible,empty,enable,phase,pending,state.progress,state.opened]);
-    if(signature===painted)return active;
-    painted=signature;
-    const simple=visible&&empty&&enable&&!skipped&&config.sources.every(s=>sourceSummaries[s.kind])
-      &&config.subscriptions.every(s=>s.match.type==='owner.message');
+    const available=all.filter(ready);
+    const waiting=scanning||connections.busy()||!started||all.length>0&&all.every(p=>probing.has(p.id));
+    const needChoice=first&&!waiting&&!skipped&&!pendingOwner&&!ownerText.value&&
+      (!active||conversation.automatic&&!available.length);
+    const simple=first&&!skipped&&$('#primary-waiting').hidden&&
+      config.sources.every(s=>sourceSummaries[s.kind])&&config.subscriptions.every(s=>s.match.type==='owner.message');
     $('#view-secretary-chat').classList.toggle('first-screen',simple);
-    $('#owner-form').classList.toggle('first-form',visible);
-    $('#first-label').hidden=!(visible&&empty);
-    account.hidden=$('#first-foot').hidden=!visible;
-    $('#owner-hint').hidden=visible;
-    $('#first-actions').hidden=!active;
-    $('.send-options').hidden=active;
-    progress.hidden=!(visible&&phase==='installing');
-    if(!progress.hidden)progress.value=state.progress;
-    later.hidden=!canSkip.has(phase);
-    later.disabled=pending;
-    if(visible)render(phase,enable);
-    $('#first-flag').textContent=ready.has(phase)?'已连接 · 待启用':
-      phase==='authorizing'?'等待授权':busy.has(phase)?'正在准备':'尚未启用';
-    $('#start-title').textContent=skipped?'先看看工作台':active?'欢迎使用赛博秘书':'有什么可以帮你？';
-    $('#start-caption').textContent=skipped?'连接后再开始对话。':
-      active?'先写下想做的事，连接后再由你发送。':'说说你想做的事，我会和你一起理清需求。';
-    ownerText.placeholder=visible&&empty?'告诉秘书你想做什么…':'给秘书发消息…';
-    return active;
+    form.classList.toggle('first-form',first);
+    form.hidden=needChoice;
+    $('#assistant-start').hidden=!needChoice;
+    const selected=modal||active;
+    state=access(selected);
+    const phase=skipped&&!modal?'later':state.phase;
+    const limited=access(active).quota==='limited';
+    const canChat=ready(active)&&!waiting;
+    const paid=confirmation&&['apiKey','provider'].includes(phase);
+    const intervene=!canChat&&!limited;
+    mode=confirmation&&canChat?access(active).phase:null;
+    const inline=!modal&&active&&!needChoice&&!waiting&&(intervene||paid);
+    const showStatus=!!modal||!!inline;
+    account.hidden=!showStatus;
+    foot.hidden=!showStatus&&!needChoice;
+    $('#first-help').hidden=!showStatus;
+    buttons.hidden=!modal&&(!inline||!intervene||probing.has(selected?.id));
+    progress.hidden=!showStatus||phase!=='installing';
+    if(!progress.hidden){
+      progress.value=state.progress||0;progress.setAttribute('aria-label',selected.name+' 下载进度');
+    }
+    later.hidden=!!modal||skipped||!intervene||working.has(phase)&&!needChoice;
+    if(selected)render(phase,enable,selected);
+    if(modal){
+      $('#assistant-title').textContent=modal.name;
+      const stage=phase==='installing'||phase==='missing'||phase==='installFailed'?0:
+        ['authorizing','login','loginFailed','timeout'].includes(phase)?1:2;
+      [...$('.assistant-steps').children].forEach((li,i)=>{li.dataset.step=i<stage?'done':i===stage?'now':''});
+      $('#assistant-close').disabled=phase==='cancelling';
+    }
+    $('#first-label').hidden=true;
+    $('#quota-note').hidden=!limited;
+    if(limited)$('#quota-note').textContent=active.name+' 额度受限。可切换助手或稍后重新检测。';
+    $('#owner-hint').hidden=first||intervene||limited||conversation.textOnly;
+    $('.send-options').hidden=intervene;
+    $('#chat-capabilities').hidden=!!inline||waiting||(!first&&!conversation.textOnly);
+    $('#chat-capabilities').textContent=first?'能做什么？':'发给 '+conversation.name;
+    $('#chat-scope').textContent=(conversation.textOnly?'可以整理文字、总结纪要和起草回复。仅支持文字对话。':
+      '可以整理文字、调用已授权工具，按你的需求试配自动任务。')+'不会自动转发其他助手的对话。';
+    $('#start-setup').hidden=!first||!skipped;
+    $('#start-title').textContent=skipped?'先看看工作台':'欢迎使用赛博秘书';
+    $('#start-caption').textContent=skipped?'连接后再开始对话。':waiting?'正在检测助手…':
+      needChoice?(all.every(p=>access(p).phase==='missing')?'选择一个助手，安装并登录。':'选择一个助手，完成连接。'):
+      active?'当前使用 '+active.shortName+(canChat&&available.length>1?'，右上角可切换':''):'请从右上角选择助手';
+    ownerText.placeholder=first?'告诉秘书你想做什么…':'给 '+conversation.name+' 发消息…';
+    ownerText.setAttribute('aria-label','给 '+conversation.name+' 的消息');
+    connections.paint();
+    return !canChat||!!modal;
   }
   for(const control of [primary,alternate])control.onclick=()=>{
-    if(pending||!control.dataset.action)return;
-    skipped=false;
+    if(control.disabled||!control.dataset.action)return;
     showError('#owner-error',null);
-    request(control.dataset.action);
+    if(modal&&control.dataset.action==='cancel')dismiss();
+    else if(modal)advance(control.dataset.action);
+    else if(skipped||control.dataset.action==='check')refresh();
+    else begin(connections.current());
   };
   later.onclick=()=>{skipped=true;updateComposer()};
-  return {sync, mode:()=>context&&ready.has(state.phase)?state.phase:null,
-    retry:()=>{if(context)reset('')}};
+  const simpleAction=p=>p.managed&&['missing','login'].includes(access(p).phase);
+  return {sync,update,verify,simpleAction,mode:()=>mode,resume:()=>{skipped=false},begin,refresh,busy,detecting,ready,label,labelAction,limited:()=>access(connections.current()).quota==='limited',
+    retry:()=>{started=false}};
 })();

@@ -77,6 +77,7 @@ function userQuestionForm(request,send){
     input.setAttribute('aria-label',text);
     input.placeholder='输入回答';
     if(q.isSecret){
+      input.dataset.secret='true';input.autocomplete='off';
       input.placeholder='请勿提交凭据，可说明需要在本机授权。';
     }else if(Array.isArray(q.options)&&q.options.length){
       const list=choiceList(text,q.options,false,input);
@@ -94,7 +95,7 @@ function userQuestionForm(request,send){
   form.append(button);
   form.onsubmit=e=>{
     e.preventDefault();
-    if(button.disabled)return;
+    if(button.disabled||form.closest('[hidden]'))return;
     action(async()=>{
       button.disabled=true;
       try{await send(Object.fromEntries(answers.map(([key,input])=>[key,input.value])))}

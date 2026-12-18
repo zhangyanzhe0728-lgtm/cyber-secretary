@@ -230,7 +230,6 @@ dialog .dialog-actions{position:sticky;bottom:0;z-index:1;background:white;paddi
 .task-control p{margin:0 0 10px;line-height:1.65}
 
 .send-options{display:flex;flex-shrink:0;gap:8px;align-items:center;justify-content:flex-end}
-#owner-target{font-size:13px;color:#51675f;margin:0 0 10px;padding:0 0 8px;border-bottom:1px solid #e7ede9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #owner-steer,#owner-priority{font-size:13px;border-radius:12px;min-height:38px;color:var(--leaf)}
 #owner-steer{background:#ecf6ef;border-color:#cee1d6}
 #owner-steer:hover:not(:disabled){background:#dfefe6}
