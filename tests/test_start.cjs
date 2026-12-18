@@ -174,6 +174,8 @@ async function start(){
     await page.fill('#owner-text','请帮我整理本周进展，写成一份简报。');
     await page.click('#owner-send');
     await page.waitForSelector('#owner-steer');
+    // 会话刷新时先显示补充按钮，发送结束后才恢复输入框和队列文案。
+    await page.waitForSelector('#owner-text:not([readonly])');
     assert.match(await page.innerText('#owner-target'),/本周进展/);
     assert.equal(await page.innerText('#owner-send span'),'排到队尾');
     assert.ok(!await page.locator('#owner-priority').isVisible());
