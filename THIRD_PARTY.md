@@ -1,6 +1,20 @@
 # 第三方组件
 
-发布目录只含项目代码、文档和示例。第三方依赖由使用者在本机安装。各组件的许可与使用条款独立适用。
+赛博秘书的 [MIT 许可证](LICENSE) 仅适用于本项目自己的作品。第三方软件保留各自的许可。使用模型或企业服务时，仍需遵守相应的服务条款、账号权限和组织的数据处理要求。
+
+## 命令行工具
+
+仓库和 GitHub 源码包包含本项目的接入代码与钉钉安装脚本，不包含以下两款 CLI 的源码或可执行文件。
+
+| 工具 | 版本 | 上游许可与声明 |
+| --- | --- | --- |
+| [OpenAI Codex CLI](https://github.com/openai/codex) | 使用本机可用的版本，项目未固定版本 | [Apache-2.0](https://github.com/openai/codex/blob/main/LICENSE) · [NOTICE](https://github.com/openai/codex/blob/main/NOTICE) |
+| [DingTalk Workspace CLI（dws）](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli) | 可选，安装脚本固定为 v1.0.71 | [Apache-2.0](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/v1.0.71/LICENSE) · [NOTICE](https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/v1.0.71/NOTICE) |
+
+- **Codex CLI** 由用户在本机[安装并登录](https://learn.chatgpt.com/docs/codex/cli)。[会话模块](sessions/codex.py) 通过标准输入输出调用本机的 [Codex App Server](https://learn.chatgpt.com/docs/app-server)。表中许可对应 [Codex 开源组件](https://learn.chatgpt.com/docs/open-source)。请按实际安装版本核对随附声明。客户端和云服务另有使用条款，模型访问和用量取决于用户的账号。
+- **钉钉 CLI** 仅在用户运行[安装脚本](vendor/dingtalk/install.py)时从[上游发行页](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71)下载。脚本校验 SHA-256，将程序及原包的 `LICENSE`、`NOTICE` 一起保存在本机 `vendor/dingtalk/` 目录。[钉钉接入模块](integrations/dingtalk.py) 调用该程序。访问企业数据须先取得[企业管理员授权](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/v1.0.71/README_zh.md)。将消息或附件交给模型前，另请核对[数据去向](SECURITY.md#数据去向)和组织规定。
+
+分享时建议直接转发仓库链接。若自行把 CLI 或其代码打包分发，请核对实际版本及其依赖的许可，随包提供适用的许可文本，保留相关版权和 `NOTICE` 声明，并在修改过的上游文件中标明改动。参见 [Apache-2.0 第 4 条](https://www.apache.org/licenses/LICENSE-2.0)。
 
 ## Python 运行依赖
 
@@ -16,9 +30,7 @@
 
 用项目解释器运行 `python -m pip list` 查看实际版本。直接与间接依赖的完整许可请核对所安装的发行包及其声明。
 
-## 本机工具与服务
+## 其他工具与服务
 
-- [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) 由使用者自行安装、登录。对话与原生会话测试需要该程序。
-- 选择钉钉接入时，[安装器](vendor/dingtalk/install.py) 从[官方发行页](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71)获取对应平台的 CLI，按预置摘要校验。请保留下载包中的许可和声明。仓库不含该可执行文件。
 - GitLab 与外部 MCP 的接入按需配置。请核对相应的服务条款、可用区域、数据范围和费用。
 - [浏览器测试](tests/test_start.cjs) 另需 Node.js、Playwright Core 和兼容浏览器。它们不随项目分发。
