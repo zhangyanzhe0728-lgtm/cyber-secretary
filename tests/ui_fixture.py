@@ -1,5 +1,7 @@
-"""浏览器测试专用工作台。只替换 Codex 进程边界，使用合成消息和临时目录。"""
+"""浏览器测试专用工作台。模拟外部进程边界，使用合成消息和临时目录。"""
+from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import sys
 from unittest.mock import Mock, patch
@@ -9,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from main import main
 from sessions.codex import CodexConnection, CodexSession
 from vendor import codex as distribution
+from directory_fixture import Directory, alternative_guide
 
 
 class LocalLogin:
@@ -40,6 +43,23 @@ class LocalLogin:
 
 
 local_login = LocalLogin()
+
+
+class BrowserDirectory(Directory):
+    def login(self, stop, active):
+        if stop.wait(2.5):
+            return False
+        return super().login(stop, active)
+
+
+def stream_start(stream):
+    stream.inbox.put((stream, 'ready', None))
+    stream.inbox.put((stream, 'transport', dict(state='connected')))
+    when = '2030-01-01T00:00:00Z'
+    message = dict(type=stream.event_type, conversation_id='c-101', message_id='mock-message',
+                   sender_open_dingtalk_id='u-01', sender='程诺', content='请确认上线时间。', event_time=when)
+    for msg in (dict(message, message_id='miss', content='收到'), message, message):
+        stream.inbox.put((stream, 'message', (msg, when)))
 
 
 def connect(session, timeout=60):
@@ -74,6 +94,13 @@ def simulate_setup(session, message):
 
     call('get_event_definition',type='owner.message')
     state = call('inspect_setup', example='weekly')
+    if message=='请配置协作摘要':
+        assert 'digest' in state['connectionGuides']
+        call('propose_setup',baseRevision=state['baseRevision'],mode='connect',guide='digest')
+        return '请确认授权，选择需要的摘要格式和接收范围。'
+    if message=='帮我盯一下钉钉群的消息。':
+        call('propose_setup',baseRevision=state['baseRevision'],mode='connect',guide='group-inbox')
+        return '可以。先连接要使用的账号，接下来我会帮你选群、筛选消息，再用示例检查。'
     if message=='每周提醒我写周报':
         return '每周几、几点提醒？我建议用北京时间，只发站内信。如果电脑关机，错过就跳过，可以吗？'
     if message=='帮我接入 GitLab':
@@ -117,6 +144,14 @@ def respond(session, method, params, timeout=None):
     assert method == 'turn/start' and params['threadId'] == session.thread_id
     event = json.loads(params['input'][0]['text'])
     turn = event['id']
+    if event['type']=='dingtalk.message.received':
+        assert event['data']['messageId']=='mock-message'
+        bridge_call(session,'get_event_definition',type=event['type'])
+        result=bridge_call(session,'send_inbox_message',kind='notice',requestKey=turn,caseKey=turn,
+                           purpose='group-watch',title='项目协作群 · 上线时间',body='程诺请你确认上线时间。')
+        assert result['status']=='sent'
+        finish(session,turn,'已将待办发到站内信。')
+        return dict(turn=dict(id=turn))
     if event['type']=='agent.message':
         finish(session,turn,'第一轮已完成。还需要补一份材料，等待下一轮核对。')
         return dict(turn=dict(id=turn))
@@ -141,7 +176,7 @@ def respond(session, method, params, timeout=None):
         return dict(turn=dict(id=turn))
     text = ('可以，发来你这周完成的工作、遇到的问题和下周的计划，我来帮你整理成周报。'
             if '周报' in event['data']['text'] else '收到，我会按这个要求整理。')
-    if event['data']['text'] in ('每周提醒我写周报','周五下午四点半，按你说的办','每周五 16:30 提醒我写周报。用北京时间，只发站内信，错过跳过。','改成周四，其他不变','暂停周报提醒','帮我接入 GitLab'):
+    if event['data']['text'] in ('每周提醒我写周报','周五下午四点半，按你说的办','每周五 16:30 提醒我写周报。用北京时间，只发站内信，错过跳过。','改成周四，其他不变','暂停周报提醒','帮我接入 GitLab','帮我盯一下钉钉群的消息。','请配置协作摘要'):
         text = simulate_setup(session, event['data']['text'])
     finish(session,turn,text)
     return dict(turn=dict(id=turn))
@@ -165,7 +200,17 @@ def finish(session,turn,text):
 if __name__ == '__main__':
     if '--config' not in sys.argv or Path(sys.argv[sys.argv.index('--config') + 1]).exists():
         raise SystemExit('仅允许使用全新的测试配置')
-    with (patch('sessions.codex.codex_command', return_value=['mock']),
+    directory = nullcontext()
+    if os.environ.get('SECRETARY_UI_GROUP_WATCH') == '1':
+        folder = Path(sys.argv[sys.argv.index('--config') + 1]).parent / 'guides'
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'digest.json').write_text(json.dumps(alternative_guide()), encoding='utf-8')
+        local_login.installed = local_login.logged_in = True
+        demo = BrowserDirectory()
+        demo.installed = demo.logged_in = False
+        directory = demo.mocks()
+        directory.enter_context(patch('integrations.dingtalk.DingTalkStream.start', stream_start))
+    with (directory, patch('sessions.codex.codex_command', return_value=['mock']),
           patch.object(distribution, 'current_package', return_value=distribution.PACKAGES['win32','x64']),
           patch.object(distribution, 'install', local_login.install),
           patch('sessions.first_use.webbrowser.open',local_login.open),

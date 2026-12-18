@@ -12,8 +12,9 @@ async function start(){
   const tmpRoot=fs.realpathSync(os.tmpdir());
   const scratch=fs.mkdtempSync(path.join(tmpRoot,'starter-ui-'));
   const python=process.env.PYTHON||'python';
+  const groups=process.argv.includes('--group-watch');
   const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
-    {cwd:root,stdio:['ignore','pipe','inherit'],windowsHide:true});
+    {cwd:root,stdio:['ignore','pipe','inherit'],windowsHide:true,env:{...process.env,SECRETARY_UI_GROUP_WATCH:groups?'1':'0'}});
   let browser;
   try{
     const url=await new Promise((resolve,reject)=>{
@@ -39,6 +40,11 @@ async function start(){
       if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false,animations:'disabled'});
     };
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    if(groups){
+      await require('./test_group_watch.cjs')({url,page,snap,get,errors});
+      assert.deepEqual(errors,[]);
+      return;
+    }
     const heading=text=>page.waitForFunction(t=>document.querySelector('#first-heading')?.textContent===t,text);
     const draft='每周五下午四点提醒我写周报，只发站内信。';
     const setupRequests=[];

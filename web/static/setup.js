@@ -1,6 +1,7 @@
 'use strict';
 // 卡片只取自工作台保存的结构化方案，模型回复中的文本、HTML 和链接不能创建确认操作。
 let setupReview=null,setupBusy=false;
+const setupRenderers=new Map();
 const setupCard=document.createElement('section');
 setupCard.id='setup-review';
 setupCard.setAttribute('aria-label','会话配置方案');
@@ -68,6 +69,8 @@ function setupEvidence(review){
     ${times}${specs}${previous}${tests}<p>已验证匹配和工具配置。样本没有执行，实际任务需在触发后核对。</p></details>`;
 }
 function setupBody(r){
+  const renderer=setupRenderers.get(r.guide?'guide':r.connector);
+  if(renderer&&['ready','saved'].includes(r.state))return renderer(r);
   const names=r.subscriptions?.map(s=>s.name||s.id).join('、');
   const pause=r.mode==='pause';
   if(r.state==='cancelled')return '<div class="setup-end">已放弃方案，现有配置保持不变。</div>';
@@ -116,11 +119,13 @@ function renderSetupReview(){
   const job=[...secretaryMessages.values()].find(item=>item.id===r.eventId&&item.event.type==='owner.message');
   const row=job&&document.getElementById('secretary-turn-'+job.sequence);
   if(!row){setupCard.remove();return}
-  const signature=JSON.stringify([r.id,r.state,r.savedRevision,r.currentRevision,config.revision,r.state==='saved'&&status.appliedRevision]);
+  const channel=r.mode==='guided'?status.sources?.[r.subscriptions[0].match.sourceId]?.state:null;
+  const signature=JSON.stringify([r.id,r.state,r.savedRevision,r.currentRevision,config.revision,r.appliedRevision,
+    r.state==='saved'&&status.appliedRevision,r.access,r.progress,channel]);
   if(setupCard.dataset.signature!==signature){
     setupCard.innerHTML=setupBody(r);
     setupCard.dataset.signature=signature;
-    setupCard.className=r.state==='ready'?'setup-open':'setup-closed';
+    setupCard.className=r.state==='ready'||r.mode==='guided'&&r.state==='saved'?'setup-open':'setup-closed';
   }
   if(setupCard.parentNode!==row)row.insertBefore(setupCard,row.querySelector('.turn-info'));
 }
@@ -134,7 +139,15 @@ function fitSetupActions(){
 window.addEventListener('resize',fitSetupActions);
 setupCard.addEventListener('toggle',fitSetupActions,true);
 actions.setupReload=()=>$('#reload').click();
-actions.setupSubs=()=>{subFilter={};subBack=null;navigate('subscriptions')};
+actions.setupSubs=async()=>{
+  const latest=await api('config');
+  if(latest.revision!==config.revision){
+    if(dirty.size)throw Error('请先处理未保存的配置，再同步最新订阅。');
+    config=latest;secretarySettingsLoaded=toolsSettingsLoaded=false;
+    render();
+  }
+  subFilter={};subBack=null;navigate('subscriptions');
+};
 actions.setupConnect=async key=>{
   if(setupReview?.state!=='ready'||key!==setupReview.connector)return;
   if(key==='mcp')return actions.provider('');
@@ -147,12 +160,15 @@ async function decideSetup(id,action){
   if(setupBusy||sendingOwner||setupReview?.id!==id||setupReview.state!=='ready')return;
   if(action==='apply'&&ownerText.value.trim())throw Error('你还有未发送的消息，请先发送修改意见，或清空输入后再确认。');
   if(action==='apply'&&dirty.size)throw Error('请先处理页面上未保存的配置草稿，再核对方案。');
-  if(action==='apply'&&setupReview.external?.length&&
+  if(action==='apply'&&setupReview.mode!=='guided'&&setupReview.external?.length&&
     !confirm('请核对以下访问与交付范围。确认保存并启用？\n\n'+setupReview.external.join('\n')))return;
   setupBusy=true;updateComposer();
   try{
     const result=await ws('setupDecision',{id,action,threadId:secretaryThreadId});
-    if(setupReview?.id===id)Object.assign(setupReview,result);
+    if(setupReview?.id===id){
+      if(result.id&&result.id!==id)setupReview=(await api('secretary/status')).setupReview;
+      else Object.assign(setupReview,result);
+    }
     renderSetupReview();
     if(result.state==='saved'){
       config=await api('config');

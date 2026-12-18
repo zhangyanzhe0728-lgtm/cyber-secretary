@@ -290,6 +290,8 @@ def workspace(data, config, secretary, agents, messenger):
         return inbox_api.handle(config, secretary, data)
     if method == 'setupDecision':
         return config.setup.decide(secretary, data)
+    if method == 'setupConnection':
+        return config.setup.connections.handle(secretary, data)
     if method == 'ownerReceipt':
         # 断线后可能已经退出登录。只核对原标识，绝不调用路由、重新启用或再次投递。
         key = data.get('requestKey')

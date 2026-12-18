@@ -60,6 +60,7 @@ def main() -> None:
     finally:
         stopping.set()
         server.server_close()
+        config.setup.connections.close()
         worker.join(timeout=40)
         agents.close()
         secretary.close()

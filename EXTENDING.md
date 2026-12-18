@@ -33,7 +33,9 @@
 
 ### 会话配置和本机审批
 
-`inspect_setup` 和 `propose_setup` 是内置本人对话的专用工具，不能在「工具与授权」中转授给其他事件或子任务。新来源限手动和定时。要新增 GitLab 项目、钉钉身份或外部服务时，先在接入页面由本人操作，回到会话继续。保存前由服务重新检查当前会话、最新消息、配置版本、目标与方案内容。
+`inspect_setup` 和 `propose_setup` 是内置本人对话的专用工具，不能在「工具与授权」中转授给其他事件或子任务。模型直接提交的新来源限手动和定时。钉钉群来源由本人通过会话接入卡选择。要新增 GitLab 项目或外部服务时，先在接入页面由本人操作，回到会话继续。保存前由服务重新检查当前会话、最新消息、配置版本、目标与方案内容。
+
+在已有接入能力上调整提问、条件、规则和交付，先看[本机引导模板](guides/README.md)。新增接入能力时可参考 [DingTalkAccess](integrations/dingtalk_access.py) 和[来源绑定及样本](integrations/dingtalk_selection.py)，实现身份核验、目录依赖、来源范围与合成样本后，在 [SetupConnections](integrations/setup_connections.py) 注册适配器。业务场景只在模板中声明。普通订阅无需添加模板。
 
 本机站内信仅在 `internal` 订阅、已启用的站内信工具、`tools` 和 `autoTools` 均明确许可时，才会为对应轮次配置自动审批。入队快照必须与当前订阅一致。修改、停用或撤销授权会使旧授权失效。此选项只涵盖本机信件，不能借此自动批准 MCP、命令或外部通知。
 
@@ -57,7 +59,12 @@
 
 GitLab 使用 Python HTTPS 客户端，不需要安装 GitLab CLI。用户在可信环境单独配置最小只读权限的令牌。只在 `tokenEnv` 写变量名，服务进程需继承变量。不要把令牌拼入 URL。检查 `feed` 与事件契约是否相符，尤其注意流水线编号是字符串。
 
-钉钉只在选用时安装。本包只提供 [带哈希校验的安装脚本](vendor/dingtalk/install.py)，按系统和 CPU 架构选取 [钉钉 CLI v1.0.71 官方发布包](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71)，支持 Windows x64、macOS Apple 芯片及 Intel x64。由用户批准下载后，在虚拟环境运行 `python -B -m vendor.dingtalk.install`。如下载或哈希校验失败，不跳过校验。Windows 查看 `.\vendor\dingtalk\dws.exe --help`，macOS 查看 `./vendor/dingtalk/dws --help`。按当前版本完成本人登录。`profile list` 可能含账号信息，仅供本人核对。不要复制其他人的登录目录。工作台「事件源」里按实际登录 Profile 添加账号，选择最小会话范围。真实接收和发送权限分开核对，不能以能读证明能发。
+钉钉只在选用时安装。优先在[秘书会话](README.md#关注钉钉群消息)里提出监听需求，先核对企业授权和模型处理范围。工作台的[安装脚本](vendor/dingtalk/install.py)按平台选择 [CLI v1.0.71 官方发行包](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71)，支持 Windows x64、macOS Apple 芯片和 Intel x64。下载或校验失败时重试，不跳过校验。
+
+- **授权和切换账号**　已有可识别的[本机账号](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/v1.0.71/skills/multi/dingtalk-misc/references/profile.md)可以复用。每次按组织和用户核对身份。授权中断时可重试或在受信终端完成登录后重新连接。授权其他账号后重新选择范围。
+- **找不到群或成员**　会话目录最多请求 10 页，每页 100 项，成员最多请求 10 页。可能受账号、权限和可见范围限制。先核对组织，再重新查询。人员清单不全时只选确认过的成员。“全部成员”也包括以后入群的成员。请勿用放宽范围代替查找。
+- **没有收到提醒**　先确认本机服务运行、订阅启用、接收版本已应用，查看「事件源」连接状态和企业授权。等待一条满足成员、@我 和关键词条件的自然消息。事件记录可核对匹配与派单，站内信可核对实际送达。无需为验收向群里发送测试消息。
+- **手动接入**　获得授权后，可在虚拟环境运行 `python -B -m vendor.dingtalk.install`。Windows 查看 `.\vendor\dingtalk\dws.exe --help`，macOS 查看 `./vendor/dingtalk/dws --help`。通过 `auth login` 登录，`profile list` 结果只在本机查看。工作台「事件源」里按实际 Profile 添加账号。接收和发送权限分开核对。
 
 ### 已有外部 MCP
 

@@ -13,7 +13,7 @@ const day=stamp=>new Date(stamp).toLocaleDateString('zh-CN',{timeZone:'Asia/Shan
 const time=stamp=>new Date(stamp).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:'Asia/Shanghai'});
 const moment=stamp=>(day(stamp)===day(Date.now())?'今天':day(stamp))+' '+time(stamp);
 let items=[],filter='all',letter=null,counts=null,selected='',target='',loading=false,editing=false,receipt=null;
-let seq=0, busy=false;
+let seq=0, busy=false, loadingLetter=false;
 const icon='<svg width="36" height="36" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3" y="6" width="26" height="20" rx="4"/><path d="m4 9 10 8q2 1.5 4 0l10-8"/></svg>';
 function badges(next,notify=false){
   if(notify&&counts&&next.unread>counts.unread)toast('站内信有新消息 · 点击侧栏查看');
@@ -189,6 +189,12 @@ async function submitReply(content){
 }
 async function load(id=selected,mark=false,initial=false){
   const ticket=++seq;
+  // 轮询不能在读取列表与打开指定来信之间抢走选择。显式操作仍可切换到另一封信。
+  loadingLetter=true;
+  try{await loadLetter(ticket,id,mark,initial)}
+  finally{if(ticket===seq)loadingLetter=false}
+}
+async function loadLetter(ticket,id,mark,initial){
   const data=await request('list');
   if(ticket!==seq)return;
   items=data.items;badges(data);
@@ -210,7 +216,7 @@ async function load(id=selected,mark=false,initial=false){
   if(mark&&m){detail.focus({preventScroll:true});if(narrow())window.scrollTo(0,0)}
 }
 async function pulse(){
-  if(loading||document.hidden||busy)return;
+  if(loading||loadingLetter||document.hidden||busy)return;
   loading=true;
   try{
     const before=counts,ticket=seq;

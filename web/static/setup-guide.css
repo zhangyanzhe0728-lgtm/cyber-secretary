@@ -1,0 +1,43 @@
+#setup-review .guide h3{margin:0 0 12px;line-height:1.45;font-size:17px;color:var(--ink);outline:none}
+.guide-steps{list-style:none;display:flex;flex-wrap:wrap;gap:10px;padding:0;margin:0 0 18px}
+.guide-steps li{flex:1 1 72px;overflow-wrap:anywhere;text-align:center;color:#62766d;font-size:13px;line-height:1.6;padding:0 0 7px;border-bottom:2px solid var(--edge)}
+.guide-steps li.done{border-color:#8db9a4}
+.guide-steps li[aria-current]{color:var(--leaf);font-weight:600;border-color:var(--leaf)}
+.guide label,.guide-name{font-size:13px;color:var(--ink);margin:12px 0}
+.guide .guide-consent{display:flex;align-items:flex-start;line-height:1.7;gap:9px;cursor:pointer;margin:15px 0}
+.guide input[type=checkbox]{flex:0 0 17px;width:17px;height:17px;accent-color:var(--leaf);margin:3px 0 0}
+.guide .setup-actions{margin-top:17px}
+.guide .setup-actions>:first-child{margin-right:auto}
+.guide .quiet{padding:8px 4px;font-size:13px;color:var(--leaf)}
+.guide .guide-error{color:#a12e1b}
+.guide .guide-warning{color:#83520e}
+.guide-summary{background:#f0f6f2;border-radius:7px;padding:8px 10px}
+.guide fieldset{min-width:0;margin:0;border:0;padding:0}
+.guide fieldset[disabled]{cursor:progress}
+.guide-grid>div,.guide-grid>label{min-width:0}
+.guide-full{grid-column:1/-1}
+.guide-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}
+.guide-grid label{margin:4px 0 9px}
+.guide select,.guide input[type=search],.guide input[type=text]{background:#fff;margin-top:7px;font-size:14px;min-height:42px;border-radius:8px;text-overflow:ellipsis}
+.guide-choices{display:flex;align-items:center;flex-wrap:wrap;gap:7px;margin-top:9px;max-height:166px;overflow:auto;padding:2px}
+.guide-choices button{white-space:normal;overflow-wrap:anywhere;text-align:left;padding:8px 11px;font-size:13px;min-height:38px}
+.guide-choices button[aria-pressed=true]{border-color:var(--leaf);color:var(--leaf);background:#edf6f0;font-weight:600}
+.guide-choices span{font-size:12px;color:#5d746a}
+#setup-review .guide-cases{display:grid;gap:6px;padding:0;margin:13px 0}
+.guide-cases li{display:grid;grid-template-columns:54px 1fr;gap:4px;padding:8px 10px;border-radius:7px;background:#f6f8f7;color:#456256}
+.guide-cases li.guide-hit{color:var(--leaf);background:#eaf5ee}
+.guide-progress{font-size:13px;padding:0 0 0 21px;line-height:2;color:#466453}
+/* 多步卡片可能高于可见区域。输入框随卡片排在后面，不覆盖选择和确认按钮。 */
+#view-secretary-chat:has(#setup-review.setup-open .guide) #chat-dock{position:static}
+#setup-review:has(.guide){scroll-margin-top:128px}
+@media(max-width:650px){
+  #setup-review:has(.guide){scroll-margin-top:176px}
+  .guide-grid{grid-template-columns:1fr;gap:2px}
+  .guide-steps{gap:4px;margin-bottom:15px}
+  .guide-steps li{flex-basis:54px;font-size:12px;line-height:1.45;display:grid;align-items:center;text-wrap:balance}
+  .guide .setup-actions{gap:5px}
+  .guide .setup-actions button{font-size:13px}
+  .guide .setup-actions .primary{padding:10px}
+  .guide .setup-actions .quiet{padding:8px 2px}
+  .guide select,.guide input[type=search],.guide input[type=text]{font-size:16px}
+}

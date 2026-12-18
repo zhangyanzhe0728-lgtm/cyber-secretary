@@ -128,7 +128,7 @@ def make_server(config, runtime, port=8876, secretary=None, agents=None, agent_t
                          '/session-settings.js': ('session-settings.js', 'text/javascript'),
                          '/runtime.js': ('runtime.js', 'text/javascript'),
                          '/style.css': ('style.css', 'text/css')}
-                for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','inbox.js','reports.js','connectors.js','setup.js','setup.css','first-use.js','first-use.css'):
+                for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','inbox.js','reports.js','connectors.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css'):
                     files['/'+name]=(name, 'text/css' if name.endswith('.css') else 'text/javascript')
                 if path in files:
                     filename, mime = files[path]
@@ -159,7 +159,7 @@ def make_server(config, runtime, port=8876, secretary=None, agents=None, agent_t
                 if not isinstance(document, dict):
                     raise ValueError('请求正文必须为对象')
                 if (path in ('/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond') or (path == '/api/workspace'
-                        and document.get('op') in ('inbox', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'confirmTask', 'reopenTask'))):
+                        and document.get('op') in ('inbox', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask'))):
                     if (self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')
                             or self.headers.get('Sec-Fetch-Site') != 'same-origin'):
                         raise PermissionError('仅允许从本机工作台提交')

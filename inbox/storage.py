@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS sends(
  subscription TEXT, request TEXT, signature TEXT, letter TEXT, PRIMARY KEY(subscription, request));
 CREATE TABLE IF NOT EXISTS posts(
  id TEXT PRIMARY KEY, letter TEXT, created TEXT, body TEXT, response TEXT, state TEXT);
+CREATE INDEX IF NOT EXISTS by_subscription ON letters(subscription);
 CREATE INDEX IF NOT EXISTS by_letter ON posts(letter);
 CREATE TABLE IF NOT EXISTS responses(
  id TEXT PRIMARY KEY, letter TEXT, created TEXT, request TEXT UNIQUE, signature TEXT,

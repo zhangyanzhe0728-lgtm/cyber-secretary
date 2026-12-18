@@ -205,7 +205,7 @@ class Plans(unittest.TestCase):
                 validate_config(doc)
 
 
-class ConversationSetup(WorkspaceCase):
+class ConversationCase(WorkspaceCase):
     def setUp(self):
         super().setUp()
         self.count = 0
@@ -241,6 +241,8 @@ class ConversationSetup(WorkspaceCase):
         request=dict(op='setupDecision',id=card['id'],threadId=self.session.thread_id,action='apply')
         return workspace(request|kwargs, self.store, self.session,self.agents,None)
 
+
+class ConversationSetup(ConversationCase):
     def test_capability_guide_is_owner_only_and_does_not_create_drafts(self):
         self.turn()
         before=self.store.read()

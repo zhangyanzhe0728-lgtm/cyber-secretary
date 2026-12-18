@@ -47,6 +47,8 @@ class Journal:
               state TEXT, trace TEXT, matches TEXT, payload TEXT, error TEXT, origin TEXT,
               relation TEXT, target TEXT, fingerprint TEXT, created INTEGER DEFAULT (unixepoch()));
             CREATE INDEX IF NOT EXISTS relations ON inbox(relation,created);
+            CREATE INDEX IF NOT EXISTS matched_source_revision ON inbox(source,revision,type)
+              WHERE matches<>'[]';
             CREATE TABLE IF NOT EXISTS claims(id TEXT PRIMARY KEY, sha TEXT);
             CREATE TABLE IF NOT EXISTS lookups(id TEXT, revision INTEGER, value TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE INDEX IF NOT EXISTS by_event ON lookups(id);

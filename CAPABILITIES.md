@@ -6,7 +6,7 @@
 
 - “每周五下午四点半提醒我写周报，只发站内信。”
 - “帮我建一个会议纪要入口。我每次提交纪要后，把待办、负责人和截止日期发到站内信。”
-- “钉钉项目群有人 @我 时，把需要我处理的事发到站内信，不要在群里回复。”需要接入钉钉。
+- “钉钉项目群有人 @我 时，把需要我处理的事发到站内信，不要在群里回复。”可在本会话引导授权，选择组织、群和发言人，用虚构消息检查 @我 和关键词，再由本人确认启用。支持提醒、提炼待办或起草回复，结果只发本人站内信。
 - “GitLab 流水线失败时，发给我项目名和链接。成功时不用提醒。”需要接入对应项目。
 
 已有任务也可以直接说“把周报提醒改到五点”或“暂停周报提醒”。示例只表示支持这种配置，当前可用范围以本机接入、授权和订阅状态为准。
@@ -14,7 +14,7 @@
 ## 需要时再接入
 
 - [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) 用于秘书会话。周报提醒和会议待办无需额外接入。
-- [钉钉 CLI](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71) 用于接收消息。按 [扩展手册](EXTENDING.md) 安装，本人登录后在「事件源」选定群聊。
+- [钉钉 CLI](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71) 用于接收消息。取得企业授权后在会话里按需安装并登录。手动接入见[扩展手册](EXTENDING.md#gitlab-与钉钉)。
 - [GitLab 访问令牌](https://docs.gitlab.com/user/profile/personal_access_tokens/) 用于内置 GitLab 事件源。按项目授予必要的读取权限，无需另装 CLI。
 - [Context7 MCP](https://context7.com/docs/installation) 可查公开开发文档。服务地址为 `https://mcp.context7.com/mcp`。例如“建一个文档查询入口，我提交库名和问题时，帮我找一个最小用法示例”。
 

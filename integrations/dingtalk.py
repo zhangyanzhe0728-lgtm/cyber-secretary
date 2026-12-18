@@ -52,14 +52,13 @@ def account_nicknames() -> dict[str, str]:
             and isinstance(item.get('userName'), str) and item['userName'].strip()}
 
 
-def list_conversations(account: DingTalkAccount, query: str = '', page: int = 1) -> dict:
-    """读取有界会话目录，按最新消息排序；查询时匹配名称或会话 ID。"""
-    if type(page) is not int or page < 1:
-        raise ValueError('页码必须为正整数')
+def conversation_directory(account: DingTalkAccount):
+    """读取有界目录。仅保留标识、名称、会话类型和可用的人数，不返回消息。"""
     # Shortcut 不保留单聊类型等原始字段，此处使用原子接口。
     payload = run_cli(['chat', 'list-all-conversations', '--limit', '100',
                       '--page-all', '--page-limit', '10', '--page-delay', '0'], account)
-    if payload.get('success') is not True:
+    # CLI 聚合多页时允许省略 success；显式失败或错误仍然拒绝。
+    if payload.get('success', True) is not True or payload.get('error') or payload.get('errorMsg'):
         raise RuntimeError(payload.get('errorMsg') or '钉钉会话查询失败')
     result = payload.get('result', {})
     items = result.get('conversationList') if isinstance(result, dict) else None
@@ -67,40 +66,63 @@ def list_conversations(account: DingTalkAccount, query: str = '', page: int = 1)
         raise ValueError('钉钉未返回会话列表')
     conversations = {}
     for item in items:
+        if not isinstance(item, dict):
+            continue
         cid = item.get('openConversationId')
-        if not isinstance(cid, str) or not cid:
+        if not isinstance(cid, str) or not cid.strip() or cid != cid.strip():
             continue
         single = item.get('singleChat')
         if type(single) is not bool:
             continue
         conversation: DingTalkConversation = {
-            'id': cid, 'name': item.get('title') or cid,
+            'id': cid, 'name': next((item[k].strip() for k in ('conversationName','name','title')
+                                    if isinstance(item.get(k), str) and item[k].strip()), cid),
             'type': 'direct' if single else 'group',
         }
         value = item.get('lastMsgCreateAt')
-        recent = parse_time(value).timestamp() if value else 0
-        conversations[cid] = (recent, conversation)
-    keyword = query.casefold().strip()
-    ordered = [conversation for _, conversation in sorted(conversations.values(), key=lambda pair: pair[0], reverse=True)
-               if not keyword or keyword in conversation['name'].casefold() or keyword in conversation['id'].casefold()]
+        try:
+            recent = parse_time(value).timestamp() if value else 0
+        except (ValueError, TypeError, OverflowError, OSError):
+            recent = 0
+        if cid in conversations and conversations[cid][1]['type'] != conversation['type']:
+            raise ValueError('钉钉返回的会话类型不一致')
+        count = item.get('memberCount')
+        conversations[cid] = (recent, conversation, count if type(count) is int and count > 0 else None)
     paging = payload.get('paging', {})
+    complete = (len(conversations)==len(items) and paging.get('sourceExhausted') is True
+                and not any(paging.get(k) for k in ('truncated','hasMore','partial','error'))
+                and paging.get('requestSatisfied', True) is True and not result.get('hasMore'))
+    return [(c, n) for _, c, n in sorted(conversations.values(), key=lambda pair: pair[0], reverse=True)], complete
+
+
+def list_conversations(account: DingTalkAccount, query: str = '', page: int = 1) -> dict:
+    """按最近消息排序，查询时匹配名称或会话 ID。"""
+    if type(page) is not int or page < 1:
+        raise ValueError('页码必须为正整数')
+    directory, complete = conversation_directory(account)
+    keyword = query.casefold().strip()
+    ordered = [conversation for conversation, _ in directory
+               if not keyword or keyword in conversation['name'].casefold() or keyword in conversation['id'].casefold()]
     page_count = max(1, (len(ordered) + 9) // 10)
     page = min(page, page_count)
     return {'conversations': ordered[(page - 1) * 10:page * 10], 'total': len(ordered),
             'page': page, 'pageCount': page_count,
-            'complete': paging.get('sourceExhausted') is True and not paging.get('truncated')}
+            'complete': complete}
 
 
 def list_members(account: DingTalkAccount, conversation_id: str) -> dict:
     payload = run_cli(['chat', '+chat-members-list', '--conversation-id', conversation_id,
                        '--member-types', 'user', '--page-limit', '10'], account)
-    if not isinstance(payload.get('users'), list):
+    if (payload.get('success', True) is not True or payload.get('error')
+            or not isinstance(payload.get('users'), list)):
         raise ValueError('钉钉未返回群成员列表')
     members = {item['openDingtalkId']: {'id': item['openDingtalkId'],
                'name': item.get('memberGroupNick') or item.get('name') or item.get('nick') or item['openDingtalkId']}
                for item in payload['users'] if isinstance(item, dict)
-               and isinstance(item.get('openDingtalkId'), str) and item['openDingtalkId']}
-    return {'members': list(members.values()), 'complete': payload.get('complete') is True}
+               and isinstance(item.get('openDingtalkId'), str) and item['openDingtalkId'].strip()
+               and item['openDingtalkId'] == item['openDingtalkId'].strip()}
+    return {'members': list(members.values()), 'complete': (len(members)==len(payload['users'])
+            and payload.get('complete') is True and not payload.get('hasMore') and not payload.get('failures'))}
 
 
 def parse_time(value: str | int | float) -> datetime:
@@ -203,14 +225,15 @@ class DingTalkReceiver:
             return 'user_im_message_receive_at'
         return 'user_im_message_receive_group_all'
 
-    def receive(self, payload: dict, received_at: str) -> bool:
+    def from_push(self, payload: dict, received_at: str) -> DingTalkMessageReceived | None:
+        """来自真实通道和本机试配的输入使用同一个接收范围，不在此处发布。"""
         if payload.get('type') != self.stream_type or payload.get('conversation_id') != self.conversation['id']:
-            return False
+            return None
         if payload.get('projection_error'):
             raise ValueError('钉钉推送字段转换失败')
         senders = {item['id'] for item in self.conversation.get('senders', [])}
         if senders and payload.get('sender_open_dingtalk_id') not in senders:
-            return False
+            return None
         message = {'conversationId': payload.get('conversation_id'),
                    'messageId': payload.get('message_id'),
                    'createTime': payload.get('event_time') or payload.get('create_time') or payload.get('timestamp'),
@@ -223,7 +246,11 @@ class DingTalkReceiver:
         event = self.to_event(message)
         event.receivedAt = received_at
         event.data['raw'] = payload
-        return self.publish(event)
+        return event
+
+    def receive(self, payload: dict, received_at: str) -> bool:
+        event = self.from_push(payload, received_at)
+        return self.publish(event) if event is not None else False
 
     def publish(self, event):
         now = time.monotonic()
