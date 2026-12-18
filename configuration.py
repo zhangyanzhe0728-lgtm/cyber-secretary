@@ -1,0 +1,257 @@
+"""页面配置的校验与 JSON 文件保存。"""
+
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import threading
+
+from events import EventBus, adapters
+from events.routing import Journal, evaluate
+from events.registry import validate_hit_sample
+from events.impl.chat import CHAT_SOURCE, CHAT_SUBSCRIPTION, OWNER_MESSAGE, SETUP_TOOLS
+from events.impl.inbox import INBOX_SOURCE
+from events.impl.agent import AGENT_SOURCE
+from events.catalog import event_types, validate_conditions, validate_event_handling
+from integrations import dingtalk_config, dingtalk_notices
+from sessions.codex import defaults as secretary_defaults, validate_settings
+from sessions.tool_config import validate_agent_tools, BUILTIN_TOOL_NAMES
+
+
+class ConfigurationConflict(ValueError):
+    pass
+
+
+def validate_config(document: dict) -> dict:
+    if not isinstance(document, dict) or set(document) - {'eventHandlingRules','extensions'} != {'revision', 'dingtalk', 'sources', 'subscriptions', 'secretary', 'agentTools'}:
+        raise ValueError('配置需要 revision、dingtalk、sources、subscriptions、secretary、agentTools，请刷新页面后重试')
+    validate_settings(document['secretary'])
+    validate_event_handling(document.get('eventHandlingRules', {}))
+    validate_agent_tools(document['agentTools'])
+    if set(document['secretary']['availableTools']) - {tool['id'] for tool in document['agentTools']} - BUILTIN_TOOL_NAMES:
+        raise ValueError('秘书可用工具引用了不存在的工具，请先移除引用')
+    if type(document['revision']) is not int or document['revision'] < 1:
+        raise ValueError('配置版本无效')
+    sources, subscriptions = document['sources'], document['subscriptions']
+    if not isinstance(sources, list) or not isinstance(subscriptions, list):
+        raise ValueError('来源和订阅必须为数组')
+    accounts = dingtalk_config.validate_accounts(document['dingtalk'])
+    source_ids = set()
+    builtin = {s['kind']: s for s in (AGENT_SOURCE, INBOX_SOURCE, CHAT_SOURCE)}
+    seen_builtin = set()
+    for source in sources:
+        if not isinstance(source, dict) or set(source) != {'id', 'name', 'kind', 'config'}:
+            raise ValueError('来源需要 id、name、kind、config')
+        if any(not isinstance(source[key], str) or not source[key].strip() for key in ('id', 'name')):
+            raise ValueError('来源 ID 和名称不能为空')
+        if source['id'] in source_ids:
+            raise ValueError('来源 ID 重复')
+        source_ids.add(source['id'])
+        if not isinstance(source['kind'], str):
+            raise ValueError('来源类型需要字符串')
+        if source['kind'] in builtin:
+            kind = source['kind']
+            if source != {**builtin[kind], 'id': source['id']} or kind in seen_builtin:
+                raise ValueError(builtin[kind]['name'] + '是唯一的内置事件源，不能编辑或复制')
+            seen_builtin.add(kind)
+            continue
+        if source['kind'] in adapters.sources:
+            adapter = adapters.sources[source['kind']]
+            cfg = source['config']
+            if (not isinstance(cfg, dict) or set(cfg) != set(adapter.settings)
+                    or any(not isinstance(v, str) or not v.strip() or len(v)>500 for v in cfg.values())):
+                raise ValueError('请补全来源配置')
+            adapter.validate(cfg)
+            continue
+        if source['kind'] == 'dingtalk':
+            dingtalk_config.validate_source(source, document['dingtalk'], accounts)
+            continue
+        raise ValueError('未知事件源类型')
+    known_groups = dingtalk_config.validate_channels(document)
+    agent_names = {t['name'] for t in document['agentTools']}
+    if AGENT_SOURCE['kind'] not in seen_builtin:
+        raise ValueError('必须保留唯一的 Agent 工具事件源')
+    if INBOX_SOURCE['kind'] not in seen_builtin:
+        raise ValueError('必须保留唯一的站内信事件源')
+    if CHAT_SOURCE not in sources or CHAT_SUBSCRIPTION not in subscriptions:
+        raise ValueError('必须保留本人对话的内置来源和回复规则')
+    bus = EventBus()
+    types = {item['type']:item for item in event_types()}
+    local_tools = {item['publicName'] for item, _ in adapters.tools.values()}
+    local_readers = {item['publicName'] for item, _ in adapters.tools.values()
+                     if item.get('readOnlyHint') is True and not item.get('ownerOnly')}
+    automatic = {item['publicName'] for item, _ in adapters.tools.values()
+                 if item.get('allowSubscriptionApproval') and item.get('subscriptionOnly') and item.get('local')}
+    for subscription in subscriptions:
+        if not isinstance(subscription, dict) or set(subscription) - {'name','tools','rules','delivery','grants','replyMode','groupTarget','selfTarget','autoTools'} != {'id', 'enabled', 'match'}:
+            raise ValueError('订阅需要 id、enabled、match')
+        if type(subscription['enabled']) is not bool:
+            raise ValueError('订阅启用状态必须为布尔值')
+        match = subscription['match']
+        bus.subscribe(subscription['id'], match, lambda event: None)
+        if not isinstance(match.get('sourceId'), str) or match['sourceId'] not in source_ids:
+            raise ValueError('订阅必须选择有效来源；删除来源前请先删除关联订阅')
+        source = next(source for source in sources if source['id'] == match['sourceId'])
+        item = types.get(match.get('type')) if isinstance(match.get('type'), str) else None
+        if (not item or item['sourceKind'] != source['kind'] or
+                any(source['config'].get(key) != value for key, value in item.get('sourceFilter', {}).items())):
+            raise ValueError('所选事件源不支持此事件类型')
+        validate_conditions(match, item)
+        if match['type'] == OWNER_MESSAGE and subscription != CHAT_SUBSCRIPTION:
+            raise ValueError('本人对话仅使用内置回复规则，不能额外订阅或授权')
+        if item.get('conversationScope'):
+            dingtalk_config.validate_scope(subscription, source, item['conversationScope'])
+        if not isinstance(subscription.get('name',''), str) or subscription.get('delivery','ask') not in ('internal','ask','origin','group','self'):
+            raise ValueError('订阅名称或交付范围无效')
+        validate_event_handling({match['type']: subscription.get('rules',[])})
+        tools = subscription.get('tools', [])
+        grants = subscription.get('grants', [])
+        if not isinstance(tools, list) or any(not isinstance(t,str) for t in tools) or not isinstance(grants,list):
+            raise ValueError('授权列表无效')
+        auto = subscription.get('autoTools', [])
+        if (not isinstance(auto, list) or not all(isinstance(t,str) for t in auto)
+                or set(auto) - automatic.intersection(tools) or len(set(auto)) != len(auto)
+                or (auto and subscription.get('delivery') != 'internal')):
+            raise ValueError('只能为仅内部处理的订阅预授权所选的本机站内信工具')
+        if match['type'] != OWNER_MESSAGE and set(tools).intersection(SETUP_TOOLS):
+            raise ValueError('配置助手工具只能用于内置本人对话')
+        if item.get('restricted') and (subscription.get('delivery') != 'internal' or grants):
+            raise ValueError('该事件仅限内部处理，不能绑定外发授权')
+        if item.get('restricted') and set(tools) - local_tools:
+            raise ValueError('该事件只能选择已注册的本机工具')
+        dingtalk_notices.validate(subscription, known_groups, accounts, local_readers, document['agentTools'])
+        if grants or 'replyMode' in subscription:
+            dingtalk_config.validate_grants(subscription, source, known_groups, accounts, agent_names)
+    from integrations.external import validate_extensions
+    validate_extensions(document.get('extensions',{}))
+    json.dumps(document, allow_nan=False)
+    return document
+
+
+def assess_sample(doc, sample):
+    """只验证命中的事实是否可能来自该来源，允许其他来源作为反例。"""
+    if not isinstance(sample,dict) or not isinstance(sample.get('data'),dict):
+        raise ValueError('样本需包含 data 对象')
+    if not all(isinstance(sample.get(key), str) and sample[key] for key in ('sourceId', 'type')):
+        raise ValueError('样本需提供来源和事件类型')
+    trace, matches = evaluate(doc, sample)
+    if matches:
+        validate_hit_sample(doc, sample)
+    return trace, matches
+
+
+def missing_tools(doc, sub):
+    """声明需求不能授予权限。试配只检查装配情况，不调用工具。"""
+    from integrations.external import exposed, agent_extensions, local_agent_names
+    available = doc['secretary']['availableTools']
+    events = doc['secretary']['mcpServers']['events']
+    names = {t['name'] for t in events['tools'] if t['name'] in available and events['enabled']}
+    names.update(t['name'] for t in doc['agentTools'] if t['enabled'] and t['id'] in available)
+    names.update(t['name'] for t,_ in exposed(doc))
+    missing = (set(sub.get('tools',[])) | {'get_event_definition'}) - names
+    # 委派只看各自模板的授权。下级工具不必同时授权给秘书，但必须启用且可供上级调用。
+    agents = {a['id']: a for a in doc.get('agentTools', [])}
+    builtin = {t['name'] for t in events['tools'] if events['enabled']}
+    local_names = local_agent_names()
+    pending = [a for a in agents.values() if a['name'] in sub.get('tools', [])]
+    seen = set()
+    while pending:
+        agent = pending.pop()
+        if agent['id'] in seen:
+            continue
+        seen.add(agent['id'])
+        required = set(agent['availableTools'])
+        local = required & local_names
+        missing.update(local - {d['name'] for d,_ in agent_extensions(doc, agent['id'], local)})
+        missing.update((required & BUILTIN_TOOL_NAMES) - builtin)
+        for ident in required & agents.keys():
+            child = agents[ident]
+            if not child['enabled'] or child.get('subscriptionOnly'):
+                missing.add(child['name'])
+            else:
+                pending.append(child)
+    if (sub.get('delivery') == 'origin' or sub.get('grants')) and 'reply_dingtalk_message' not in names:
+        missing.add('reply_dingtalk_message')
+    return missing
+
+
+def initial_config():
+    return {'revision': 1, 'dingtalk': {'global': {'reconnectSeconds': 5}, 'accounts': []},
+            'sources': deepcopy([AGENT_SOURCE, INBOX_SOURCE, CHAT_SOURCE]),
+            'subscriptions': [deepcopy(CHAT_SUBSCRIPTION)],
+            'secretary': secretary_defaults(), 'agentTools': [], 'extensions': {'local': [], 'mcp': []}}
+
+
+class ConfigStore:
+    """保存前校验，原子替换文件，并防止旧页面覆盖新配置。"""
+
+    def __init__(self, path: Path):
+        self.path = path.resolve()
+        self.lock = threading.RLock()
+        if not self.path.exists():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            initial = initial_config()
+            with self.path.open('x', encoding='utf-8') as output:
+                json.dump(initial, output, ensure_ascii=False, indent=2)
+        document = json.loads(self.path.read_text('utf-8'))
+        self.journal = Journal(self.path.with_suffix('.journal.sqlite3'))
+        from integrations.chat_setup import SetupReviews
+        self.setup = SetupReviews(self)
+        # 旧分享版只补缺少的内置项，保留历史版本，绝不自动启用秘书。
+        upgrade = (isinstance(document, dict) and isinstance(document.get('sources'), list)
+                   and isinstance(document.get('subscriptions'), list)
+                   and all(isinstance(s, dict) and s.get('kind') != CHAT_SOURCE['kind'] for s in document['sources']))
+        legacy = dict(CHAT_SUBSCRIPTION, tools=[])
+        old_chat = (isinstance(document, dict) and isinstance(document.get('subscriptions'), list)
+                    and legacy in document['subscriptions'] and CHAT_SOURCE in document.get('sources', []))
+        if upgrade or old_chat:
+            previous = deepcopy(document)
+            if upgrade:
+                document['sources'].append(deepcopy(CHAT_SOURCE))
+                document['subscriptions'].append(deepcopy(CHAT_SUBSCRIPTION))
+            else:
+                document['subscriptions'][document['subscriptions'].index(legacy)] = deepcopy(CHAT_SUBSCRIPTION)
+        self._document = validate_config(document)
+        self.agent_source_id = next(source['id'] for source in document['sources']
+                                    if source['kind'] == AGENT_SOURCE['kind'])
+        self.inbox_source_id = next(source['id'] for source in document['sources']
+                                    if source['kind'] == INBOX_SOURCE['kind'])
+        if upgrade or old_chat:
+            self.journal.remember(previous)
+            self.save(document)
+        else:
+            self.journal.remember(document)
+
+    @property
+    def mailbox(self):
+        from inbox.service import Mailbox
+        with self.lock:
+            if not hasattr(self, '_mailbox'):
+                self._mailbox = Mailbox(self)
+            return self._mailbox
+
+    def read(self) -> dict:
+        with self.lock:
+            return deepcopy(self._document)
+
+    def save(self, document: dict) -> dict:
+        document = deepcopy(validate_config(document))
+        with self.lock:
+            if document['revision'] != self._document['revision']:
+                raise ConfigurationConflict('配置已被其他页面修改，请重新加载后再编辑')
+            if not any(source['kind'] == AGENT_SOURCE['kind'] and source['id'] == self.agent_source_id
+                       for source in document['sources']):
+                raise ValueError('不能修改内置事件源 ID')
+            if not any(s['kind'] == INBOX_SOURCE['kind'] and s['id'] == self.inbox_source_id
+                       for s in document['sources']):
+                raise ValueError('不能修改内置事件源 ID')
+            document['revision'] += 1
+            temporary = self.path.with_suffix('.tmp')
+            try:
+                temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + '\n', 'utf-8')
+                os.replace(temporary, self.path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            self._document = document
+            self.journal.remember(document)
+            return deepcopy(document)

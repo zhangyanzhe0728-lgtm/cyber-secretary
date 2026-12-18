@@ -1,0 +1,69 @@
+{
+  "sources": [
+    {
+      "id": "weekly",
+      "kind": "timer",
+      "name": "每周一次",
+      "config": {
+        "time": "16:30",
+        "days": "5",
+        "zone": "Asia/Shanghai",
+        "missed": "skip"
+      }
+    }
+  ],
+  "local": [
+    "send_inbox_message"
+  ],
+  "subscriptions": [
+    {
+      "id": "weekly-reminder",
+      "name": "周五站内信提醒",
+      "match": {
+        "sourceId": "weekly",
+        "type": "timer.tick"
+      },
+      "delivery": "internal",
+      "tools": [
+        "send_inbox_message"
+      ],
+      "rules": [
+        {
+          "title": "处理与结束条件",
+          "rules": [
+            "仅在本计划的当次时段调用 send_inbox_message。kind=notice，purpose=weekly，caseKey 用 data.slot，requestKey 用事件顶层 id。标题为“本周小结”，正文提醒本人整理本周进展和下周计划。",
+            "无需回执。仅在工具返回 sent 或 existing 且有 messageId 时视为完成。失败或状态未知请检查来信，勿换键补发。"
+          ]
+        }
+      ]
+    }
+  ],
+  "samples": [
+    {
+      "event": {
+        "sourceId": "weekly",
+        "type": "timer.tick",
+        "data": {
+          "schedule": "每周一次",
+          "slot": "2030-01-04T16:30:00+08:00",
+          "zone": "Asia/Shanghai"
+        }
+      },
+      "hits": [
+        "weekly-reminder"
+      ]
+    },
+    {
+      "event": {
+        "sourceId": "other",
+        "type": "timer.tick",
+        "data": {
+          "schedule": "每周一次",
+          "slot": "2030-01-04T16:30:00+08:00",
+          "zone": "Asia/Shanghai"
+        }
+      },
+      "hits": []
+    }
+  ]
+}

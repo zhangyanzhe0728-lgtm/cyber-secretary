@@ -1,0 +1,87 @@
+/* 站内信只呈现通用来信、回执和工具提供的核对表单。 */
+#mail-dot,.mail-row i{display:inline-block;width:7px;height:7px;border-radius:50%;background:#29805e;flex-shrink:0;margin:0 6px 2px 0}
+#mail-dot{background:#9ed9ac;margin:0}
+#view-inbox .heading{gap:12px;flex-wrap:wrap}
+#view-inbox .heading h1{margin:0}
+.mail-notifications{display:grid;gap:14px;padding:6px 0 2px}
+.mail-notifications .check{font-size:15px;font-weight:600;cursor:pointer;line-height:1.6;margin:4px 0 0}
+.mail-notifications input{accent-color:#17674c;flex-shrink:0}
+.mail-notifications p{font-size:14px;line-height:1.8;color:#536e61;margin:0}
+.mail-notifications .line{border-top:1px solid var(--edge);padding-top:14px;gap:12px}
+.mail-notifications .muted{flex:1 1 200px}
+.mail-grid{display:grid;grid-template-columns:minmax(244px,32%) minmax(0,1fr);gap:20px;align-items:start}
+#mail-list{display:grid;gap:11px;min-width:0;max-height:calc(100vh - 238px);overflow:auto;padding:1px}
+.mail-sheet,.mail-row,.mail-empty{color:#203f34;background:#fff;border:1px solid #dbe6e0;border-radius:13px;min-width:0}
+.mail-row{display:grid;gap:12px;width:100%;padding:17px 18px;white-space:normal;overflow-wrap:anywhere;text-align:left}
+.mail-row[aria-pressed=true]{border-color:#2e835d;background:#f1f8f3;box-shadow:inset 3px 0 #227858}
+.mail-row strong{font-size:16px;line-height:1.5}
+.mail-row small,.mail-meta small,.mail-sheet small,.mail-meta time{font-size:12px;color:#637b71;line-height:1.7}
+.mail-snip{line-height:1.65;font-size:13px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.mail-sheet{padding:clamp(16px,2.2vw,32px);display:grid;gap:18px;overflow-wrap:anywhere;box-shadow:0 2px 6px #14382905}
+.mail-sheet:focus{outline:none}
+.mail-meta{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.mail-meta time,.mail-meta .badge{white-space:nowrap}
+.mail-meta .badge.info{color:#2e5b95;background:#eef4ff}
+.mail-meta .badge.mail-wait{color:#945610;background:#fff1d6}
+.mail-title h2{margin:0;font-size:22px;line-height:1.45;flex:1;min-width:150px}
+.mail-sheet h3{font-size:15px;margin:0}
+.mail-text{line-height:1.9;white-space:pre-wrap;overflow-wrap:anywhere;min-width:0;margin:0}
+.mail-text a{color:#116846}
+.mail-hint{border-radius:8px;padding:13px 15px;background:#edf5ef;color:#2a5c44;font-size:13px;line-height:1.7}
+.mail-card{border:1px solid #deebe4;border-radius:10px;background:#f7faf8;min-width:0;overflow:auto}
+.mail-card table{min-width:100%;width:max-content;white-space:nowrap}
+.mail-card th,.mail-card td{font-size:13px;border:0;padding:12px 15px;color:#223e35}
+.mail-card th{font-weight:400;font-size:12px;color:#688075;padding-bottom:0}
+.mail-card td{font-weight:600}
+.mail-entry{border-top:1px solid #e1ebe5;padding-top:14px;display:grid;gap:8px}
+.mail-entry.mine{border:0;border-radius:9px;background:#f4f7f5;padding:15px}
+.mail-entry .line{justify-content:space-between;gap:6px}
+.mail-sheet button.quiet{padding:4px 0;color:#216848;white-space:normal;overflow-wrap:anywhere;justify-self:start}
+.mail-sheet small,.mail-sheet .line,.mail-sheet>*{min-width:0}
+.mail-sheet footer{border-top:1px solid #e0eae5;padding-top:14px;gap:19px}
+.mail-sheet footer details{margin-left:auto;min-width:0;max-width:100%;font-size:12px}
+.mail-sheet summary{cursor:pointer;color:#32694f}
+#mail-compose,.mail-check{display:grid;gap:12px}
+#mail-compose label{font-weight:600;font-size:14px}
+#mail-compose textarea{font:inherit;line-height:1.7;min-height:74px;resize:vertical}
+#mail-compose .line{gap:8px}
+#mail-more[open] summary{margin-bottom:12px}
+.mail-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.mail-fields label{display:grid;gap:6px;line-height:1.6;min-width:0}
+.mail-fields input,.mail-fields select{min-width:0;width:100%}
+.mail-fields b{font-size:15px}
+.mail-check{padding:18px;background:#f5faf6;border:1px solid #cfe4d4;border-radius:10px}
+.mail-archive[open] .mail-fields{margin-top:12px;padding:14px;background:#f8faf9}
+#mail-preview{display:flex;align-items:center;gap:10px}
+#mail-preview img{max-width:100%;max-height:135px;border-radius:7px}
+.mail-photo{max-width:100%;max-height:75vh;display:block;margin:auto}
+.mail-back{display:none}
+.mail-empty{display:grid;gap:12px;padding:60px 16px;text-align:center;justify-items:center;line-height:1.75;color:#668275}
+.mail-empty p{margin:0}
+.mail-blank .mail-grid{grid-template-columns:1fr}
+.mail-blank #mail-detail{display:none}
+@media(max-width:1050px){
+  .mail-grid{gap:12px;grid-template-columns:minmax(228px,31%) minmax(0,1fr)}
+  .mail-row{padding:14px}
+  .mail-sheet{padding:17px}
+}
+@media(max-width:800px){
+  .mail-grid{display:block}
+  #mail-list{max-height:none}
+  .mail-back{display:inline-block}
+  #view-inbox.has-letter #mail-list,#view-inbox:not(.has-letter) #mail-detail,#view-inbox.has-letter #mail-tabs{display:none}
+  #view-inbox .heading{margin-bottom:18px}
+  .mail-title h2{font-size:19px}
+  #mail-tabs{gap:15px}
+  .mail-sheet{gap:15px}
+}
+@media(max-width:480px){
+  .mail-fields{grid-template-columns:1fr}
+  #mail-tabs{gap:12px}
+  #mail-tabs button{font-size:13px}
+  #mail-tabs span{margin-left:4px}
+  #view-inbox .heading button{padding:8px}
+  .mail-sheet footer details{margin-left:0}
+  .mail-sheet{padding:14px}
+  .mail-card th,.mail-card td{padding:8px}
+}

@@ -1,0 +1,342 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {chromium}=require('playwright-core');
+const {spawn}=require('node:child_process');
+const path=require('node:path');
+const fs=require('node:fs');
+const os=require('node:os');
+const {once}=require('node:events');
+
+async function start(){
+  const root=path.resolve(__dirname,'..');
+  const tmpRoot=fs.realpathSync(os.tmpdir());
+  const scratch=fs.mkdtempSync(path.join(tmpRoot,'starter-ui-'));
+  const python=process.env.PYTHON||'python';
+  const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
+    {cwd:root,stdio:['ignore','pipe','inherit'],windowsHide:true});
+  let browser;
+  try{
+    const url=await new Promise((resolve,reject)=>{
+      let output='';
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data',chunk=>{
+        output+=chunk;
+        const result=output.match(/http:\/\/127\.0\.0\.1:\d+\//);
+        if(result)resolve(result[0]);
+      });
+      child.on('error',reject);
+      child.on('exit',()=>reject(Error('工作台未能启动')));
+    });
+    browser=await chromium.launch({executablePath:process.env.CHROME_PATH,headless:true});
+    const ctx=await browser.newContext({viewport:{width:1366,height:900},permissions:[]});
+    const page=await ctx.newPage();
+    const errors=[];
+    page.on('pageerror',e=>errors.push(e.message));
+    page.on('response',r=>{if(r.status()>=400)errors.push(r.url()+' '+r.status())});
+    page.on('request',r=>{if(!r.url().startsWith(url))errors.push(r.url())});
+    page.setDefaultTimeout(6000);
+    const snap=async filename=>{
+      if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false});
+    };
+    const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    await page.goto(url);
+    await page.waitForSelector('#start-guide');
+    await page.waitForFunction(()=>document.querySelector('#secretary-state').textContent==='已停用');
+    assert.equal((await get('config')).revision,1);
+    assert.equal((await get('secretary/status')).threadId,null);
+    await snap('desktop');
+    assert.equal(await page.locator('#start-scenario,[data-op=copyGuide]').count(),0);
+    assert.equal(await page.locator('#owner-send').isDisabled(),true);
+    assert.equal((await get('config')).subscriptions[0].match.type,'owner.message');
+    assert.equal(await page.locator('#start-examples,[data-op=toolGuide],#tool-guide').count(),0);
+    assert.deepEqual((await get('secretary/status')).jobs,[]);
+    await page.setViewportSize({width:390,height:844});
+    await snap('mobile');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    await page.click('[data-op=startSource]');
+    await page.waitForSelector('#view-sources:not([hidden])');
+    await page.setViewportSize({width:1366,height:900});
+    await page.waitForSelector('[data-op=kind][data-key=manual]');
+    await page.click('#panel [data-close=panel]');
+    for(const view of ['subscriptions','event-types','tools','secretary','records','inbox','secretary-chat']){
+      await page.click('nav [data-view="'+view+'"]');
+      await page.waitForSelector('#view-'+view+':not([hidden])');
+      assert.ok(!await page.isVisible('#toast.toast-error'),await page.locator('#toast').textContent());
+    }
+    assert.equal((await get('config')).revision,1);
+    assert.equal((await get('secretary/status')).threadId,null);
+    const samples=await page.evaluate(()=>{
+      const source={kind:'dingtalk',id:'demo-chats',config:{conversations:['a','b'].map(id=>({
+        type:'group',id,name:'群 '+id,senders:[{id:'member-'+id,name:'示例'}]
+      }))}};
+      config.sources.push(source);
+      try{
+        return ['dingtalk.message.received','dingtalk.message.reaction'].map(type=>{
+          const path=type==='dingtalk.message.received'?'data.sender.id':'data.operator.id';
+          const b={mode:'all',rows:[{path:'data.conversation.id',value:'b'}]};
+          const members={mode:'any',rows:[{path,value:'member-b'},{path,value:'member-a'}]};
+          const combined={mode:'any',rows:[{path,value:'member-b'},{path:'data.conversation.id',value:'a'}]};
+          return [[b],[members],[members,b],[combined]].map(groups=>{
+            const draft={match:{sourceId:source.id,type},groups};
+            const data=subscriptionExample(draft).data;
+            const other=subscriptionExample(draft,false);
+            if(other.sourceId===source.id||other.data.conversation.id!==data.conversation.id||
+               (other.data.operator||other.data.sender).id!==(data.operator||data.sender).id)throw Error('反例来源或成员错误');
+            return [data.conversation.id,data.conversation.name,(data.operator||data.sender).id];
+          });
+        });
+      }finally{config.sources.pop()}
+    });
+    const a=['a','群 a','member-a'],b=['b','群 b','member-b'];
+    assert.deepEqual(samples,[[b,a,b,a],[b,a,b,a]]);
+    const visibleAnswer=await page.evaluate(()=>{
+      const text='会议纪要已备好。项目经理没有回复采购询价，需今天跟进。';
+      const node=document.createElement('div');
+      node.innerHTML=conversationRecord({id:'sample',event:{type:'manual.request',sourceId:'manual',
+        data:{text:'整理纪要'},occurredAt:new Date().toISOString()},timeline:[{type:'agentMessage',text}],status:'completed',answer:text});
+      const answer=node.querySelector('.chat-answer');
+      return answer?.textContent.includes(text)&&!answer.closest('details');
+    });
+    assert.equal(visibleAnswer,true);
+    await page.fill('#owner-text','能帮我写周报吗？');
+    await page.dispatchEvent('#owner-text','keydown',{key:'Enter',isComposing:true});
+    await page.press('#owner-text','Shift+Enter');
+    assert.ok((await page.inputValue('#owner-text')).includes('\n'));
+    page.once('dialog',d=>d.dismiss());
+    await page.press('#owner-text','Enter');
+    assert.equal((await get('config')).secretary.enabled,false);
+    assert.ok((await page.inputValue('#owner-text')).includes('周报'));
+    const posted=[];
+    page.on('request',r=>{
+      if(r.url()===url+'api/workspace'&&r.postDataJSON().op==='ownerMessage')posted.push(r.postDataJSON());
+    });
+    // 浏览器正常同源提交后，模拟用户收不到第一条回执。
+    await page.evaluate(()=>{
+      const original=window.fetch;
+      let drop=true;
+      window.fetch=async (path,init)=>{
+        const response=await original(path,init);
+        if(drop&&path==='/api/workspace'&&JSON.parse(init.body).op==='ownerMessage'&&response.ok){
+          drop=false;
+          throw new TypeError('模拟断线');
+        }
+        return response;
+      };
+    });
+    page.once('dialog',d=>d.accept());
+    await page.click('#owner-send');
+    await page.waitForSelector('#owner-error');
+    assert.ok((await page.inputValue('#owner-text')).includes('周报'));
+    page.once('dialog',d=>d.accept());
+    await page.click('#owner-send');
+    await page.waitForSelector('.owner-turn .chat-answer');
+    await page.waitForFunction(()=>!document.querySelector('#owner-text').value);
+    assert.equal(posted[0].requestKey,posted[1].requestKey);
+    assert.equal((await get('secretary/history')).items.length,1);
+    assert.equal(await page.locator('.owner-turn').count(),1);
+    assert.ok((await page.locator('.owner-turn .chat-answer').innerText()).includes('下周'));
+    assert.equal((await get('config')).revision,2);
+    await page.waitForFunction(()=>document.querySelector('#connection').textContent==='事件接收配置已应用');
+    await page.waitForFunction(()=>document.querySelector('#secretary-counts').textContent.includes('已完成 1'));
+    await page.locator('#owner-text').blur();
+    await snap('conversation');
+    await page.fill('#owner-text','分成三点');
+    await page.press('#owner-text','Enter');
+    await page.waitForSelector('#secretary-turn-2 .chat-answer');
+    assert.equal(posted[2].threadId,'test-thread');
+    assert.equal(posted[2].enable,false);
+    assert.equal((await get('secretary/history')).items.length,2);
+    await page.click('[data-tab=log]');
+    await page.waitForSelector('.logline');
+    assert.equal(await page.locator('#owner-form').isVisible(),false);
+    assert.ok((await page.locator('#other-feed').innerText()).includes('本人发来消息'));
+    await page.click('[data-tab=feed]');
+    await page.setViewportSize({width:390,height:844});
+    await page.waitForFunction(()=>document.querySelector('#secretary-counts').textContent.includes('已完成 2'));
+    await page.locator('#owner-text').scrollIntoViewIfNeeded();
+    await snap('conversation-mobile');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    await page.reload();
+    await page.waitForSelector('#secretary-turn-2 .chat-answer');
+    assert.equal(await page.locator('.owner-turn').count(),2);
+    await page.setViewportSize({width:1366,height:900});
+    const send=async (message,seq)=>{
+      await page.fill('#owner-text',message);
+      await page.click('#owner-send');
+      await page.waitForSelector('#secretary-turn-'+seq+' .chat-answer');
+    };
+    await send('你能做什么？',3);
+    assert.match(await page.innerText('#secretary-turn-3 .chat-answer'),/会议纪要/);
+    assert.ok(!await page.locator('#setup-review').count());
+    assert.ok(!await page.locator('#owner-steer').isVisible());
+    assert.ok(!await page.locator('#owner-priority').isVisible());
+    await snap('capabilities');
+    await page.fill('#owner-text','请帮我整理本周进展，写成一份简报。');
+    await page.click('#owner-send');
+    await page.waitForSelector('#owner-steer');
+    assert.match(await page.innerText('#owner-target'),/本周进展/);
+    assert.equal(await page.innerText('#owner-send span'),'排到队尾');
+    assert.ok(!await page.locator('#owner-priority').isVisible());
+    const target=(await get('secretary/status')).activeTurn;
+    await page.fill('#owner-text','之后帮我整理一份会议提纲。');
+    await page.press('#owner-text','Enter');
+    await page.waitForSelector('#owner-priority');
+    await page.fill('#owner-text','本轮只保留三点，重点写交付情况。');
+    assert.equal(await page.innerText('#owner-steer'),'补充当前任务');
+    assert.equal(await page.innerText('#owner-priority'),'优先排队');
+    assert.match(await page.innerText('#owner-hint'),/优先消息排在普通消息前，Enter 排到队尾/);
+    await snap('steer');
+    await page.setViewportSize({width:390,height:844});
+    await page.locator('#owner-text').scrollIntoViewIfNeeded();
+    await snap('steer-mobile');
+    await page.setViewportSize({width:320,height:680});
+    assert.equal(await page.evaluate(()=>new Set(Array.from(document.querySelectorAll('.send-options button'),b=>b.offsetTop)).size),1);
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    await page.setViewportSize({width:390,height:844});
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    await page.fill('#owner-text','先给我一份明天的会议议程模板。');
+    await page.click('#owner-priority');
+    await page.waitForFunction(()=>document.querySelector('#owner-hint').textContent.includes('2 条等待'));
+    const waiting=await get('secretary/history');
+    assert.equal(waiting.items.at(-1).event.data.priority,true);
+    assert.equal(waiting.items.at(-2).status,'pending');
+    assert.equal((await get('secretary/status')).activeTurn.turnId,target.turnId);
+    await page.fill('#owner-text','本轮只保留三点，重点写交付情况。');
+    await page.click('#owner-steer');
+    await page.waitForSelector('#secretary-turn-6 .chat-answer');
+    await page.waitForSelector('#secretary-turn-4 .guidance');
+    assert.match(await page.innerText('#secretary-turn-4 .guidance'),/本轮已接收/);
+    assert.equal((await get('secretary/history')).items.length,6);
+    assert.equal((await get('secretary/history')).items[3].turn_id,target.turnId);
+    assert.equal(await page.inputValue('#owner-text'),'');
+    await page.reload();
+    await page.waitForSelector('#secretary-turn-4 .guidance');
+    assert.match(await page.innerText('#secretary-turn-4 .guidance'),/只保留三点/);
+    assert.ok(await page.locator('#owner-steer').isHidden());
+    await page.setViewportSize({width:1366,height:900});
+    await send('每周提醒我写周报',7);
+    assert.equal(await page.locator('#setup-review').count(),0);
+    await send('周五下午四点半，按你说的办',8);
+    await page.waitForSelector('#secretary-turn-8 [data-op=setupApply]');
+    assert.equal((await get('config')).revision,2);
+    assert.match(await page.innerText('#setup-review'),/每周五 16:30/);
+    await page.reload();
+    await page.waitForSelector('#secretary-turn-8 [data-op=setupApply]');
+    await page.click('.setup-evidence>summary');
+    assert.match(await page.innerText('.setup-evidence'),/样本 2 · 忽略/);
+    await page.click('.setup-evidence>summary');
+    await page.setViewportSize({width:390,height:844});
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    await page.waitForFunction(()=>{
+      const button=document.querySelector('[data-op=setupApply]').getBoundingClientRect();
+      return button.bottom<=document.querySelector('#owner-form').getBoundingClientRect().top&&button.top>0;
+    });
+    await snap('setup-mobile');
+    await page.setViewportSize({width:1366,height:900});
+    await send('改成周四，其他不变',9);
+    await page.waitForSelector('#secretary-turn-9 [data-op=setupApply]');
+    assert.match(await page.innerText('#setup-review'),/每周四 16:30/);
+    assert.equal(await page.locator('[data-op=setupApply]').count(),1);
+    await page.click('[data-op=setupCancel]');
+    await page.waitForSelector('#setup-review.setup-closed');
+    assert.equal((await get('config')).revision,2);
+    await send('每周五 16:30 提醒我写周报。用北京时间，只发站内信，错过跳过。',10);
+    await page.waitForSelector('#secretary-turn-10 [data-op=setupApply]');
+    await page.waitForFunction(()=>document.querySelector('#secretary-counts').textContent.includes('已完成 10'));
+    await page.locator('#owner-text').blur();
+    await page.evaluate(()=>window.scrollTo(0,document.documentElement.scrollHeight));
+    await snap('setup');
+    await page.click('[data-op=setupApply]');
+    await page.waitForFunction(()=>document.querySelector('#setup-review')?.textContent.includes('已应用 v3'));
+    const live=await get('config');
+    assert.equal(live.revision,3);
+    assert.equal(live.subscriptions.at(-1).id,'weekly-reminder');
+    assert.equal(live.sources.at(-1).config.time,'16:30');
+    assert.deepEqual(live.extensions.local,['send_inbox_message']);
+    await snap('applied');
+    await send('暂停周报提醒',11);
+    await page.waitForSelector('#secretary-turn-11 [data-op=setupApply]');
+    await page.click('[data-op=setupApply]');
+    await page.waitForFunction(()=>document.querySelector('#setup-review')?.textContent.includes('已应用 v4'));
+    assert.equal((await get('config')).subscriptions.at(-1).enabled,false);
+    await send('帮我接入 GitLab',12);
+    await page.click('[data-op=setupConnect]');
+    await page.waitForSelector('#adapter-form input[name=tokenEnv]');
+    await page.click('#panel [data-close=panel]');
+    await page.click('nav [data-view=sources]');
+    await page.click('#add-source');
+    await page.click('[data-op=kind][data-key=manual]');
+    await page.fill('#adapter-form input[name=name]','临时手动来源');
+    await page.click('#adapter-form .primary');
+    await page.waitForSelector('#panel:not([open])',{state:'attached'});
+    const saved=await get('config');
+    assert.equal(saved.revision,5);
+    assert.equal(saved.sources.at(-1).kind,'manual');
+    await page.click('nav [data-view=secretary-chat]');
+    await page.click('#manual-request');
+    assert.equal(await page.locator('#manual-form .primary').isDisabled(),true);
+    await page.click('#panel [data-close=panel]');
+    // 临时工作台中授权一个合成任务，页面和接口仍走实际委派、逐次审批与确认流程。
+    const template=(await get('session-settings')).defaults;
+    saved.agentTools.push({...template,id:'verifyNote',name:'inspect_note',displayName:'项目核对',
+      description:'核对合成清单',projects:[],enabled:true,subscriptionOnly:true});
+    saved.secretary.availableTools.push('verifyNote');
+    saved.subscriptions.push({id:'check-doc',name:'核对清单',enabled:true,delivery:'internal',
+      match:{sourceId:saved.sources.at(-1).id,type:'manual.request'},tools:['inspect_note','send_inbox_message']});
+    const registered=await ctx.request.post(url+'api/config',{headers:{'X-Event-Config':'1'},data:saved});
+    assert.equal(registered.status(),200);
+    await page.reload();
+    await page.waitForSelector('#secretary-turn-12 .chat-answer');
+    await page.click('#manual-request');
+    await page.fill('#manual-form [name=text]','请核对交付清单');
+    // 保存快捷键不得提交手动请求，Windows 与 macOS 分别覆盖。
+    for(const key of ['Control+s','Meta+s']){
+      await page.press('#manual-form [name=text]',key);
+      assert.ok(await page.locator('#manual-form').isVisible());
+      assert.equal((await get('secretary/history')).items.length,12);
+    }
+    await page.click('#manual-form .primary');
+    await page.waitForSelector('#secretary-requests button');
+    assert.ok(await page.locator('#owner-steer').isHidden());
+    assert.match(await page.innerText('#secretary-requests'),/写入本机站内信/);
+    await page.locator('#secretary-requests button').filter({hasText:'允许本次'}).click();
+    await page.waitForSelector('#secretary-turn-13 .chat-answer');
+    await page.click('[data-tab=tasks]');
+    await page.waitForSelector('[data-op=task]');
+    assert.match(await page.innerText('#other-feed'),/本轮结束，事项未完/);
+    await page.click('#other-feed [data-op=task]');
+    await page.click('.latest-task-result>summary');
+    assert.match(await page.innerText('.latest-task-result'),/需要补一份材料/);
+    await snap('task-open');
+    page.once('dialog',d=>d.dismiss());
+    await page.click('[data-op=confirmTask]');
+    assert.equal((await get('agent-tasks'))[0].taskStatus,'open');
+    page.once('dialog',d=>d.accept());
+    await page.click('[data-op=confirmTask]');
+    await page.waitForSelector('[data-op=reopenTask]');
+    assert.match(await page.innerText('#panel-body'),/已释放会话/);
+    const ended=(await get('agent-tasks'))[0];
+    assert.equal(ended.taskStatus,'confirmed');
+    assert.equal(ended.completion.confirmedBy,'owner');
+    await snap('task-confirmed');
+    page.once('dialog',d=>d.accept());
+    await page.click('[data-op=reopenTask]');
+    await page.waitForSelector('[data-op=confirmTask]');
+    const reopened=(await get('agent-tasks'))[0];
+    assert.equal(reopened.taskStatus,'open');
+    assert.equal(reopened.threadId,ended.threadId);
+    assert.equal(reopened.cycle,ended.cycle+1);
+    assert.deepEqual(errors,[]);
+    console.log('首页、能力简介、补充当前任务、优先排队、默认排队、对话、断线重试、历史、窄屏、试配改动、放弃、启用、暂停、接入、单次审批与事项确认、重新接管通过');
+  }finally{
+    if(browser)await browser.close();
+    if(child.exitCode===null&&child.signalCode===null){
+      const ended=once(child,'exit');
+      child.kill();
+      await ended;
+    }
+    if(fs.realpathSync(scratch)===scratch&&path.dirname(scratch)===tmpRoot&&path.basename(scratch).startsWith('starter-ui-'))
+      fs.rmSync(scratch,{recursive:true,force:true,maxRetries:3});
+  }
+}
+start().catch(err=>{console.error(err);process.exitCode=1});

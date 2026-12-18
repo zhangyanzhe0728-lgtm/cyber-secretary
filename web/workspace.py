@@ -1,0 +1,337 @@
+"""工作空间的只读投影、试配以及用户显式操作。"""
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+import json
+import re
+import regex
+import sqlite3
+
+from events import adapters
+from events.impl.chat import CHAT_SOURCE, OWNER_MESSAGE, has_active_automations
+from events.routing import conflict
+from integrations.external import invoke
+from inbox import api as inbox_api
+from sessions.dispatch import dispatch, mask
+from integrations.dingtalk_images import verified_download
+from configuration import ConfigurationConflict, validate_config, assess_sample, missing_tools
+from sessions import codex, turn_control
+
+
+def records(directory, data):
+    root = (directory / 'records').resolve()
+    if root.parent != directory.resolve():
+        raise ValueError('记录目录不可用')
+    if data.get('path'):
+        path = (root / data['path']).resolve()
+        if not path.is_relative_to(root) or path.suffix.lower() != '.md' or not path.is_file():
+            raise ValueError('仅可读取记录目录内的 Markdown 文件')
+        return {'text':path.read_text('utf-8-sig',errors='replace')}
+    with closing(sqlite3.connect(directory / 'records-index.sqlite3',timeout=8)) as db, db:
+        # 一些 Python 发行包的 SQLite 缺少 FTS5/trigram，仍允许按子串搜索。
+        try:
+            db.execute('CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(path,stamp UNINDEXED,day UNINDEXED,body,tokenize="trigram")')
+            full_text = True
+        except sqlite3.OperationalError as exc:
+            if not any(key in str(exc).lower() for key in ('fts5', 'tokenizer', 'trigram')):
+                raise
+            db.execute('CREATE TEMP TABLE docs(path TEXT, stamp TEXT, day TEXT, body TEXT)')
+            full_text = False
+        db.execute('BEGIN IMMEDIATE')
+        if data.get('rebuild'):
+            db.execute('DELETE FROM docs')
+        previous = dict(db.execute('SELECT path,stamp FROM docs'))
+        for path in root.rglob('*.md'):
+            if not path.is_file() or not path.resolve().is_relative_to(root):
+                continue
+            name, stat = path.relative_to(root).as_posix(), path.stat()
+            if previous.pop(name,None) == str(stat.st_mtime_ns):
+                continue
+            body = path.read_text('utf-8-sig',errors='replace')
+            day = re.search(r'\d{4}-\d\d-\d\d',name)
+            db.execute('DELETE FROM docs WHERE path=?',(name,))
+            db.execute('INSERT INTO docs VALUES(?,?,?,?)',(name,str(stat.st_mtime_ns),
+                day[0] if day else datetime.fromtimestamp(stat.st_mtime).date().isoformat(),body))
+        db.executemany('DELETE FROM docs WHERE path=?',[(k,) for k in previous])
+        where, params = ['day BETWEEN ? AND ?'],[data.get('from') or '', data.get('to') or '9999']
+        for term in (data.get('q','').strip(), data.get('project','').strip()):
+            if full_text and len(term)>=3:
+                where.append('docs MATCH ?')
+                params.append('"' + term.replace('"','""') + '"')
+            elif term:
+                where.append('instr(lower(path || body),lower(?))')
+                params.append(term)
+        db.row_factory = sqlite3.Row
+        return [dict(r) for r in db.execute('SELECT path,day,substr(body,1,170) AS preview FROM docs WHERE '+
+            ' AND '.join(where)+' ORDER BY day DESC,path LIMIT 200',params)]
+
+
+def task_rounds(agents, task):
+    ident = task['id']
+    cached = agents.closed_rounds.get(ident)
+    if task['confirmed'] and cached and cached[0]==task['cycle']:
+        return cached[1]
+    path = agents.directory / ident / 'secretary.sqlite3'
+    if not path.is_file():
+        return []
+    rounds = []
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
+        for job_id,raw,status,stamp in db.execute('SELECT id,event,status,created_at FROM jobs ORDER BY rowid'):
+            event = json.loads(raw)
+            if event['type']=='agent.message':
+                origin = event['data'].get('callerJobId', task['caller_job_id'] if not rounds else None)
+                rounds.append(dict(id=job_id,status=status,origin=origin,at=stamp))
+    if task['confirmed']:
+        agents.closed_rounds[ident] = (task['cycle'],rounds)
+    return rounds
+
+
+def activity(config, secretary, agents, closed_limit=100):
+    journal = config.journal
+    with journal.db() as db:
+        rows = [dict(r) for r in db.execute("""SELECT id,source,type,revision,state,received,error,origin,relation,matches
+          FROM inbox WHERE state!='expired' ORDER BY rowid DESC LIMIT 500""")]
+        reports = {}
+        for row in db.execute('SELECT r.id,r.task,r.job,i.state FROM reports r JOIN inbox i ON i.id=r.id ORDER BY i.rowid DESC LIMIT 500'):
+            reports.setdefault(row['task'], []).append(dict(row))
+    jobs = {}
+    with secretary.db() as db:
+        for row in db.execute('SELECT id,status,event,created_at FROM jobs ORDER BY rowid DESC LIMIT 500'):
+            event = json.loads(row['event'])
+            info = event['data']
+            jobs[row['id']] = dict(status=row['status'], type=event['type'], source=event['sourceId'],
+                sender=(info.get('operator') or info.get('sender') or {}).get('name'), conversation=(info.get('conversation') or {}).get('name'),
+                project=info.get('project'), task=info.get('taskId'), job=info.get('jobId'),
+                origin=info.get('callerJobId') or info.get('originEventId'), at=row['created_at'], receipts=[])
+    # 回执与当前展示的秘书轮次同范围。历史事项不唤醒会话，也不反复加载旧配置与回答。
+    if jobs:
+        marks=','.join('?' for _ in jobs)
+        with journal.db() as db:
+            for ident,part,detail in db.execute(f'SELECT * FROM receipts WHERE id IN ({marks}) ORDER BY part',tuple(jobs)):
+                info=json.loads(detail)
+                if info.get('error'):
+                    info['error']=mask(info['error'])
+                jobs[ident]['receipts'].append(dict(part=part, **info))
+    if type(closed_limit) is not int or not 1<=closed_limit<=2**31-1:
+        raise ValueError('请指定有效的已完成事项数量')
+    with agents.db() as db:
+        rows_by_id = db.execute("""SELECT t.id,t.cycle,t.project,t.title,t.caller_job_id,c.receipt IS NOT NULL AS confirmed
+             FROM tasks t LEFT JOIN task_completions c ON c.task_id=t.id AND c.cycle=t.cycle
+             ORDER BY t.rowid DESC""").fetchall()
+    tasks, closed, more = [], 0, False
+    referenced = {v['task'] for v in jobs.values() if v['task']}
+    for row in rows_by_id:
+        ident = row['id']
+        if row['confirmed']:
+            closed += 1
+            if closed>closed_limit and ident not in referenced and row['caller_job_id'] not in jobs:
+                more = True
+                continue
+        rounds = task_rounds(agents,row)
+        if row['confirmed']:
+            status = rounds[-1]['status'] if rounds else 'completed'
+            state, connection = 'confirmed','released'
+        else:
+            detail = agents.snapshot(agents.task(ident), read_only=True)
+            status, state, connection = detail['status'], detail['taskStatus'], detail['connection']
+        tasks.append(dict(taskId=ident,project=row['project'],title=row['title'],status=status,
+                          taskStatus=state,connection=connection,reports=reports.get(ident,[]),rounds=rounds))
+        for item in rounds:
+            if item['origin'] in jobs and jobs[item['origin']]['type']!='agent.report':
+                jobs[item['origin']].update(project=row['project'],task=ident,job=item['id'])
+    return dict(events=rows,jobs=jobs,tasks=tasks,moreClosed=more)
+
+
+def detail(journal, ident):
+    with journal.db() as db:
+        item = db.execute('SELECT trace FROM inbox WHERE id=?',(ident,)).fetchone()
+        return dict(trace=json.loads(item[0]) if item else [],
+            lookups=[dict(at=r['at'],revision=r['revision'],value=json.loads(r['value']))
+                     for r in db.execute('SELECT * FROM lookups WHERE id=?',(ident,))],
+            calls=[dict(r) for r in db.execute('SELECT name,state,at,detail FROM attempts WHERE id=?',(ident,))])
+
+
+def simulate(config, data):
+    doc = config.read()
+    sub, sample = data['subscription'], data['sample']
+    doc['subscriptions'] = [s for s in doc['subscriptions'] if s['id'] != sub['id']] + [dict(sub,enabled=True)]
+    validate_config(doc)
+    trace, matches = assess_sample(doc, sample)
+    missing = missing_tools(doc, sub)
+    highlights = []
+    for group in sub['match'].get('$groups',[]):
+        for row in group['rows']:
+            v = row['value']
+            if row['path']!='data.content' or not isinstance(v,dict) or not v.get('op'):
+                continue
+            pattern = v['pattern'] if v['op']=='regex' else '(?i)'+'|'.join(regex.escape(k.strip()) for k in v['keywords'])
+            for item in sample['data'].get('content',[])[:10]:
+                if not isinstance(item,dict) or item.get('type')!='text':
+                    continue
+                text = str(item.get('text',''))[:1500]
+                spans = []
+                try:
+                    for match in regex.finditer(pattern,text,timeout=.03):
+                        if match.end()>match.start():
+                            spans.append(match.span())
+                        if len(spans)>=30:
+                            break
+                except TimeoutError:
+                    raise ValueError('正则匹配超时，请简化表达式')
+                highlights.append(dict(text=text,spans=spans))
+    return dict(trace=trace,highlights=highlights,conflict=conflict(matches),missing=sorted(missing),
+                hit=any(s['id']==sub['id'] for s in matches))
+
+
+def owner_message(data, config, secretary):
+    """只接收本页的文本。目标、事件类型和授权均由工作台确定。"""
+    steering = data['op']=='steerTurn'
+    base = {'op', 'requestKey', 'text', 'threadId', 'revision'}
+    if steering:
+        if set(data) != base | {'jobId','turnId'}:
+            raise ValueError('引导只接受当前目标和消息正文')
+    elif set(data)-{'priority'} != base | {'enable'} or type(data.get('priority',False)) is not bool:
+        raise ValueError('对话请求字段无效，请重新加载页面')
+    key, text = data['requestKey'], data['text']
+    if not isinstance(key, str) or not re.fullmatch('[a-zA-Z0-9_-]{8,80}', key):
+        raise ValueError('消息标识无效')
+    if not isinstance(text, str) or not text.strip() or len(text) > 8000 or '\x00' in text:
+        raise ValueError('请输入 1–8000 字的消息')
+    if type(data['revision']) is not int or (not steering and type(data['enable']) is not bool):
+        raise ValueError('配置版本或启用标识无效')
+    now = datetime.now(timezone.utc)
+    content = dict(text=text.strip())
+    if data.get('priority'):
+        content['priority']=True
+    event = adapters.make_event(CHAT_SOURCE, OWNER_MESSAGE, key, now.isoformat(), now, content)
+    if steering:
+        return turn_control.steer(secretary, config, event.id, dict(data,text=content['text']))
+    journal = config.journal
+    # 与正常投递保持相同加锁顺序。在核对目标与入队之间，禁止归档或切换配置。
+    with journal.lock, secretary.lock, config.lock:
+        with secretary.db() as db:
+            if db.execute('SELECT 1 FROM turn_guidance WHERE id=?',(event.id,)).fetchone():
+                raise ValueError('消息已作为本轮引导提交，不能再次入队')
+        doc = config.read()
+        with journal.db() as db:
+            prior = db.execute('SELECT state FROM inbox WHERE id=?', (event.id,)).fetchone()
+        # 响应丢失后即使已建会或用户已停用，也只返回原凭据，绝不重新启用。
+        if not prior or prior['state'] in ('pending', 'failed'):
+            if data['revision'] != doc['revision']:
+                raise ConfigurationConflict('配置已更新，请保留草稿并重新加载页面核对')
+            if (secretary.rebuild_state['state'] in ('pending', 'running')
+                    or data['threadId'] != secretary.thread_id):
+                raise ConfigurationConflict('当前秘书会话已变化，请核对会话后再发')
+            settings = doc['secretary']
+            tools = settings['mcpServers']['events']
+            if (not tools['enabled'] or 'get_event_definition' not in settings['availableTools']
+                    or not any(t['name'] == 'get_event_definition' for t in tools['tools'])):
+                raise ValueError('请在工具与授权和秘书配置中启用事件定义查询，再发送')
+            with secretary.db() as db:
+                waiting = {r[0] for r in db.execute(
+                    "SELECT DISTINCT status FROM jobs WHERE status IN ('pending','running','uncertain')")}
+            if 'uncertain' in waiting:
+                raise ValueError('请先在待确认中核实上一条消息的结果，再发送')
+            if not settings['enabled']:
+                if not data['enable']:
+                    raise ValueError('秘书已停用，请先确认启用')
+                if waiting or has_active_automations(doc):
+                    raise ValueError('还有已启用的订阅或积压任务，请先在秘书配置中核对并启用秘书')
+            codex.codex_command()
+            if not settings['enabled']:
+                settings['enabled'] = True
+                doc = config.save(doc)
+        matches, state = journal.route(doc, event, secretary.enqueue)
+        return dict(id=event.id, state=state, matches=matches, revision=doc['revision'],
+                    enabled=doc['secretary']['enabled'])
+
+
+def workspace(data, config, secretary, agents, messenger):
+    method = data['op']
+    if method=='taskDetail':
+        task=agents.task(data['taskId'])
+        info=agents.snapshot(task,read_only=True)
+        info['rounds']=task_rounds(agents,dict(task,confirmed=bool(task['completion'])))
+        return info
+    if method in ('confirmTask','reopenTask'):
+        from sessions import task_lifecycle
+        fn=task_lifecycle.confirm if method=='confirmTask' else task_lifecycle.reopen
+        return fn(agents,{k:v for k,v in data.items() if k!='op'})
+    journal = config.journal
+    if method == 'inbox':
+        return inbox_api.handle(config, secretary, data)
+    if method == 'setupDecision':
+        return config.setup.decide(secretary, data)
+    if method in ('ownerMessage','steerTurn'):
+        return owner_message(data, config, secretary)
+    if method == 'manualRequest':
+        doc = config.read()
+        source = next((s for s in doc['sources'] if s['kind'] == 'manual' and s['id'] == data.get('sourceId')), None)
+        key, text = data.get('requestKey'), data.get('text')
+        if not source or not isinstance(key, str) or not re.fullmatch('[a-zA-Z0-9_-]{8,80}', key):
+            raise ValueError('请选择有效的手动来源并提供请求标识')
+        if not isinstance(text, str) or not text.strip() or len(text) > 8000:
+            raise ValueError('请求内容应为 1–8000 字')
+        now = datetime.now(timezone.utc)
+        event = adapters.make_event(source, 'manual.request', key, now.isoformat(), now, dict(text=text.strip()))
+        matches, state = journal.route(doc, event, secretary.enqueue)
+        return dict(id=event.id, state=state, matches=matches)
+    if method == 'catalog':
+        return dict(sources={k:dict(label=a.label,settings=a.settings) for k,a in adapters.sources.items()},
+                    tools=[d for d, _ in adapters.tools.values() if not d.get('ownerOnly')],
+                    ownerTools=[d for d, _ in adapters.tools.values() if d.get('ownerOnly')])
+    if method == 'continueReport':
+        return agents.continue_report(data['id'], data['message'])
+    if method == 'versions':
+        with journal.db() as db:
+            return [dict(r) for r in db.execute('SELECT revision,at FROM versions ORDER BY revision DESC LIMIT 80')]
+    if method == 'version':
+        return journal.revision(int(data['revision']))
+    if method == 'records':
+        return records(config.path.parent,data)
+    if method == 'discover':
+        return invoke(data['provider'])
+    if method == 'simulate':
+        return simulate(config,data)
+    if method == 'activity':
+        return activity(config,secretary,agents,data.get('closedLimit',100))
+    if method == 'trace':
+        return dict(detail(journal,data['id']), letters=config.mailbox.links(data['id']))
+    if method in ('image','sample'):
+        with secretary.db() as db:
+            row = db.execute('SELECT event FROM jobs WHERE id=?',(data['id'],)).fetchone()
+        if not row:
+            raise ValueError('未找到原始事件')
+        event = json.loads(row[0])
+        if method == 'sample':
+            payload = event['data']
+            for key in ('raw','quote','replyParts'):
+                payload.pop(key,None)
+            for c in payload.get('content', []):
+                if isinstance(c,dict) and c.get('text'):
+                    c['text'] = mask(c['text'])
+            if 'result' in payload:
+                payload['result'] = mask(payload['result'])
+            return event
+        args = dict(sourceId=event['sourceId'], conversationId=event['data']['conversation']['id'],
+                    messageId=data['messageId'],mediaId=data['mediaId'])
+        return verified_download(config,event,args)
+    if method == 'resolve':
+        with journal.db() as db:
+            report = db.execute("SELECT 1 FROM inbox WHERE type='agent.report' AND id=?",(data['id'],)).fetchone()
+        if report:
+            agents.recover_report(data['id'])
+        else:
+            journal.recover(secretary.enqueue,data['id'],data['action'])
+        return {'ok':True}
+    if method == 'retryDelivery':
+        return messenger.reply_origin({'reportId':data['id']}, agents, retry=True)
+    if method in ('stop','resume'):
+        target = agents.session(agents.task(data['task'])) if data.get('task') else secretary
+        if method == 'stop':
+            return dict(status=target.interrupt(data['id']))
+        if target.turn_id or target.requests:
+            raise ValueError('会话仍在执行或等待确认')
+        target.maintain_thread(target.settings())
+        return {'ok':True}
+    raise ValueError('不支持的操作')

@@ -1,0 +1,11 @@
+{
+  "web_search": {"name": "联网搜索", "type": "string", "values": {"disabled": "关闭", "cached": "缓存搜索", "indexed": "索引限定搜索", "live": "实时搜索"}},
+  "model_verbosity": {"name": "回复详略", "type": "string", "values": {"low": "简洁", "medium": "适中", "high": "详细"}},
+  "model_reasoning_summary": {"name": "推理摘要", "type": "string", "values": {"auto": "自动", "concise": "简洁", "detailed": "详细", "none": "关闭"}},
+  "model_context_window": {"name": "上下文窗口（Token）", "type": "integer", "min": 1},
+  "model_auto_compact_token_limit": {"name": "自动压缩阈值（Token）", "type": "integer", "min": 1},
+  "model_auto_compact_token_limit_scope": {"name": "压缩阈值统计范围", "type": "string", "values": {"total": "全部上下文", "body_after_prefix": "保留前缀后的新增内容"}},
+  "compact_prompt": {"name": "上下文压缩指令", "type": "string", "multiline": true},
+  "tool_output_token_limit": {"name": "工具输出保留上限（Token）", "type": "integer", "min": 1},
+  "project_doc_max_bytes": {"name": "项目指令读取上限（字节）", "type": "integer", "min": 0}
+}

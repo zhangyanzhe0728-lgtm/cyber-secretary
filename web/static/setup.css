@@ -1,0 +1,29 @@
+#start-guide p{max-width:640px;margin:0 auto;text-wrap:balance}
+#setup-review{margin:14px 0 8px;max-width:680px;border-radius:15px;border:1px solid #c8ded2;background:#fff;overflow-wrap:anywhere}
+#setup-review.setup-open{padding:18px 21px;box-shadow:0 4px 18px #183f3406}
+#setup-review p{margin:8px 0;font-size:13px;line-height:1.7}
+#setup-review h3{font-size:17px;margin:7px 0 10px;font-weight:600}
+#setup-review h4{margin:10px 0 6px;font-size:14px}
+#setup-review summary{cursor:pointer;color:#22634f;font-size:13px;padding:5px 0}
+#setup-review details details{margin-left:12px}
+#setup-review ul{margin:4px 0 10px;padding-left:22px;font-size:13px;line-height:1.65}
+#setup-review pre{max-height:220px;overflow:auto;white-space:pre-wrap}
+.setup-head{font-size:13px;font-weight:600;color:#42685a;display:flex;align-items:center;justify-content:space-between}
+.setup-head .badge{color:#915910;background:#fff4df}
+.setup-entry+.setup-entry{margin-top:14px;padding-top:7px;border-top:1px solid var(--edge)}
+.setup-kv{display:grid;grid-template-columns:40px 1fr;gap:5px 8px;line-height:1.65}
+.setup-kv>span:nth-child(odd),.setup-add,.setup-actions small,.setup-end p{color:#5e766a}
+.setup-tests{margin:12px 0 3px;display:flex;gap:16px;align-items:center;flex-wrap:wrap;font-size:13px;color:#537263}
+.setup-tests span{font-weight:600;color:var(--leaf)}
+.setup-risk{padding:8px 10px;border-radius:7px;color:#8a4c11;background:#fff5e4}
+.setup-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-top:1px solid var(--edge);padding-top:12px;margin-top:9px}
+.setup-actions small{margin-right:auto;font-size:12px}
+.setup-end{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;flex-wrap:wrap;color:var(--leaf)}
+#setup-review .setup-end p{margin:2px 0 0}
+@media(max-width:680px){
+  #setup-review.setup-open{padding:14px}
+  .setup-actions small{width:100%}
+  .setup-actions{justify-content:flex-end}
+  .setup-kv{font-size:13px;grid-template-columns:32px minmax(0,1fr)}
+  #start-guide p{max-width:310px}
+}

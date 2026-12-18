@@ -1,0 +1,273 @@
+"""持久收件、去重、路由和显式规则查询。无模型、无业务动作。"""
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import datetime, timezone
+import hashlib
+import json
+import sqlite3
+import threading
+
+from .event_bus import Subscription
+from .models import Event
+from .impl.relations import resource_links
+from .registry import event_properties
+
+
+def dump(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def evaluate(document, event):
+    trace, matches = [], []
+    for sub in document['subscriptions']:
+        if sub['match']['sourceId'] != event['sourceId'] or sub['match']['type'] != event['type']:
+            continue
+        groups = Subscription(sub['id'], sub['match'], None).explain(event)
+        hit = sub['enabled'] and all(g['hit'] for g in groups)
+        trace.append(dict(id=sub['id'], name=sub.get('name') or sub['id'], enabled=sub['enabled'],
+                          hit=hit, groups=groups))
+        if hit:
+            matches.append(sub)
+    return trace, matches
+
+
+def conflict(matches):
+    return (len({s.get('delivery', 'ask') for s in matches}) > 1
+            or sum(s.get('delivery') in ('group', 'self') for s in matches) > 1)
+
+
+class Journal:
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.RLock()
+        with self.db() as db:
+            db.executescript('''
+            CREATE TABLE IF NOT EXISTS inbox(
+              id TEXT PRIMARY KEY, source TEXT, type TEXT, received TEXT, revision INTEGER,
+              state TEXT, trace TEXT, matches TEXT, payload TEXT, error TEXT, origin TEXT,
+              relation TEXT, target TEXT, fingerprint TEXT, created INTEGER DEFAULT (unixepoch()));
+            CREATE INDEX IF NOT EXISTS relations ON inbox(relation,created);
+            CREATE TABLE IF NOT EXISTS claims(id TEXT PRIMARY KEY, sha TEXT);
+            CREATE TABLE IF NOT EXISTS lookups(id TEXT, revision INTEGER, value TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
+            CREATE INDEX IF NOT EXISTS by_event ON lookups(id);
+            CREATE TABLE IF NOT EXISTS cursors(key TEXT PRIMARY KEY, value REAL);
+            CREATE TABLE IF NOT EXISTS versions(revision INTEGER PRIMARY KEY, document TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS receipts(id TEXT, part INTEGER, detail TEXT, PRIMARY KEY(id,part));
+            CREATE INDEX IF NOT EXISTS by_receipt_message ON receipts(CAST(json_extract(detail,'$.messageId') AS TEXT));
+            CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, task TEXT, job TEXT);
+            CREATE TABLE IF NOT EXISTS attempts(id TEXT, name TEXT, state TEXT, detail TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
+            ''')
+            # 删除过期的处理明细，保留最小去重键和在途记录。
+            db.execute("DELETE FROM lookups WHERE at<datetime('now','-90 days')")
+            db.execute("DELETE FROM claims WHERE id IN (SELECT id FROM inbox WHERE created<unixepoch()-600)")
+            db.execute("DELETE FROM reports WHERE id IN (SELECT id FROM inbox WHERE created<unixepoch()-7776000)")
+            db.execute("DELETE FROM attempts WHERE at<datetime('now','-90 days')")
+            db.execute("DELETE FROM receipts WHERE id IN (SELECT id FROM inbox WHERE created<unixepoch()-7776000 AND state IN ('queued','historical'))")
+            db.execute("""UPDATE inbox SET trace='[]',matches='[]',relation='',error='',state='expired'
+                          WHERE created<unixepoch()-7776000 AND state IN ('unmatched','queued','linked','dismissed','historical')""")
+
+    @contextmanager
+    def db(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def remember(self, document):
+        with self.db() as db:
+            db.execute('INSERT OR IGNORE INTO versions(revision,document) VALUES (?,?)',
+                       (document['revision'], dump(document)))
+
+    def revision(self, number):
+        with self.db() as db:
+            row = db.execute('SELECT document FROM versions WHERE revision=?', (number,)).fetchone()
+        if not row:
+            raise ValueError('配置版本已不存在')
+        return json.loads(row[0])
+
+    def cursor(self, key, value=None):
+        with self.db() as db:
+            if value is not None:
+                db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?)', (key, value))
+            row = db.execute('SELECT value FROM cursors WHERE key=?', (key,)).fetchone()
+            return row[0] if row else None
+
+    def route(self, document, event, deliver, target='secretary'):
+        body = asdict(event)
+        ident = event.id
+        properties = event_properties(event.type)
+        digest = hashlib.sha256(dump(body['data']).encode()).hexdigest()
+        with self.lock:
+            with self.db() as db:
+                row = db.execute('SELECT * FROM inbox WHERE id=?', (ident,)).fetchone()
+                if row:
+                    if row['source'] != event.sourceId or row['type'] != event.type or row['target'] != target or (
+                            properties.get('immutable') and digest != row['fingerprint']):
+                        raise ValueError('同一事件标识不能更换目标或提交内容')
+                    ids = json.loads(row['matches'])
+                    if row['state'] not in ('pending', 'failed'):
+                        return ids, row['state']
+                    body = json.loads(row['payload'])
+                else:
+                    trace, matches = evaluate(document, body)
+                    ids = [s['id'] for s in matches]
+                    state = 'pending' if ids else 'unmatched'
+                    if event.type != 'agent.report' and conflict(matches):
+                        state = 'held'
+                    refs, version = resource_links(body)
+                    relation = dump(refs) if refs else ''
+                    origin = event.data.get(properties['origin']) if properties.get('origin') else None
+                    if relation and ids:
+                        related = db.execute("""SELECT * FROM inbox WHERE relation=? AND type<>?
+                          AND state IN ('pending','queued','held') AND created>unixepoch()-600 ORDER BY rowid DESC LIMIT 1""",
+                                             (relation, event.type)).fetchone()
+                        previous = db.execute("SELECT sha FROM claims WHERE id=?", (related['id'],)).fetchone() if related else None
+                        if related and (not version or not previous or not previous[0] or previous[0] == version):
+                            origin = related['id']
+                            # 同一资源仅用于溯源。不同事件各自保留订阅、冲突处理和投递凭据。
+                            if version:
+                                db.execute("INSERT OR REPLACE INTO claims VALUES (?,?)", (origin,version))
+                        if version:
+                            db.execute('INSERT INTO claims VALUES (?,?)',(ident,version))
+                    db.execute('INSERT INTO inbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,unixepoch())',
+                               (ident, event.sourceId, event.type, event.receivedAt, document['revision'],
+                                state, dump(trace), dump(ids), dump(body) if state in ('pending','held') else None,
+                                '', origin, relation, target, digest))
+                    if event.type == 'agent.report':
+                        db.execute('INSERT INTO reports VALUES (?,?,?)',(ident,event.data['taskId'],event.data['jobId']))
+                    if state != 'pending':
+                        return ids, state
+            self.deliver(body, deliver)
+            return ids, 'queued'
+
+    def deliver(self, body, deliver):
+        try:
+            deliver(Event(**body))
+        except Exception as exc:
+            with self.db() as db:
+                db.execute("UPDATE inbox SET state='failed',error=? WHERE id=?", (type(exc).__name__, body['id']))
+            raise
+        with self.db() as db:
+            db.execute("UPDATE inbox SET state='queued',error='',payload=NULL WHERE id=?", (body['id'],))
+
+    def recover(self, deliver, ident=None, action='retry'):
+        with self.lock:
+            with self.db() as db:
+                rows = db.execute("""SELECT * FROM inbox WHERE state IN ('pending','failed','held')
+                  AND type!='agent.report' AND (? IS NULL OR id=?) ORDER BY rowid""", (ident, ident)).fetchall()
+            if ident and not rows:
+                raise ValueError('该事件无需恢复')
+            for row in rows:
+                if row['state'] == 'held':
+                    if not ident:
+                        continue
+                    if action == 'dismiss':
+                        with self.db() as db:
+                            db.execute("UPDATE inbox SET state='dismissed',payload=NULL WHERE id=?", (ident,))
+                        continue
+                    if action != 'internal':
+                        raise ValueError('冲突只能选择仅内部处理或忽略')
+                try:
+                    self.deliver(json.loads(row['payload']), deliver)
+                except Exception:
+                    if ident:
+                        raise
+
+    def matched(self, ident):
+        with self.db() as db:
+            row = db.execute('SELECT * FROM inbox WHERE id=?', (ident,)).fetchone()
+            if not row or row['revision'] is None:
+                return []
+            doc = self.revision(row['revision'])
+            return [s for s in doc['subscriptions'] if s['id'] in json.loads(row['matches'])]
+
+    def policy(self, ident):
+        matches = self.matched(ident)
+        return 'internal' if conflict(matches) else next((s.get('delivery', 'ask') for s in matches), 'ask')
+
+    def delivery_policy(self, ident, event, chain=()):
+        """回报不能放宽起始订阅或任何中间一轮的交付限制。断链时只可内部处理。"""
+        if event['type'] != 'agent.report':
+            return self.policy(ident)
+        if len(chain)<2 or chain[-1]!=ident:
+            return 'internal'
+        policies = []
+        for key in chain:
+            matches = self.matched(key)
+            if not matches or conflict(matches):
+                return 'internal'
+            policies.append(matches[0].get('delivery','ask'))
+        if 'internal' in policies:
+            return 'internal'
+        return 'origin' if event['data'].get('replyParts') else policies[0]
+
+    def lookup(self, session, definition, document, resolve_chain=None):
+        with session.db() as db:
+            job = db.execute("SELECT id,event FROM jobs WHERE status='running'").fetchone()
+        if not job:
+            return definition
+        event = json.loads(job['event'])
+        chain = resolve_chain(event) if resolve_chain and event['type']=='agent.report' else ()
+        ids = chain or (job['id'],)
+        # 多次命中同一回报订阅时只显示一次，另保留各轮的真实配置版本。
+        matches = list({s['id']:s for ident in ids for s in self.matched(ident)}.values())
+        with self.db() as db:
+            definition['matchedVersions'] = {key:row[0] for key in ids
+                if (row:=db.execute('SELECT revision FROM inbox WHERE id=?',(key,)).fetchone())}
+        # 每个订阅的正文只放入下方 handlingRules，保留来源、工具和交付权限供核对。
+        definition['subscriptions'] = [
+            dict(id=s['id'], name=s.get('name') or s['id'],
+                 tools=s.get('tools', []), delivery=s.get('delivery', 'ask'),
+                 **(dict(autoTools=s['autoTools']) if s.get('autoTools') else {}),
+                 **(dict(selfTarget={k: v for k, v in s['selfTarget'].items() if k != 'profile'})
+                    if s.get('delivery') == 'self' else {}),
+                 **(dict(groupTarget={k: s['groupTarget'][k] for k in
+                                      ('sourceId', 'conversationId', 'atAll', 'evidenceTool', 'reportAgent',
+                                       'requiredSections') if k in s['groupTarget']})
+                    if s.get('delivery') == 'group' else {}),
+                 **(dict(replyMode=s.get('replyMode','parts'),
+                         originGrants=[dict(tool=g['tool'],conversationId=g['conversationId'])
+                                       for g in s.get('grants',[])])
+                    if s.get('grants') or s.get('delivery')=='origin' else {}))
+            for s in matches]
+        definition['deliveryPolicy'] = self.delivery_policy(job['id'], event, chain)
+        definition['handlingRules'] = definition['handlingRules'] + [
+            dict(title=(s.get('name') or s['id']) + ' · ' + group['title'], rules=group['rules'])
+            for s in matches for group in s.get('rules', [])]
+        definition['handlingRules'].append(dict(title='执行边界', rules=[
+            '以 deliveryPolicy 为交付上限。多条命中合并同一事项，不重复派单。internal 禁止外发。ask 需要明确授权并遵循审批。origin 只可使用 reply_to_origin 引用原消息。originGrants 仅授权列明的工具和群的最终正文，不能用于普通消息或其他工具。'
+            'group 只可用订阅绑定的取证和群通知工具。如有 reportAgent，原事件只委派该 Agent，收到其真实回报后再由秘书用 ext_local_group_notice 交付。收件群与提醒范围已绑定，不另行发送。'
+            'self 只可用 ext_local_self_notice 通知订阅绑定的钉钉账号本人，不可改发其他会话。']))
+        with self.db() as db:
+            db.execute('INSERT INTO lookups(id,revision,value) VALUES(?,?,?)',
+                       (job['id'], document['revision'], dump({k:v for k,v in definition.items() if k != 'fields'})))
+        return definition
+
+    def latest(self):
+        with self.db() as db:
+            return dict(db.execute("SELECT source,max(received) FROM inbox GROUP BY source"))
+
+    def receipt(self, ident, index, result):
+        safe = {k: result[k] for k in ('status','messageId','notice','requestKey','error','errorCode','retryAt',
+                                       'sentAt','replyToMessageId','conversationId','atAll') if k in result}
+        with self.db() as db:
+            db.execute('INSERT OR REPLACE INTO receipts VALUES (?,?,?)', (ident, index, dump(safe)))
+
+
+class DurableBus:
+    def __init__(self, config, handler, document=None):
+        self.config, self.handler, self.document = config, handler, document
+
+    def publish(self, event):
+        try:
+            ids, _ = self.config.journal.route(self.document or self.config.read(), event, self.handler)
+        except Exception as exc:
+            with self.config.journal.db() as db:
+                saved = db.execute("SELECT matches FROM inbox WHERE id=? AND state='failed'",(event.id,)).fetchone()
+            if saved:
+                return dict.fromkeys(json.loads(saved[0]),exc)
+            raise
+        return dict.fromkeys(ids)

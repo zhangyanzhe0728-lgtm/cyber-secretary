@@ -1,0 +1,171 @@
+'use strict';
+// 卡片只取自工作台保存的结构化方案，模型回复中的文本、HTML 和链接不能创建确认操作。
+let setupReview=null,setupBusy=false;
+const setupCard=document.createElement('section');
+setupCard.id='setup-review';
+setupCard.setAttribute('aria-label','会话配置方案');
+const setupLabels={complete_agent_task:'确认事项完成并释放会话',send_inbox_message:'发送站内信',ext_local_group_notice:'钉钉群通知',ext_local_self_notice:'钉钉本人通知',
+  self_notice:'钉钉本人通知',group_notice:'钉钉群通知',get_event_definition:'查询事件规则'};
+function setupSource(source){
+  if(!source)return '已接入来源';
+  const cfg=source.config;
+  if(source.kind==='timer'){
+    const days=cfg.days.split(',').map(day=>'一二三四五六日'[Number(day)-1]);
+    const when=cfg.days==='1,2,3,4,5,6,7'?'每天':'每周'+days.join('、');
+    const zone=cfg.zone==='Asia/Shanghai'?'北京时间':cfg.zone;
+    return when+' '+cfg.time+'（'+zone+'） · '+(cfg.missed==='latest'?'错过补最近一次':'错过不补发');
+  }
+  if(source.kind==='manual')return '手动发起「'+source.name+'」';
+  if(source.kind==='gitlab')return source.name+' · '+source.project;
+  if(source.kind==='dingtalk')return source.name+' · '+source.conversations.map(c=>c.name||c.id).join('、');
+  return source.name;
+}
+function setupConditions(match){
+  const desc=eventType(match.type);
+  return asGroups(match).map(group=>{
+    const rows=group.rows.map(({path,value})=>{
+      const label=desc?.fields.find(f=>f.path===path)?.name||path;
+      const condition=value?.op==='between'?value.min+' 至 '+value.max:
+        value?.op==='regex'?'匹配 '+value.pattern:
+        Array.isArray(value?.keywords)?(value.op==='contains_all'?'包含全部 ':'包含任一 ')+value.keywords.join('、'):
+        '等于 '+JSON.stringify(value);
+      return label+' '+condition;
+    });
+    return rows.length===1?rows[0]:'（'+rows.join(group.mode==='all'?' 且 ':' 或 ')+'）';
+  }).join(' 且 ');
+}
+function setupEntry(s,review){
+  const source=review.sources.find(o=>o.id===s.match.sourceId);
+  const tools=(s.tools||[]).map(name=>setupLabels[name]||name).join('、');
+  const delivery=policies[s.delivery||'ask'];
+  const trigger=[setupSource(source)];
+  if(!['manual','timer'].includes(source?.kind))trigger.push(eventType(s.match.type)?.name||s.match.type);
+  const conditions=setupConditions(s.match);
+  const inbox=s.tools?.includes('send_inbox_message')
+    ?(s.autoTools?.includes('send_inbox_message')?'本订阅可自动写入，无需逐次确认':'写入时沿用会话审批设置'):'';
+  const grant=inbox&&review.additions.includes('send_inbox_message')?'启用站内信工具，'+inbox:inbox;
+  const previous=review.previous?.find(p=>p.id===s.id);
+  const mode=previous?(previous.enabled?'调整':'恢复'):'新增';
+  return `<div class="setup-entry"><h3>${esc(s.name||s.id)} ${pill(mode)}</h3>
+    <div class="setup-kv"><span>触发</span><span>${esc(trigger.join(' · '))}</span>
+    ${conditions?'<span>筛选</span><span>'+esc(conditions)+'</span>':''}
+    <span>交付</span><span>${esc([tools||'在会话中回复',delivery].join(' · '))}</span>
+    ${grant?'<span>授权</span><span>'+esc(grant)+'</span>':''}</div></div>`;
+}
+function setupEvidence(review){
+  const specs=review.subscriptions.map(s=>`<h4>${esc(s.name||s.id)}</h4>
+    ${s.rules.map(section=>`<b>${esc(section.title)}</b><ul>${section.rules.map(r=>`<li>${esc(r)}</li>`).join('')}</ul>`).join('')}
+    <details><summary>事件、条件和目标</summary>${pretty({match:s.match,tools:s.tools,autoTools:s.autoTools||[],delivery:s.delivery,selfTarget:s.selfTarget,groupTarget:s.groupTarget})}</details>`).join('');
+  const tests=review.samples.map((sample,i)=>{
+    const outcome=sample.matched?'命中':'忽略';
+    const why=sample.unmatchedFields.length?'不满足 '+sample.unmatchedFields.join('、'):
+      !sample.matched?'其他来源或不匹配':'符合条件';
+    return `<details><summary>样本 ${i+1} · ${outcome} · ${esc(why)}</summary>${pretty({event:sample.event,hits:sample.hits})}</details>`;
+  }).join('');
+  const times=review.sources.filter(s=>s.nextTick).map(s=>`<p>${esc(s.name)} · 试配时预计下次触发 ${esc(s.nextTick.replace('T',' '))}</p>`).join('');
+  const previous=review.previous?.length?`<details><summary>变更前的配置</summary>${pretty({sources:review.previousSources,subscriptions:review.previous})}</details>`:'';
+  return `<details class="setup-evidence"><summary>查看完整规则与试配样本</summary>
+    ${times}${specs}${previous}${tests}<p>已验证匹配和工具配置。样本没有执行，实际任务需在触发后核对。</p></details>`;
+}
+function setupBody(r){
+  const names=r.subscriptions?.map(s=>s.name||s.id).join('、');
+  const pause=r.mode==='pause';
+  if(r.state==='cancelled')return '<div class="setup-end">已放弃方案，现有配置保持不变。</div>';
+  if(r.state==='saved'){
+    const version=r.savedRevision;
+    const text=config.revision>version?'有更新的配置，请以当前版本为准':
+      status.appliedRevision===version?'事件接收已应用 v'+version:'已保存 v'+version+'，等待事件接收服务应用';
+    return `<div class="setup-end"><div><strong>${esc(names)} · ${pause?'已暂停':'已保存'}</strong>
+      <p>${esc(text)}。${pause?'已入队的任务不会自动取消。':'实际执行和交付请在触发后查看事件记录。'}</p>
+      </div>${cmd('查看订阅','setupSubs')}</div>`;
+  }
+  if(r.state==='stale'||r.state==='recheck'){
+    const reload=config.revision<r.currentRevision;
+    return `<div class="setup-end">原方案需要重新核对，${reload?'请先同步，再告诉秘书继续试配。':'请在这里告诉秘书继续核对并试配。'}
+      ${reload?cmd('同步配置','setupReload'):''}</div>`;
+  }
+  const dismiss=cmd('放弃','setupCancel',r.id,'quiet');
+  if(r.mode==='connect'){
+    const [label,hint]={
+      gitlab:['连接 GitLab','在本机填写实例、项目和令牌环境变量名。请勿在会话中发送令牌。'],
+      mcp:['接入 MCP','在本机核对服务、地址环境变量和允许读取的工具。'],
+      dingtalk:['接入钉钉','需要本机钉钉 CLI 和本人登录。请先添加账号，再选择要接收的聊天。'],
+      tools:['检查工具授权','核实需要的工具及访问范围，仅开放必要权限。'],
+      subscriptions:['核对订阅授权','请在订阅编辑器中核对真实目标和授权范围。']
+    }[r.connector];
+    return `<div class="setup-head">需要你完成接入</div><p>${esc(hint)}完成后回到这里说“已接入”，我会接着检查。</p><div class="line">${cmd(label,'setupConnect',r.connector,'primary')}${dismiss}</div>`;
+  }
+  const ok=r.samples.filter(s=>s.matched).length;
+  const counts='命中 '+ok+' · 忽略 '+(r.samples.length-ok);
+  const added=r.additions.filter(n=>n!=='send_inbox_message');
+  const changes=added.length?`<p class="setup-add">新增工具「${esc(added.map(n=>setupLabels[n]||n).join('、'))}」</p>`:'';
+  const detail=pause?`<h3>${esc(names)}</h3><p>停止接收这些订阅的新事件。已入队任务、其他订阅和工具授权保留。</p>
+     <details><summary>核对订阅</summary>${pretty(r.subscriptions)}</details>`:
+    r.subscriptions.map(s=>setupEntry(s,r)).join('')+changes+
+    `<div class="setup-tests"><span>✓　试配通过</span>${esc(counts)}</div>${setupEvidence(r)}`;
+  return `<div class="setup-head"><span>${pause?'暂停订阅':'配置方案'}</span>${pill(r.blockers.length?'待补充':'待确认')}</div>
+    ${detail}
+    ${r.external.map(text=>`<p class="setup-risk">${esc(text)}</p>`).join('')}
+    ${r.blockers.map(text=>`<p class="form-error">${esc(text)}</p>`).join('')}
+    <div class="setup-actions"><small>${r.blockers.length?'补齐后请重新试配':'要修改，直接在下方告诉秘书'}</small>
+    ${dismiss}${r.blockers.length?'':cmd(pause?'确认暂停':r.external.length?'确认授权并启用':'保存并启用','setupApply',r.id,'primary')}</div>`;
+}
+function renderSetupReview(){
+  const r=setupReview;
+  if(!r){setupCard.remove();return}
+  const job=[...secretaryMessages.values()].find(item=>item.id===r.eventId&&item.event.type==='owner.message');
+  const row=job&&document.getElementById('secretary-turn-'+job.sequence);
+  if(!row){setupCard.remove();return}
+  const signature=JSON.stringify([r.id,r.state,r.savedRevision,r.currentRevision,config.revision,r.state==='saved'&&status.appliedRevision]);
+  if(setupCard.dataset.signature!==signature){
+    setupCard.innerHTML=setupBody(r);
+    setupCard.dataset.signature=signature;
+    setupCard.className=r.state==='ready'?'setup-open':'setup-closed';
+  }
+  if(setupCard.parentNode!==row)row.insertBefore(setupCard,row.querySelector('.turn-info'));
+}
+// 改变屏幕方向或收起详情后，保持刚才看到的确认按钮在输入框上方。
+function fitSetupActions(){
+  const actions=setupCard.querySelector('.setup-actions');
+  if(!actions||!actions.offsetHeight||setupCard.querySelector('details[open]'))return;
+  const box=actions.getBoundingClientRect(),limit=$('#chat-dock').getBoundingClientRect().top;
+  if(box.top<limit&&box.bottom>limit)window.scrollBy(0,box.bottom-limit+12);
+}
+window.addEventListener('resize',fitSetupActions);
+setupCard.addEventListener('toggle',fitSetupActions,true);
+actions.setupReload=()=>$('#reload').click();
+actions.setupSubs=()=>{subFilter={};subBack=null;navigate('subscriptions')};
+actions.setupConnect=async key=>{
+  if(setupReview?.state!=='ready'||key!==setupReview.connector)return;
+  if(key==='mcp')return actions.provider('');
+  if(key==='tools'||key==='subscriptions')return navigate(key);
+  if(key==='dingtalk'&&!config.dingtalk.accounts.length)return document.querySelector('[data-open-accounts]').click();
+  await registryReady;
+  openSource(null,key);
+};
+async function decideSetup(id,action){
+  if(setupBusy||sendingOwner||setupReview?.id!==id||setupReview.state!=='ready')return;
+  if(action==='apply'&&ownerText.value.trim())throw Error('你还有未发送的消息，请先发送修改意见，或清空输入后再确认。');
+  if(action==='apply'&&dirty.size)throw Error('请先处理页面上未保存的配置草稿，再核对方案。');
+  if(action==='apply'&&setupReview.external?.length&&
+    !confirm('请核对以下访问与交付范围。确认保存并启用？\n\n'+setupReview.external.join('\n')))return;
+  setupBusy=true;updateComposer();
+  try{
+    const result=await ws('setupDecision',{id,action,threadId:secretaryThreadId});
+    if(setupReview?.id===id)Object.assign(setupReview,result);
+    renderSetupReview();
+    if(result.state==='saved'){
+      config=await api('config');
+      secretarySettingsLoaded=toolsSettingsLoaded=false;
+      render();
+      await refreshStatus();
+    }
+  }catch(err){
+    toast('请核对方案状态。'+err.message,true);
+  }finally{
+    setupBusy=false;updateComposer();
+    await refreshSecretary();
+  }
+}
+actions.setupCancel=id=>decideSetup(id,'cancel');
+actions.setupApply=id=>decideSetup(id,'apply');

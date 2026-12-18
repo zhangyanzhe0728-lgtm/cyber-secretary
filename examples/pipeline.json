@@ -1,0 +1,91 @@
+{
+  "sources": [
+    {
+      "id": "builds",
+      "kind": "gitlab",
+      "name": "示例项目流水线",
+      "config": {
+        "url": "https://git.example.invalid",
+        "project": "example/demo",
+        "feed": "pipelines",
+        "tokenEnv": "DEMO_GITLAB_READ_TOKEN"
+      }
+    }
+  ],
+  "local": [
+    "send_inbox_message"
+  ],
+  "subscriptions": [
+    {
+      "id": "pipeline-failed",
+      "name": "失败流水线站内信",
+      "match": {
+        "sourceId": "builds",
+        "type": "gitlab.pipeline",
+        "data.state": "failed"
+      },
+      "delivery": "internal",
+      "tools": [
+        "send_inbox_message"
+      ],
+      "rules": [
+        {
+          "title": "处理与结束条件",
+          "rules": [
+            "每个项目的每个失败流水线编号只提醒一次。调用 send_inbox_message，kind=notice，purpose=pipeline，caseKey 用 data.project 加斜杠和 data.number，requestKey 用事件顶层 id。",
+            "标题写项目与编号，正文列分支、状态、提交与原链接。缺失字段标明未知，不推断原因。不得执行重跑、修改仓库或外发。确认返回 messageId 和 sent 或 existing，未知先查原信。"
+          ]
+        }
+      ]
+    }
+  ],
+  "samples": [
+    {
+      "event": {
+        "sourceId": "builds",
+        "type": "gitlab.pipeline",
+        "data": {
+          "project": "example/demo",
+          "number": "42",
+          "url": "https://git.example.invalid/example/demo/-/pipelines/42",
+          "sha": "abc123",
+          "title": "main",
+          "state": "failed"
+        }
+      },
+      "hits": [
+        "pipeline-failed"
+      ]
+    },
+    {
+      "event": {
+        "sourceId": "builds",
+        "type": "gitlab.pipeline",
+        "data": {
+          "project": "example/demo",
+          "number": "42",
+          "url": "https://git.example.invalid/example/demo/-/pipelines/42",
+          "sha": "abc123",
+          "title": "main",
+          "state": "success"
+        }
+      },
+      "hits": []
+    },
+    {
+      "event": {
+        "sourceId": "builds",
+        "type": "gitlab.pipeline",
+        "data": {
+          "project": "example/demo",
+          "number": "42",
+          "url": "https://git.example.invalid/example/demo/-/pipelines/42",
+          "sha": "abc123",
+          "title": "main",
+          "state": "running"
+        }
+      },
+      "hits": []
+    }
+  ]
+}

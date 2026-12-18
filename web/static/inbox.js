@@ -1,0 +1,312 @@
+'use strict';
+(()=>{
+const request=(action,args={})=>ws('inbox',{action,...args});
+const narrow=()=>matchMedia('(max-width: 800px)').matches;
+const pane=$('#view-inbox'),list=$('#mail-list'),detail=$('#mail-detail');
+const labels={all:'全部',pending:'待处理',unread:'未读',done:'已处理'};
+const pending=m=>m.state!=='done'&&!(m.state==='pending'&&m.expired);
+const filters={all:()=>true,pending,unread:m=>m.unread,done:m=>m.state==='done'};
+const state=m=>m.kind==='notice'?(m.state==='done'?'已知悉':'待知悉'):
+  m.state==='pending'&&m.expired?'已到期':({pending:'待回执',submitted:'已提交',draft:'待核对',attention:'待补充',done:'已处理'}[m.state]||'待处理');
+const tag=m=>pill(state(m),m.state==='done'?'ok':m.kind==='notice'?'info':pending(m)?'mail-wait':'');
+const day=stamp=>new Date(stamp).toLocaleDateString('zh-CN',{timeZone:'Asia/Shanghai'});
+const time=stamp=>new Date(stamp).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:'Asia/Shanghai'});
+const moment=stamp=>(day(stamp)===day(Date.now())?'今天':day(stamp))+' '+time(stamp);
+let items=[],filter='all',letter=null,counts=null,selected='',target='',loading=false,editing=false,receipt=null;
+let seq=0, busy=false;
+const icon='<svg width="36" height="36" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3" y="6" width="26" height="20" rx="4"/><path d="m4 9 10 8q2 1.5 4 0l10-8"/></svg>';
+function badges(next,notify=false){
+  if(notify&&counts&&next.unread>counts.unread)toast('站内信有新消息 · 点击侧栏查看');
+  counts=next;
+  $('#mail-count').textContent=next.pending;
+  $('#mail-count').hidden=!next.pending;
+  $('#mail-dot').hidden=!next.unread;
+  $('#mail-summary').textContent=next.pending?next.pending+' 件待处理':'';
+}
+function renderList(){
+  $('#mail-tabs').innerHTML=Object.entries(labels).map(([id,name])=>
+    `<button data-op="mailFilter" data-key="${id}" aria-pressed="${id===filter}">${name}<span>${items.filter(filters[id]).length}</span></button>`).join('');
+  const shown=items.filter(filters[filter]);
+  list.innerHTML=shown.map(m=>`<button class="mail-row" data-op="mailOpen" data-key="${esc(m.id)}" aria-pressed="${selected===m.id}">
+    <span class="mail-meta">${tag(m)}<time>${moment(m.updated)}</time></span>
+    <strong>${m.unread?'<i aria-label="未读"></i>':''}${esc(m.title)}</strong>
+    <span class="mail-snip">${m.expired&&m.state==='pending'?'参考时段已过，仍可补交回执':esc(m.preview)}</span>
+    <small>${esc(m.source)}</small></button>`).join('')||
+    `<div class="mail-empty">${icon}<strong>${items.length?'当前筛选下没有信件':'暂无站内信'}</strong>
+    <p>${items.length?'切换筛选查看其他来信':'秘书发来的通知与待办会保存在这里。'}</p></div>`;
+  pane.classList.toggle('mail-blank', !items.length);
+}
+const resultLabel=r=>{
+  if(r.canRetry)return '已投递，尚无处理结果，请核实后再投递';
+  if(r.delivery==='queued')return '已投递'+(r.processing?' · 秘书'+(stateNames[r.processing]||r.processing):'');
+  return {unmatched:'已保存，未通知秘书',failed:'已保存，投递失败',held:'已保存，待处理冲突',saved:'已保存，等待投递',expired:'已保存，路由记录已过期'}[r.delivery]||'已保存';
+};
+function bodyText(value){
+  // 先提取完整链接再转义，带多个查询参数的来源也能原样打开。
+  return value.split(/(https?:\/\/[a-zA-Z0-9._~%/:?&=+#-]+)/g)
+    .map((s,i)=>i%2?`<a href="${esc(s)}" rel="noreferrer noopener" target="_blank">${esc(s)}</a>`:esc(s)).join('');
+}
+function table(card){
+  if(!card)return '';
+  return `<h3>${esc(card.title)}</h3><div class="mail-card"><table>
+  <thead><tr>${card.headers.map(h=>`<th>${esc(h)}</th>`).join('')}</tr></thead>
+  <tbody>${card.rows.map(row=>`<tr>${row.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+function historyHtml(m){
+  const last=m.replies.at(-1);
+  const replies=m.replies.map(r=>{
+    const description=r.action==='revise'?'已提交修改':r.action==='confirm'?'已确认当前版本':r.choice||'已提交回执';
+    const canRetry=r===last&&(r.canRetry||['unmatched','failed'].includes(r.delivery));
+    return {at:r.created,html:`<div class="mail-entry mine"><div class="mail-meta"><strong>我 · ${esc(description)}</strong><time>${moment(r.created)}</time></div>
+      ${r.text?`<p class="mail-text">${esc(r.text)}</p>`:''}
+      ${r.attachment?(r.available?cmd('查看截图','mailImage',r.id,'quiet'):'<small>截图已清理</small>'):''}
+      <div class="line"><small>${esc(resultLabel(r))}</small>${canRetry?cmd('重新投递','mailRetry',r.id):''}${cmd('查看链路','mailTrace',r.eventId,'quiet')}</div></div>`};
+  });
+  const posts=m.posts.map(p=>({at:p.created,html:`<div class="mail-entry"><div class="mail-meta"><strong>秘书</strong><time>${moment(p.created)}</time></div><p class="mail-text">${esc(p.body)}</p></div>`}));
+  return [...replies,...posts].sort((a,b)=>a.at.localeCompare(b.at)).map(r=>r.html).join('');
+}
+function draftHtml(d){
+  const editable=d.state==='active'||d.state==='rejected';
+  const fields=d.fields.map(f=>{
+    const value=d.values[f.name]||'';
+    const input=f.options?`<select name="${esc(f.name)}" required>${option('','请选择',value)}${Object.entries(f.options).map(([k,v])=>option(k,v,value)).join('')}</select>`:
+      `<input name="${esc(f.name)}" value="${esc(value)}" maxlength="200" placeholder="${esc(f.hint)}" required>`;
+    return `<label>${esc(f.label)}${editable?input:`<b>${esc(f.options?.[value]||value||'—')}</b>`}</label>`;
+  }).join('');
+  const label={superseded:'已替换',confirmed:'已确认，等待处理',accepted:'已核对',rejected:'请更正',active:'请核对'}[d.state];
+  const form=`<div class="mail-fields">${fields}</div>`;
+  if(!editable)return `<details class="mail-archive" ${d.state==='confirmed'?'open':''}><summary>${esc(d.title)} · ${label} · ${moment(d.created)}</summary>${form}</details>`;
+  return `<form id="mail-check" class="mail-check"><h3>${esc(d.title)}</h3>${form}
+    <div class="line"><button class="primary" id="mail-confirm" type="submit">${esc(d.label)}</button>
+    <small>修改后需重新核对</small></div></form>`;
+}
+function replyBox(m){
+  if(m.kind==='notice')return m.state==='done'?'':cmd('我知道了','mailAck',m.id,'primary');
+  if(m.drafts.some(d=>d.state==='confirmed'))return '<p class="mail-hint">已保存确认，实际结果以工具回执为准。</p>';
+  const more=m.state==='done'||m.state==='draft'||m.state==='submitted';
+  const form=`<form id="mail-compose">
+    <label for="mail-note">回复这封信</label>
+    <textarea id="mail-note" rows="3" maxlength="6000" placeholder="填写实际结果，或上传一张截图"></textarea>
+    <input id="mail-file" type="file" accept="image/jpeg,image/png" hidden>
+    <div id="mail-preview" hidden></div>
+    <div class="line"><button type="submit" class="primary">提交回执</button><button type="button" id="mail-pick">＋ 上传截图</button>
+    ${m.choices.map(c=>cmd(c,'mailChoice',c)).join('')}</div>
+    <small>回执先保存在本机，匹配启用的订阅后才交给秘书。原图最多保留 7 天。</small>
+  </form>`;
+  return more?`<details id="mail-more"><summary>补交回执</summary>${form}</details>`:form;
+}
+function renderDetail(){
+  const m=letter;
+  pane.classList.toggle('has-letter',!!m);
+  if(!m){
+    detail.innerHTML='<div class="mail-empty">'+icon+'<p>选择左侧来信查看详情</p></div>';return;
+  }
+  const deadline=m.expiresAt?`<div class="mail-hint">${m.expired?'参考时段已结束，仍可补交实际结果。':'参考时段截至 '+moment(m.expiresAt)+'（上海时间），之后仍可补交回执。'}</div>`:'';
+  detail.innerHTML=`<button type="button" class="quiet mail-back" data-op="mailBack">← 返回列表</button>
+    <div class="mail-meta"><div class="line">${pill(m.kind==='notice'?'通知':'待办')}<small>${esc(m.source)}</small></div><time>${moment(m.created)}</time></div>
+    <div class="mail-meta mail-title"><h2>${esc(m.title)}</h2>${tag(m)}</div>
+    <div class="mail-text">${bodyText(m.body)}</div>${table(m.card)}${deadline}
+    ${historyHtml(m)}${m.drafts.map(draftHtml).join('')}
+    <div class="mail-reply">${replyBox(m)}</div>
+    <footer class="line">${cmd('查看来源 ↗','mailTrace',m.originEventId,'quiet')}
+      ${m.relatedEventIds.map((v,i)=>cmd('关联事件 '+(i+1)+' ↗','mailTrace',v,'quiet')).join('')}
+      ${cmd('原订阅','mailSource',m.originSubscriptionId,'quiet')}
+      <details><summary>事项标识</summary><small>${esc(m.caseKey)}</small></details>
+    </footer>`;
+  bind(m);
+}
+async function resize(file){
+  if(!['image/jpeg','image/png'].includes(file.type)||file.size>15*1024*1024)throw Error('请上传 15 MB 以内的 PNG 或 JPEG');
+  const image=await createImageBitmap(file);
+  try{
+    const canvas=document.createElement('canvas');
+    let ratio=Math.min(1,3000/Math.max(image.width,image.height));
+    for(let i=0;i<5;i++){
+      canvas.width=Math.max(1,Math.round(image.width*ratio));
+      canvas.height=Math.max(1,Math.round(image.height*ratio));
+      const ctx=canvas.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(image,0,0,canvas.width,canvas.height);
+      const data=canvas.toDataURL(i===0?'image/png':'image/jpeg',.93);
+      if(data.length<925000)return data;
+      if(i)ratio*=.8;
+    }
+    throw Error('请先裁剪需要识别的区域');
+  }finally{image.close()}
+}
+function bind(m){
+  const compose=$('#mail-compose'),form=$('#mail-check');
+  if(compose){
+    const preview=$('#mail-preview'),note=$('#mail-note'),file=$('#mail-file');
+    let image='',reading=false;
+    const clear=()=>{file.value='';preview.hidden=true;preview.replaceChildren();image='';editing=!!note.value};
+    $('#mail-pick').onclick=()=>file.click();
+    note.oninput=()=>editing=!!note.value||!!image;
+    file.onchange=()=>action(async()=>{
+      const upload=file.files[0];if(!upload)return;
+      clear();reading=true;editing=true;
+      try{
+        const url=await resize(upload);
+        if(selected!==m.id||!compose.isConnected)return;
+        image=url.split(',')[1];preview.hidden=false;
+        preview.innerHTML='<img alt="回执截图预览"><button class="quiet" type="button">移除图片</button>';
+        preview.querySelector('img').src=url;preview.querySelector('button').onclick=clear;
+      }finally{reading=false;editing=!!image||!!note.value}
+    });
+    compose.onsubmit=e=>{e.preventDefault();action(async()=>{
+      if(reading)throw Error('正在准备截图');
+      if(!image&&!note.value.trim())throw Error('请填写文字、选择反馈选项或上传截图');
+      await submitReply({text:note.value.trim(),image});
+    })};
+  }
+  if(form){
+    const draft=m.drafts.at(-1),button=$('#mail-confirm');
+    const values=()=>Object.fromEntries(new FormData(form));
+    const changed=()=>draft.state==='rejected'||Object.entries(values()).some(([k,v])=>draft.values[k]!==v);
+    const update=()=>{editing=Object.entries(values()).some(([k,v])=>draft.values[k]!==v);button.textContent=changed()?'提交更正':draft.label};
+    form.oninput=update;form.onchange=update;update();
+    form.onsubmit=e=>{e.preventDefault();action(async()=>{
+      if(!changed()&&!confirm('已核对本版本全部字段，确定'+draft.label+'？'))return;
+      await submitReply(changed()?{action:'revise',draftId:draft.id,values:values()}:{action:'confirm',draftId:draft.id});
+    })};
+  }
+}
+function leave(){
+  if(busy)return false;
+  if(editing&&!confirm('放弃尚未提交的内容？'))return false;
+  editing=false;receipt=null;return true;
+}
+async function submitReply(content){
+  if(busy||!selected)return;
+  const id=selected,hash=JSON.stringify([id,content]);
+  if(receipt?.hash!==hash)receipt={hash,key:crypto.randomUUID()};
+  busy=true;
+  const buttons=detail.querySelectorAll('button,input,textarea,select');buttons.forEach(el=>el.disabled=true);
+  try{
+    const out=await request('respond',{response:{id,...content,requestKey:receipt.key}});
+    editing=false;receipt=null;
+    toast(resultLabel(out));await load(id,false);
+  }finally{buttons.forEach(el=>el.disabled=false);busy=false}
+}
+async function load(id=selected,mark=false,initial=false){
+  const ticket=++seq;
+  const data=await request('list');
+  if(ticket!==seq)return;
+  items=data.items;badges(data);
+  if(id&&!items.some(item=>item.id===id)){
+    toast('这封站内信已不存在，请在列表中查看其他来信。',true);
+    id='';initial=false;
+  }
+  if(initial&&!id&&!narrow()&&filter==='all')id=items[0]?.id||'';
+  const m=id?await request(mark?'open':'view',{id}):null;
+  if(ticket!==seq)return;
+  if(m&&mark){
+    const item=items.find(v=>v.id===id);
+    if(item?.unread){item.unread=false;badges({...data,unread:Math.max(0,data.unread-1)})}
+  }
+  const changed=selected!==id||JSON.stringify(letter)!==JSON.stringify(m);
+  selected=id;letter=m;
+  renderList();
+  if(changed||!detail.hasChildNodes()||mark||busy)renderDetail();
+  if(mark&&m){detail.focus({preventScroll:true});if(narrow())window.scrollTo(0,0)}
+}
+async function pulse(){
+  if(loading||document.hidden||busy)return;
+  loading=true;
+  try{
+    const before=counts,ticket=seq;
+    const next=await request('counts');
+    if(ticket!==seq)return;
+    badges(next,true);
+    if(!pane.hidden&&!editing&&!busy&&(next.changed!==before?.changed||next.total!==before?.total||
+        next.unread!==before?.unread||next.pending!==before?.pending||letter?.state==='submitted')){
+      await load();
+    }
+  }catch{/* 下一次轮询会重新连接，手动刷新可查看错误 */}
+  finally{loading=false}
+}
+actions.mailOpen=id=>{if(leave())return load(id,true)};
+actions.mailBack=()=>{if(leave())return load('')};
+actions.mailFilter=name=>{if(!leave())return;filter=name;return load('')};
+actions.mailRefresh=()=>{if(leave()){letter=null;return load(selected,false,true)}};
+actions.mailAck=async id=>{await request('acknowledge',{id});await load(id);toast('已知悉')};
+actions.mailChoice=choice=>{
+  if(editing)throw Error('请先提交或清空正在编辑的内容');
+  return submitReply({choice});
+};
+actions.mailRetry=async responseId=>{
+  if(busy)return;
+  if(letter?.replies.at(-1)?.canRetry&&!confirm('上次投递尚无处理结果。请先核实处理记录，确认用同一回执重新匹配当前订阅？'))return;
+  busy=true;
+  try{
+    const r=await request('redeliver',{id:selected,responseId,requestKey:crypto.randomUUID()});
+    toast(resultLabel(r));await load();
+  }finally{busy=false}
+};
+actions.mailImage=async responseId=>{
+  const {mime,image}=await request('attachment',{id:selected,responseId});
+  panel('回执截图','<img class="mail-photo" alt="已提交的回执截图">');
+  $('#panel-body img').src='data:'+mime+';base64,'+image;
+};
+actions.mailTrace=async id=>{await updateActivity();await actions.trace(id)};
+actions.mailSource=id=>{
+  const sub=subBy(id);if(!sub)throw Error('原订阅已删除，仍可查看事件链路');
+  filterBy('inbox',{source:sub.match.sourceId,type:sub.match.type});
+};
+actions.mailNotifications=async()=>{
+  const prefs=await request('notifications');
+  if(!prefs.available){
+    panel('系统通知','<p>'+esc(prefs.issue)+' 工作台的未读提示仍然可用。</p>');
+    return;
+  }
+  panel('系统通知',`<section class="mail-notifications">
+    <label class="check"><input type="checkbox" role="switch" id="mail-notify" ${prefs.enabled?'checked':''}>新来信或信件更新时，用系统通知提醒我</label>
+    <p>秘书服务运行时可接收提醒。通知会隐藏标题和正文。${prefs.opensMessage?'点击通知可打开对应信件。':'收到提醒后请在工作台中打开站内信。'}</p>
+    <div class="line"><button type="button" id="mail-test" ${prefs.enabled?'':'disabled'}>发送测试通知</button>
+    <span class="muted" role="status" id="mail-notify-status"></span></div>
+  </section>`);
+  const toggle=$('#mail-notify'),test=$('#mail-test'),status=$('#mail-notify-status'),error=$('#panel-error');
+  error.textContent=prefs.issue;
+  const update=async testing=>{
+    toggle.disabled=test.disabled=true;
+    status.textContent=testing?'正在发送…':'正在保存…';
+    error.textContent='';
+    try{
+      const next=await (testing?request('testNotification'):request('notifications',{enabled:toggle.checked}));
+      toggle.checked=next.enabled;
+      status.textContent=testing?'已提交给系统，若未弹出请检查通知中心和勿扰模式。':next.enabled?'已开启':'已关闭，仍会显示站内提示。';
+    }catch(e){
+      if(!testing)toggle.checked=!toggle.checked;
+      status.textContent='';
+      if(status.isConnected)error.textContent=e.message;
+    }finally{toggle.disabled=false;test.disabled=!toggle.checked}
+  };
+  toggle.onchange=()=>update(false);
+  test.onclick=()=>update(true);
+};
+actions.mailRules=()=>filterBy('inbox',{source:config.sources.find(s=>s.kind==='inbox')?.id||'',type:'inbox.responded'});
+actions.mailLink=id=>{
+  if(!leave())return;
+  $('#panel').close();target=id;filter='all';navigate('inbox');
+};
+inputRenderers.set('inbox.responded',d=>[esc(d.title),esc(d.choice||d.text||
+  (d.action==='confirm'?'已确认草稿':d.action==='revise'?'已提交更正':d.attachmentId?'已上传附件':'已回复')),
+  cmd('查看原信','mailLink',d.messageId,'quiet')].join(' · '));
+viewHandlers.set('inbox',()=>{
+  if(editing&&!target)return;
+  const id=target||selected;target='';
+  action(()=>load(id,!!id,true));
+});
+const direct=()=>{
+  const match=location.hash.match(/^#inbox(?:\/([a-f0-9]{32}))?$/);
+  if(!match)return;
+  if(match[1]){
+    if(!leave())return;
+    target=match[1];filter='all';
+  }
+  navigate('inbox');
+};
+window.addEventListener('DOMContentLoaded',direct);
+window.addEventListener('hashchange',direct);
+document.addEventListener('visibilitychange',pulse);
+pulse();setInterval(pulse,6500);
+})();

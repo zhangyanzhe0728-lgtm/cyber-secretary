@@ -1,0 +1,105 @@
+# 选择事件源、工具、CLI 与 MCP
+
+把“想让秘书做什么”拆成两件事。先确认事实从哪里来，再确认结果由什么操作产生。以 `guide.py catalog` 和当前工作台为准。即使你这个配置 Agent 有某个插件，常驻秘书也需要自己的接入和授权。
+
+## 已有事件源
+
+| 来源 | 事件和可用字段 | 配置要点 |
+| --- | --- | --- |
+| 内置本人对话 | `owner.message`，`data.text` | 首页直接发送。内置 `owner-chat-reply` 处理，在当前会话回复。可查询事件定义、核对配置并试配待确认的变更。不要给该事件绑定新订阅。 |
+| 手动请求 | `manual.request`，`data.text` | 专用来源，`config` 为空对象。工作台从「秘书会话 → 发起请求」提交。发送方为同一请求保留 requestKey。 |
+| 定时计划 | `timer.tick`，`data.schedule/slot/zone` | `time` 采用 24 小时制，`days` 如 `1,3,5`，周一为 1。`zone` 用 IANA 时区。`missed` 取 `skip` 或 `latest`。首次不回放旧计划。 |
+| GitLab | `gitlab.mr` 或 `gitlab.pipeline`，`data.project/number/url/state/sha/title` | HTTPS 实例根地址、项目全路径、`tokenEnv` 名称和 `feed`。两种 feed 分别为 `merge_requests`、`pipelines`。一个实例只监听一种。约每分钟轮询，首次从当前时刻开始。 |
+| 钉钉 | `dingtalk.message.received` 或 `dingtalk.message.reaction` | 在页面选择账号、会话、发送人和是否仅 @我。消息看 `data.sender` 和 `data.content`，表情看 `data.operator`、`data.operation` 和 `data.reactionName`。表情只支持非“仅 @我”的群聊。 |
+| 内置站内信 | `inbox.responded` | 只在本人主动提交回执时发布。优先按 `data.originSubscriptionId`、`data.purpose`、`data.action` 限定。仅支持内部处理和已注册本机工具。 |
+| 内置 Agent 工具 | `agent.report` | 按 `data.tool` 等限定回报。用 `taskId/jobId/callerJobId` 追溯原事项，只投递给直接发起方。 |
+
+列表字段缩写例如 `data.schedule/slot/zone` 表示 `data.schedule`、`data.slot`、`data.zone` 三个独立字段。对 GitLab 重试和版本判断，先核对上游能否给出所需事实。快速变化可能在两次轮询之间消失。若有严格的零遗漏需求，请评估上游推送、可回查历史和补偿机制。
+
+## 匹配和试配
+
+用 `guide.py catalog` 和「事件类型」核对可匹配字段。会话向导、命令行和工作台保存时共用字段类型与来源校验。消息片段数组 `data.content` 支持关键词和正则，自定义来源的同名字符串字段用精确匹配。明确声明为开放字典的字段允许按子键精确匹配，例如历史配置中的 `data.raw.text`。这类原始字段可能随外部系统变化，优先用已标准化的字段。
+
+手工迁移旧规则时，请先用合成事件试配。若有未知字段，核对契约后修改对应条件。直接删除条件会扩大接收范围。检查委派链上各级模板的真实授权，停用的下级工具、未加载的内置能力和仅允许秘书直接调用的受限工具都会影响试配。
+
+## 选择最小权限
+
+- **只读规则**。秘书默认保留 `get_event_definition`，每轮按事件类型查询，命中订阅规则和权限以实际返回为准。
+- **告知或征求反馈**。本机 `local` 放 `send_inbox_message`，订阅 `tools` 使用同名。`kind=notice` 只需知悉，`kind=action` 可回复。需要后续处理时另配回执订阅。以 messageId、状态和原信内容验收。
+- **通知本人**。本机 `local` 放 `self_notice`，订阅 `tools` 仅放 `ext_local_self_notice`，`delivery=self`。在订阅中选自己的完整账号。正文排版和长度由订阅限制，无需接收私人单聊。
+- **指定群通知**。本机 `local` 放 `group_notice`，调用名 `ext_local_group_notice`，交付选 `group`。在页面核实群来源、账号、群 ID、是否 @所有人和可选取证工具。默认不要 @所有人。不得从消息正文解析并替换授权目标。
+- **原会话回复**。`reply_dingtalk_message` 和 `download_dingtalk_image` 属于可选内置工具。分别核对全局开关、会话授权和实际订阅。`ask` 在明确许可后按次处理，`internal` 禁止对外回复。自动原群引用回复使用 `origin`、特定 Agent 工具的群授权、当轮 `replyParts` 和 `reply_to_origin`。回报订阅也要核对交付上限。无原始授权不能借回报扩权。
+- **委派**。独立上下文或独立权限才需要 Agent 模板。普通简单任务由秘书直接完成。新工具默认只读、无项目映射。需要反馈时，明确要求子任务完成后调用 `report_to_caller`，配置好接收订阅。`queued` 只表示排队。不要靠轮询猜测业务是否完成。
+
+### 会话配置和本机审批
+
+`inspect_setup` 和 `propose_setup` 是内置本人对话的专用工具，不能在「工具与授权」中转授给其他事件或子任务。新来源限手动和定时。要新增 GitLab 项目、钉钉身份或外部服务时，先在接入页面由本人操作，回到会话继续。保存前由服务重新检查当前会话、最新消息、配置版本、目标与方案内容。
+
+本机站内信仅在 `internal` 订阅、已启用的站内信工具、`tools` 和 `autoTools` 均明确许可时，才会为对应轮次配置自动审批。入队快照必须与当前订阅一致。修改、停用或撤销授权会使旧授权失效。此选项只涵盖本机信件，不能借此自动批准 MCP、命令或外部通知。
+
+普通订阅的 `tools` 用于声明需求及试配，不能隔离所有同会话工具。`scoped=True` 的本地工具和 `subscriptionOnly=true` 的 Agent 模板才有对应的逐事件授权检查。HTTP MCP 启用后会话范围内可见。会话沙箱还受本机 Codex 配置影响，只读文件权限并不禁止已授权工具写入。需要互不信任的权限边界时使用独立账号和工作空间，不要共用一个秘书会话。
+
+## 要补什么依赖
+
+### 运行秘书的 Codex CLI
+
+[秘书能力说明](CAPABILITIES.md#需要时再接入) 提供官方安装和登录入口。
+
+用运行工作台的同一系统账号检查 `codex --version`、`codex app-server --help` 和 `guide.py doctor`。若缺少 CLI，在用户同意安装后，通过其信任的软件源安装含原生程序的 Codex CLI。例如 Windows 已有 Node.js 和 npm 时可用 `npm.cmd install -g @openai/codex`，macOS 已有 npm 时可使用 `npm install -g @openai/codex`。重新打开终端，确认与启动服务使用相同的环境。安装与模型使用分开授权。由用户本人完成 `codex login`，不要让用户把登录码发给你。仅识别到命令行包装器但 `codexFound=false` 时，请核对原生程序与 PATH，参见 [codex_command](sessions/codex.py)。
+
+可用 `python -B -X utf8 tests/probe_local.py` 检查 CLI 和本地 MCP 子进程。该脚本用临时 CODEX_HOME 与本机模拟响应验证协议，不使用真实业务数据。若宿主环境拦截子进程，先核对系统限制，不通过给秘书开放完全访问来解决安装问题。
+
+### GitLab 与钉钉
+
+GitLab 使用 Python HTTPS 客户端，不需要安装 GitLab CLI。用户在可信环境单独配置最小只读权限的令牌。只在 `tokenEnv` 写变量名，服务进程需继承变量。不要把令牌拼入 URL。检查 `feed` 与事件契约是否相符，尤其注意流水线编号是字符串。
+
+钉钉只在选用时安装。本包只提供 [带哈希校验的安装脚本](vendor/dingtalk/install.py)，按系统和 CPU 架构选取 [钉钉 CLI v1.0.71 官方发布包](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71)，支持 Windows x64、macOS Apple 芯片及 Intel x64。由用户批准下载后，在虚拟环境运行 `python -B -m vendor.dingtalk.install`。如下载或哈希校验失败，不跳过校验。Windows 查看 `.\vendor\dingtalk\dws.exe --help`，macOS 查看 `./vendor/dingtalk/dws --help`。按当前版本完成本人登录。`profile list` 可能含账号信息，仅供本人核对。不要复制其他人的登录目录。工作台「事件源」里按实际登录 Profile 添加账号，选择最小会话范围。真实接收和发送权限分开核对，不能以能读证明能发。
+
+### 已有外部 MCP
+
+[Context7 接入示例](CAPABILITIES.md#context7-接入示例) 包含公开地址和 Windows、Mac 的设置方法。
+
+1. 确认服务归属和允许提交的数据。此入口支持 Streamable HTTP，HTTPS 或本机 HTTP。不能直接把 stdio 启动命令填进地址栏。需要本地 CLI 时参考下一节。
+2. 由用户在运行服务的环境设置地址变量和可选 Bearer 令牌变量。只记变量名，例如 `DOCS_MCP_URL`、`DOCS_MCP_TOKEN`。更新后要让服务重新继承；重启前先检查在途任务。
+3. 「工具与授权 → 添加工具 → 外部 MCP」输入服务标识和变量名，点「验证连接并发现工具」。仅展示标注 `readOnlyHint=true` 的工具。核对输入、输出和权限，逐项勾选。此声明来自服务方，不能代替对服务的信任。
+4. 例如标识 `Docs` 的 `find_page`，公开调用名为 `ext_Docs_find_page`。按此名称填写订阅，先用获准的公开样本测试。服务定义改变会要求重新授权。方案文件如要带 `mcp`，每项写 `name/urlEnv/tokenEnv/enabled/tools`，其中 tools 保留发现返回的 `name/description/inputSchema`，不要编造。凭据与 URL 值均不进入方案。
+5. 缺少读权限时停在该步。需要写操作时另建受控本机工具，明确目标和操作约束。不要伪装成只读调用。
+
+### 只有 CLI 或 API
+
+不要把任意 Shell 命令注册成工具。先核实来源、安装位置、版本、只读命令、认证方式、返回字段、超时和失败码。能结构化返回就不解析终端的彩色文本。用模拟输出建立正反例，再写小型、可复用的适配器。
+
+- 读取型本机工具在 `integrations/` 定义固定输入契约和处理函数。在 [integrations/builtins.py](integrations/builtins.py) 的 `register()` 中注册。使用 `register_tool(definition, handler, contextual=True, scoped=True)` 时，处理函数签名为 `handler(context, args)`。从 `context.event` 和 `context.subscriptions` 核对真实范围。缺少授权时拒绝。默认公开名为 `ext_local_` 加注册名。
+- 例如新增“按编号读取单条工单”的能力，固定受信程序路径和只读子命令，编号先按上游格式校验。以参数数组、`shell=False`、超时和必要的最小环境调用。限制返回大小，只取允许的字段，屏蔽凭据和错误原文。优先使用现有 SDK。写入工具还需幂等键、人工确认边界、回执和结果待核对处理。
+- 如缺少触发事实，参考 [feeds.py](events/impl/feeds.py) 和 [registry.py](events/registry.py) 注册独立来源。设定字段、配置校验、轮询间隔、`subscription_required=True` 及稳定的 `make_event` 键。用 `validate_sample(source, event)` 校验命中样本是否在接收范围内。可能阻塞的轮询用 `isolated=True` 与通用定时器分开。不可在采集器中决定业务动作。覆盖分页失败、重启去重、无订阅暂停和错过时段。
+- 代码变更后重启对应实例，复查 `guide.py catalog`、授权、正反样本、真实调用与撤权。改主题、项目、接收人和结束标准应当只需改配置。
+
+## 委派模板片段
+
+下面是草案中可选的两项，不能单独作为方案提交。在发起订阅的 `tools` 中填 `summarize_note`，另给 `agent-tools` 添加匹配 `agent.report` 和 `data.tool=summarize_note` 的回报订阅、规则及正反样本。回报只表示任务给出了结果，仍需秘书核实。
+
+```json
+{
+  "agentTools": [{
+    "id": "summaryAgent",
+    "name": "summarize_note",
+    "displayName": "提取要点",
+    "enabled": true,
+    "subscriptionOnly": true,
+    "description": "提取委派文字中的明确行动项",
+    "developerInstructions": "只处理本轮提供的文字。缺失信息写待补充。按委派要求回报。",
+    "availableTools": []
+  }],
+  "availableTools": ["summaryAgent"]
+}
+```
+
+授权时还要核实是否允许使用新会话和模型额度。`get_agent_result`、`send_agent_message` 用于跟进已委派任务，子任务不会自动生成回报。工作台续办和秘书跟进都沿原始委派、回报及实际子轮逐步核实。任一中间轮次要求仅内部处理，后续回报仍须内部处理。新委派不能借用其他事项的订阅授权。不要通过子任务代批权限。
+
+## 委派事项的结束条件
+
+`get_agent_result` 返回的 `status` 是单轮状态。`taskStatus=open` 表示整项仍在跟进，`confirmed` 表示已有完成凭据。查询、等待、回报、停止单轮都不会确认整项。
+
+需要继续时，原调用方用 `send_agent_message` 传入新指示和独立请求键。结果不明时先核对。直接发起方在原委派轮或对应的最新回报轮，先查规则，再以 `get_agent_result` 核实已完成的最新一轮和业务结果。只有符合约定的全部结束条件时，才可调用 `complete_agent_task`，原样传回 `taskId/threadId/jobId/cycle`，用 `reason` 写明确认依据。`threadId` 是被委派会话。若子任务仍在收尾，先等它明确结束本轮。需要审批时由本人处理。没有授权、缺少证据、任务仍待跟进或本轮无法确认时，交给本人在「事项」里核对。
+
+工作台会校验原发起身份、最新轮次和有效授权。确认后不能用旧消息静默重开。确实要继续时，由本人在事项详情重新接管原会话，再用原任务标识继续。若涉及多层委派，先确认下级事项，再确认上级。

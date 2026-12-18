@@ -1,0 +1,124 @@
+"""浏览器测试专用工作台。只替换 Codex 进程边界，使用合成消息和临时目录。"""
+import json
+from pathlib import Path
+import sys
+from unittest.mock import Mock, patch
+from urllib.request import Request, build_opener, ProxyHandler
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from main import main
+from sessions.codex import CodexSession
+
+
+def prepare(session, settings):
+    session.thread_id = session.meta('threadId','test-thread' if session.identity_task_id=='secretary' else 'test-child')
+    session.active_settings = settings
+    session.process = Mock()
+    session.process.poll.return_value = None
+
+
+def bridge_call(session,name,**arguments):
+    bridge = session.agent_bridge
+    request = Request(bridge['url'], data=json.dumps(dict(name=name,arguments=arguments)).encode(),
+                      headers={'Content-Type':'application/json','X-Event-Config':'1',
+                               'Authorization':'Bearer '+bridge['token']})
+    with build_opener(ProxyHandler({})).open(request, timeout=8) as response:
+        return json.load(response)
+
+
+def simulate_setup(session, message):
+    """只在测试里模拟模型的选项和工具参数。工具认证、试配、保存走正式服务。"""
+    def call(name, **arguments):
+        return bridge_call(session,name,**arguments)
+
+    call('get_event_definition',type='owner.message')
+    state = call('inspect_setup', example='weekly')
+    if message=='每周提醒我写周报':
+        return '每周几、几点提醒？我建议用北京时间，只发站内信。如果电脑关机，错过就跳过，可以吗？'
+    if message=='帮我接入 GitLab':
+        call('propose_setup',baseRevision=state['baseRevision'],mode='connect',connector='gitlab')
+        return '请在这里连接需要查看的项目，令牌只放在本机环境变量里。'
+    if message=='暂停周报提醒':
+        call('propose_setup',baseRevision=state['baseRevision'],mode='pause',ids=['weekly-reminder'])
+        return '请核对要暂停的订阅。'
+    plan = state['example']
+    if message=='改成周四，其他不变':
+        plan=state['recent']['previousRequest']['plan']
+        plan['sources'][0]['config']['days']='4'
+        for sample in plan['samples']:
+            sample['event']['data']['slot']='2030-01-03T16:30:00+08:00'
+    plan['subscriptions'][0]['name']='周报提醒'
+    plan['subscriptions'][0]['rules'][0]['rules'][0]=('调用 send_inbox_message。kind=notice，purpose=weekly，'
+        'caseKey 取 data.slot，requestKey 取本次事件 id。标题“周报提醒”，正文“请整理本周工作并写周报”。')
+    receipt=call('propose_setup',baseRevision=state['baseRevision'],mode='create',plan=plan)
+    assert receipt['status']=='awaiting_confirmation'
+    return '已用两个样本试配。只有这个定时计划会触发提醒，不会向其他人发送消息。请核对下方方案。'
+
+
+def respond(session, method, params, timeout=None):
+    if method=='turn/steer':
+        assert params['threadId']==session.thread_id and params['expectedTurnId']==session.turn_id
+        assert '只保留三点' in params['input'][0]['text']
+        finish(session,session.turn_id,'好的，这份简报只保留三点。')
+        return dict(turnId=params['expectedTurnId'])
+    if method == 'thread/loaded/list':
+        return dict(data=[session.thread_id])
+    if method == 'mcpServerStatus/list':
+        return dict(data=[])
+    assert method == 'turn/start' and params['threadId'] == session.thread_id
+    event = json.loads(params['input'][0]['text'])
+    turn = event['id']
+    if event['type']=='agent.message':
+        finish(session,turn,'第一轮已完成。还需要补一份材料，等待下一轮核对。')
+        return dict(turn=dict(id=turn))
+    if event['type']=='manual.request':
+        bridge_call(session,'get_event_definition',type='manual.request')
+        bridge_call(session,'inspect_note',callerTaskId='secretary',callerThreadId=session.thread_id,
+                    message='核对项目交付清单',requestKey='task-'+turn)
+        args=dict(kind='notice',purpose='note',title='核对进度',caseKey=turn,requestKey=turn,body='已提交清单核对任务。')
+        session.requests['0']=dict(id=0,method='mcpServer/elicitation/request',params={
+            'threadId':session.thread_id,'turnId':turn,'serverName':'secretary_events','mode':'form',
+            '_meta':dict(codex_approval_kind='mcp_tool_call',tool_name='send_inbox_message',tool_params=args,
+                         tool_description='将本次进度发送给本人。'),'requestedSchema':dict(type='object',properties={})})
+        return dict(turn=dict(id=turn))
+    assert event['type']=='owner.message'
+    if event['data']['text']=='请帮我整理本周进展，写成一份简报。':
+        return dict(turn=dict(id=turn))
+    if event['data']['text']=='你能做什么？':
+        bridge_call(session,'get_event_definition',type='owner.message')
+        data=bridge_call(session,'inspect_setup',example='guide')
+        assert 'mcp.context7.com/mcp' in data['guide'] and '会议纪要' in data['guide']
+        finish(session,turn,'我可以帮你整理会议纪要、提取待办，或每周五发站内信提醒你写周报。接入钉钉后，还可以帮你留意群里提到你的消息。')
+        return dict(turn=dict(id=turn))
+    text = ('可以，发来你这周完成的工作、遇到的问题和下周的计划，我来帮你整理成周报。'
+            if '周报' in event['data']['text'] else '收到，我会按这个要求整理。')
+    if event['data']['text'] in ('每周提醒我写周报','周五下午四点半，按你说的办','每周五 16:30 提醒我写周报。用北京时间，只发站内信，错过跳过。','改成周四，其他不变','暂停周报提醒','帮我接入 GitLab'):
+        text = simulate_setup(session, event['data']['text'])
+    finish(session,turn,text)
+    return dict(turn=dict(id=turn))
+
+
+def approve(session,message):
+    assert message['id']==0 and message['result']==dict(action='accept',content={})
+    params=session.requests['0']['params']
+    result=bridge_call(session,'send_inbox_message',**params['_meta']['tool_params'])
+    assert result['status']=='sent'
+    finish(session,params['turnId'],'第一轮核对已委派，进度已发往站内信。')
+
+
+def finish(session,turn,text):
+    reply = dict(type='agentMessage', text=text, id='answer')
+    session.notifications.put(dict(method='item/completed', params=dict(threadId=session.thread_id, turnId=turn, item=reply)))
+    session.notifications.put(dict(method='turn/completed', params=dict(threadId=session.thread_id,
+                                                                        turn=dict(id=turn, status='completed'))))
+
+
+if __name__ == '__main__':
+    if '--config' not in sys.argv or Path(sys.argv[sys.argv.index('--config') + 1]).exists():
+        raise SystemExit('仅允许使用全新的测试配置')
+    with (patch('sessions.codex.codex_command', return_value=['mock']),
+          patch.object(CodexSession, 'prepare_thread', prepare),
+          patch.object(CodexSession, 'connect', side_effect=AssertionError('禁止连接真实服务')),
+          patch.object(CodexSession, 'send', approve),
+          patch.object(CodexSession, 'rpc', respond)):
+        main()

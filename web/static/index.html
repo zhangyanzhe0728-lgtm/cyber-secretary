@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"></head>
+<body>
+<aside id="sidebar">
+<div class="brand"><span class="brand-mark">S</span><div>赛博秘书</div></div>
+<nav aria-label="会话"><button data-view="secretary-chat" class="active"><span class="nav-icon">◎</span>秘书会话</button><button data-view="inbox"><span class="nav-icon" aria-hidden="true">✉</span>站内信<i id="mail-dot" hidden aria-label="有未读信件"></i><span class="nav-count" id="mail-count" hidden></span></button><button data-view="records"><span class="nav-icon">▤</span>知识记录</button></nav>
+<div class="nav-label config-nav-label">配置</div>
+<nav aria-label="配置"><button data-view="subscriptions"><span class="nav-icon">⇢</span>事件订阅<span class="nav-count" id="subscription-count">0</span></button><button data-view="sources"><span class="nav-icon">◈</span>事件源<span class="nav-count" id="source-count">0</span></button><button data-view="event-types"><span class="nav-icon">◇</span>事件类型<span class="nav-count" id="event-type-count">0</span></button><button data-view="tools"><span class="nav-icon">⚒</span>工具与授权</button><button data-view="secretary"><span class="nav-icon">⚙</span>秘书配置</button></nav>
+<button class="history-link" id="history-link">◷　配置历史</button></aside>
+<main>
+<div class="topline"><button id="menu" aria-label="切换导航" aria-controls="sidebar">☰</button><span>工作空间 <span class="divider">/</span> <span id="breadcrumb">秘书会话</span></span><span id="draft" hidden></span><span class="connection" id="connection">正在连接</span></div>
+<section id="view-inbox" hidden>
+<div class="heading"><div class="line"><h1>站内信</h1><span id="mail-summary" class="muted"></span></div>
+<div class="line"><button data-op="mailNotifications">系统通知</button><button data-op="mailRules">回执订阅</button><button data-op="mailRefresh">刷新</button></div></div>
+<div id="mail-tabs" class="source-tabs" role="group" aria-label="筛选站内信"></div>
+<div class="mail-grid"><div id="mail-list" aria-label="信件列表"></div>
+<article class="mail-sheet" id="mail-detail" aria-label="信件详情" tabindex="-1"></article></div>
+</section>
+<section id="view-records" hidden>
+<div class="heading"><h1>知识记录</h1><button id="reindex">重建索引</button></div>
+<form class="line" id="find"><input name="q" type="search" aria-label="关键词" placeholder="搜索标题与正文"><input name="project" placeholder="项目" aria-label="项目"><input name="from" aria-label="起始日期" type="date"><input name="to" aria-label="结束日期" type="date"><button class="primary">检索</button></form>
+<div id="results"></div></section>
+<section id="view-sources" hidden>
+<div class="heading"><h1>事件源</h1><button class="primary" id="add-source">＋ 添加事件源</button></div>
+<div class="list-heading"><h2>已连接的来源 <span id="source-total"></span></h2><button class="quiet" id="reload">重新加载配置</button></div>
+<div id="source-tabs" class="source-tabs" role="tablist" aria-label="来源类型"></div>
+<div id="source-panel" role="tabpanel">
+<div id="dingtalk-actions" class="type-actions" hidden><button data-open-global>钉钉全局配置</button><button data-open-accounts>钉钉账号</button></div>
+<div id="source-list"></div>
+</div>
+</section>
+<section id="view-event-types" hidden>
+<div class="heading"><h1>事件类型</h1></div>
+<div id="type-tabs" class="source-tabs" role="group" aria-label="事件类型范围">
+<button data-types="active" aria-pressed="true">已接入 <span></span></button>
+<button data-types="available" aria-pressed="false">可接入 <span></span></button>
+</div>
+<div id="event-type-list"></div>
+</section>
+<section id="view-subscriptions" hidden>
+<div class="heading"><h1>事件订阅</h1><button class="primary" id="add-subscription">＋ 添加订阅</button></div>
+<div class="list-heading"><h2>订阅规则 <span id="subscription-total"></span></h2></div>
+<div id="sub-filter" class="line"></div><div id="subscription-list"></div>
+</section>
+<section id="view-secretary-chat">
+<div class="heading"><h1>秘书会话</h1><div class="card-actions"><span class="badge">Codex</span><button id="manual-request" data-op="manual" class="primary" hidden>发起请求</button><button id="secretary-rebuild" hidden disabled>归档并重建</button></div></div>
+<div id="activity-bar">
+<div class="line"><div id="tabs" class="seg"><button data-tab="feed" class="on">会话动态</button><button data-tab="tasks">事项</button><button data-tab="log">事件记录</button></div><button id="inbox">待确认</button></div>
+<div class="chat-status"><span id="secretary-loading" class="loading-spinner" role="status" aria-label="正在加载"></span><span id="secretary-state" aria-live="polite">加载中…</span><span id="secretary-counts" class="muted"></span><button id="secretary-refresh" class="quiet">刷新</button></div>
+<div id="filters" class="line"></div></div>
+<div id="other-feed" hidden></div><div id="timeline">
+<p id="secretary-status-error" class="form-error" hidden></p>
+<details id="chat-info"><summary>会话详情</summary>
+<div class="chat-status" id="thread-links" hidden><span id="secretary-thread" class="card-id"></span><a id="secretary-desktop" hidden>在 Codex 中打开</a></div>
+<div class="runtime-status"><span id="secretary-configuration-state">正在读取会话配置…</span><button type="button" class="quiet" data-runtime>查看运行配置</button></div>
+</details>
+<div id="secretary-history" class="chat-history" aria-label="秘书对话记录" tabindex="0">
+<div class="chat-history-top"><button id="secretary-older" class="quiet" hidden>加载更早记录</button></div>
+<div id="secretary-jobs"></div>
+</div>
+<section id="start-guide" hidden aria-labelledby="start-title">
+<svg aria-hidden="true" width="58" height="52" viewBox="0 0 58 52" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<path d="M23 15h22a9 9 0 0 1 9 9v9a9 9 0 0 1-7 9l1 7-11-7H23a9 9 0 0 1-9-9v-9a9 9 0 0 1 9-9Z" fill="#dcead9" stroke="#94b89e" stroke-width="1.6"/>
+<path d="M13 4h20a10 10 0 0 1 10 10v8a10 10 0 0 1-10 10H20L8 40l2-9a10 10 0 0 1-7-9v-8A10 10 0 0 1 13 4Z" fill="#fff" stroke="currentColor" stroke-width="2.2"/>
+<g fill="currentColor"><circle cx="15" cy="18" r="2"/><circle cx="23" cy="18" r="2"/><circle cx="31" cy="18" r="2"/></g>
+</svg>
+<h2 id="start-title">有什么可以帮你？</h2>
+<p>可以直接提问，也可以描述一个自动任务。我会先问清需求，试配后交给你确认。</p>
+</section>
+<div id="chat-dock">
+<form id="owner-form" aria-label="给秘书发消息">
+<div id="owner-target" hidden></div>
+<textarea id="owner-text" aria-label="给秘书的消息" rows="2" maxlength="8000" placeholder="给秘书发消息…" required></textarea>
+<div class="compose-controls">
+<span id="owner-hint">Enter 发送，Shift + Enter 换行</span>
+<div class="send-options">
+<button type="button" id="owner-steer" hidden title="立即把这段话补充给正在处理的任务，不另开任务">补充当前任务</button>
+<button type="button" id="owner-priority" hidden title="另开任务，等当前任务结束后优先于普通消息处理。多条优先消息按发送顺序处理">优先排队</button>
+<button type="submit" class="primary" id="owner-send" disabled><span>发送</span><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 17V3m-6 6 6-6 6 6"/></svg></button>
+</div>
+</div>
+</form>
+<div class="form-error" role="alert" id="owner-error" hidden></div>
+<div id="start-setup" hidden><button type="button" class="quiet" data-op="startSource">手动添加事件源 →</button></div>
+</div>
+</div><div id="secretary-requests"></div>
+<div id="agent-confirmations" aria-label="待处理确认" hidden></div>
+<details id="secretary-archives" hidden><summary>已归档会话</summary><div id="secretary-archive-list"></div></details>
+</section>
+<section id="view-secretary" hidden>
+<div class="heading"><h1>秘书配置</h1><span class="badge">Codex</span></div>
+<form id="secretary-form" class="source-card">
+<label class="check"><input name="enabled" type="checkbox">启用秘书会话</label>
+<p class="muted">停用时可离线编辑。启用后将处理已入队事件，可重新打开此页读取模型列表。暂停接收请另行停用对应订阅。</p>
+<div id="secretary-session-settings"></div>
+<p id="secretary-error" class="form-error" role="alert" hidden></p>
+<div class="dialog-actions"><button type="submit" class="primary">保存秘书配置</button></div>
+</form>
+</section>
+<section id="view-tools" hidden>
+<div class="heading"><h1>工具与授权</h1><button id="add-agent-tool" class="primary">＋ 添加工具</button></div>
+<div class="source-tabs" id="tool-tabs" role="group" aria-label="工具与授权视图">
+<button data-tools-view="list" aria-pressed="true">工具配置</button>
+<button data-tools-view="access" aria-pressed="false">授权管理</button>
+<button data-op="toolHealth" class="quiet">刷新状态</button>
+</div>
+<div id="tools-loading" class="muted" role="status">正在读取工具配置…</div>
+<div id="tool-access" hidden></div>
+<form id="tools-form" hidden>
+<div class="tool-group" id="builtin-group"><h2>内置工具</h2><div id="secretary-tools"></div><div id="scoped-tools"></div></div>
+<div class="tool-group" id="agent-group"><h2>Agent 工具</h2><div id="agent-tools"></div></div>
+<div id="extension-tools"></div>
+<p id="tools-error" class="form-error" role="alert" hidden></p>
+<div class="dialog-actions" hidden><button type="submit" class="primary">保存工具配置</button></div>
+</form>
+</section>
+</main>
+<dialog id="runtime-dialog"><div class="dialog-heading"><h2>会话运行配置</h2><button type="button" data-close="runtime-dialog" class="close" aria-label="关闭运行配置">×</button></div><div class="runtime-toolbar"><label>查看会话<select id="runtime-session"></select></label><button type="button" id="runtime-refresh">刷新</button></div><div id="runtime-content" aria-live="polite"></div></dialog>
+<dialog id="secretary-rebuild-dialog"><form id="secretary-rebuild-form">
+<div class="dialog-heading"><h2>归档并重建秘书会话</h2><button type="button" data-close="secretary-rebuild-dialog" class="close" aria-label="关闭">×</button></div>
+<p>归档当前会话，并按当前已保存的秘书配置创建新会话。</p>
+<p>旧聊天记录和记录目录中的文件会保留；新会话不会自动继承旧聊天上下文。</p>
+<p id="secretary-rebuild-error" class="form-error" role="alert" hidden></p>
+<div class="dialog-actions"><button type="button" data-close="secretary-rebuild-dialog">取消</button><button type="submit" class="primary">归档并重建</button></div>
+</form></dialog>
+<dialog id="agent-tool-dialog"><form id="agent-tool-form">
+<div class="dialog-heading"><h2 id="agent-tool-title">添加工具</h2><button type="button" data-close="agent-tool-dialog" class="close" aria-label="关闭工具配置">×</button></div>
+<div id="agent-tool-common"><label>工具类型<select name="kind"><option value="agent">Agent</option></select></label>
+<div class="form-grid"><label>显示名称<input name="displayName" required></label><label>调用名称<input name="name" required pattern="[a-zA-Z][a-zA-Z0-9_-]{0,63}" placeholder="例如 summarize"></label></div>
+<label>工具说明<textarea name="description" rows="3" required></textarea></label></div>
+<div id="agent-session-settings"></div>
+<p class="form-error" id="agent-tool-error" role="alert" hidden></p>
+<div class="dialog-actions"><button type="button" data-close="agent-tool-dialog">取消</button><button type="submit" class="primary">确定</button></div>
+</form></dialog>
+<dialog id="source-dialog"><form id="source-form">
+<div class="dialog-heading"><h2 id="source-title">添加事件源</h2><button type="button" data-close="source-dialog" class="close" aria-label="关闭来源配置">×</button></div>
+<div class="form-grid"><label>来源名称<input name="name" required></label><label>来源标识<input name="id" readonly required></label></div>
+<label>接入类型<select name="kind"><option value="dingtalk">钉钉聊天</option></select></label>
+<div class="form-divider">连接配置</div>
+<div id="source-config"></div>
+<p id="source-error" class="form-error" role="alert" hidden></p>
+<div class="dialog-actions"><button type="button" data-close="source-dialog">取消</button><button type="submit" class="primary">保存事件源</button></div>
+</form></dialog>
+<template id="dingtalk-config">
+<fieldset><legend>全局配置</legend><div class="settings-row"><span>重连间隔：<strong data-reconnect-seconds></strong> 秒</span><button type="button" data-open-global class="quiet">修改</button></div></fieldset>
+<fieldset><legend>账号配置</legend><div class="account-picker"><label>账号<select name="accountId" required></select></label><button type="button" data-open-accounts>管理账号</button></div></fieldset>
+<fieldset><legend>聊天配置</legend>
+<details id="conversation-discovery"><summary>查找和选择会话</summary>
+<div class="conversation-search"><input id="conversation-query" type="search" maxlength="128" placeholder="搜索聊天名称或会话 ID" aria-label="查询聊天"><button type="button" id="search-conversations">查询</button></div>
+<div id="conversation-results" class="conversation-results" aria-label="查询结果"></div>
+<p id="conversation-status" class="muted" role="status"></p>
+<div class="conversation-pagination"><span id="conversation-page" class="muted"></span><button type="button" id="conversation-prev">上一页</button><button type="button" id="conversation-next">下一页</button></div>
+</details>
+<div class="selected-heading">已选会话 <span id="selected-count">0</span></div>
+<div id="selected-conversations" class="selected-conversations"></div>
+</fieldset>
+</template>
+<dialog id="global-dialog"><form id="global-form">
+<div class="dialog-heading"><h2>钉钉全局配置</h2><button type="button" data-close="global-dialog" class="close" aria-label="关闭全局配置">×</button></div>
+<label>重连间隔（秒）<input name="reconnectSeconds" type="number" min="1" max="300" step="any" required></label>
+<p class="muted">应用于所有钉钉聊天。</p>
+<p id="global-error" class="form-error" role="alert" hidden></p>
+<div class="dialog-actions"><button type="button" data-close="global-dialog">取消</button><button type="submit" class="primary">保存全局配置</button></div>
+</form></dialog>
+<dialog id="accounts-dialog">
+<div class="dialog-heading"><h2>钉钉账号</h2><button data-close="accounts-dialog" class="close" aria-label="关闭账号列表">×</button></div>
+<div id="account-list"></div>
+<div class="dialog-actions"><button id="add-account" class="primary">＋ 添加账号</button></div>
+</dialog>
+<dialog id="account-dialog"><form id="account-form">
+<div class="dialog-heading"><h2 id="account-title">添加账号</h2><button type="button" data-close="account-dialog" class="close" aria-label="关闭账号配置">×</button></div>
+<div class="form-grid"><label>账号名称<input name="name" required></label><label>账号 ID<input name="id" required></label></div>
+<label>账号 Profile<input name="profile" required placeholder="corpId:userId"></label>
+<p class="muted">修改后应用于引用此账号的聊天。</p>
+<p id="account-error" class="form-error" role="alert" hidden></p>
+<div class="dialog-actions"><button type="button" data-close="account-dialog">取消</button><button type="submit" class="primary">保存账号</button></div>
+</form></dialog>
+<dialog id="event-rules-dialog"><form id="event-rules-form">
+<div class="dialog-heading"><h2 id="event-rules-title">编辑处理规则</h2><button type="button" data-close="event-rules-dialog" class="close" aria-label="关闭规则配置">×</button></div>
+<p class="muted">每行一条规则。</p>
+<div id="event-rule-sections"></div>
+<div class="card-actions"><button type="button" id="add-event-rule-section" class="quiet">＋ 添加规则组</button><button type="button" id="restore-event-rules" class="quiet">恢复默认</button></div>
+<p id="event-rules-error" class="form-error" role="alert" hidden></p>
+<div class="dialog-actions"><button type="button" data-close="event-rules-dialog">取消</button><button type="submit" class="primary">保存处理规则</button></div>
+</form></dialog>
+
+<dialog id="delete-dialog"><div class="dialog-heading"><h2>确认删除</h2><button class="close" data-close="delete-dialog" aria-label="关闭删除确认">×</button></div><p id="delete-message"></p><p class="form-error" id="delete-error" role="alert" hidden></p><div class="dialog-actions"><button data-close="delete-dialog">取消</button><button id="confirm-delete" class="danger">删除配置</button></div></dialog>
+<datalist id="codex-models"></datalist>
+<template id="session-settings-template">
+<div class="form-grid"><label>模型<input data-session-field name="model" list="codex-models" placeholder="使用 Codex 默认模型"></label><label>推理强度<select data-session-field name="effort"><option value="">默认</option></select></label></div>
+<div class="form-grid"><label>模型提供方<input data-session-field name="modelProvider" placeholder="使用 Codex 默认提供方"></label><label>服务模式<select data-session-field name="serviceTier"><option value="">默认</option></select></label></div>
+<div data-role="context"></div>
+<label><span data-role="instruction-label">Agent 指令</span><textarea data-session-field name="developerInstructions" rows="5"></textarea></label>
+<div data-role="event-convention"></div>
+<details class="instruction-preview" data-role="instruction-preview">
+<summary>查看完整指令与运行身份</summary>
+<div class="advanced-heading"><span data-role="instruction-preview-state" role="status"></span><button type="button" class="quiet" data-role="refresh-instructions">刷新预览</button></div>
+<div data-role="instruction-preview-content" hidden>
+<h3>基础指令 <code>baseInstructions</code></h3><pre data-role="preview-base"></pre>
+<h3>会话指令 <code>developerInstructions</code></h3><pre data-role="preview-developer"></pre>
+<h3>运行身份 <code>已并入 developerInstructions</code></h3><pre data-role="preview-identity"></pre>
+</div>
+</details>
+<label>可用工具</label><div data-role="available-tools" class="agent-available-tools"></div>
+<div class="form-grid"><label>沙箱权限<select data-session-field name="sandbox"><option value="read-only">只读</option><option value="workspace-write">工作目录可写</option><option value="danger-full-access">完全访问</option></select></label><label>何时审批<select data-session-field name="approvalPolicy"><option value="on-request">按需请求审批</option><option value="untrusted">不可信操作需审批</option><option value="never">不请求审批，受限操作直接失败</option></select></label></div>
+<div class="form-grid"><label>由谁审批<select data-session-field name="approvalsReviewer"><option value="user">由我在页面确认</option><option value="auto_review">帮我批准（自动审查）</option></select></label><label>单次处理超时（秒）<input data-session-field name="timeoutSeconds" type="number" min="30" max="86400" required></label></div>
+<details class="instruction-preview"><summary>配置生效与固定运行规则</summary><div data-role="runtime-rules"></div><button type="button" class="quiet" data-runtime>查看已创建会话的运行配置</button></details>
+<details class="secretary-advanced"><summary>高级配置</summary>
+<div class="advanced-body">
+<details data-role="base-instructions-panel" class="advanced-item"><summary class="advanced-title">基础指令</summary><textarea data-session-field name="baseInstructions" aria-label="基础指令" rows="4" placeholder="留空使用 Codex 基础指令"></textarea></details>
+<div class="advanced-item">
+<div class="advanced-heading"><h3 class="advanced-title">可选参数</h3><button type="button" data-role="add-codex-setting" class="quiet">＋ 添加参数</button></div>
+<div data-role="codex-settings"></div>
+</div>
+<div class="advanced-item">
+<label class="advanced-title">输出格式</label><select data-role="output-format" aria-label="输出格式"><option value="text">普通文本</option><option value="fields">结构化输出</option></select>
+<div data-role="output-fields-panel" hidden><div data-role="output-fields"></div><button type="button" data-role="add-output-field" class="quiet">＋ 添加字段</button></div>
+<details data-role="output-custom-panel" hidden><summary>查看已有自定义结构</summary><pre data-role="output-custom-schema"></pre></details>
+</div>
+</div>
+</details>
+</template>
+<template id="secretary-context-template"><label>工作目录<input name="cwd" required></label></template>
+<template id="secretary-event-template"><details class="event-schema"><summary>事件约定</summary><label>事件结构与处理约定<textarea name="eventInstructions" rows="9"></textarea></label></details></template>
+<template id="agent-context-template"><div class="advanced-heading"><h3>项目映射 <span class="optional">可选</span></h3><button type="button" id="add-agent-project" class="quiet">＋ 添加项目</button></div>
+<div id="agent-projects"></div>
+<p class="instruction-preview-note">未匹配项目时，使用独立任务目录。</p>
+</template>
+<dialog id="panel" aria-labelledby="panel-title"><div class="dialog-heading"><h2 id="panel-title"></h2><button class="close" aria-label="关闭" data-close="panel">×</button></div><div id="panel-body"></div><div class="form-error" role="alert" id="panel-error"></div></dialog>
+<dialog id="wizard" aria-labelledby="wizard-title"></dialog>
+<div id="toast" role="status" hidden></div><script src="/connectors.js"></script><script src="/app.js"></script><script src="/runtime.js"></script><script src="/session-settings.js"></script><script src="/reports.js"></script><script src="/secretary.js"></script><script src="/tools.js"></script>
+<script src="/workspace.js"></script><script src="/business.js"></script><script src="/activity.js"></script>
+<script src="/setup.js"></script><script src="/inbox.js"></script></body></html>

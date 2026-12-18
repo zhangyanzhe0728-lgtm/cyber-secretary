@@ -1,0 +1,32 @@
+# 秘书能帮你做什么
+
+可以直接问问题、整理文字，也可以用一句话描述想交给秘书的日常任务。秘书会问清关键条件，用样本试配，等你确认后再启用。
+
+## 从简单的事开始
+
+- “每周五下午四点半提醒我写周报，只发站内信。”
+- “帮我建一个会议纪要入口。我每次提交纪要后，把待办、负责人和截止日期发到站内信。”
+- “钉钉项目群有人 @我 时，把需要我处理的事发到站内信，不要在群里回复。”需要接入钉钉。
+- “GitLab 流水线失败时，发给我项目名和链接。成功时不用提醒。”需要接入对应项目。
+
+已有任务也可以直接说“把周报提醒改到五点”或“暂停周报提醒”。示例只表示支持这种配置，当前可用范围以本机接入、授权和订阅状态为准。
+
+## 需要时再接入
+
+- [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) 用于秘书会话。周报提醒和会议待办无需额外接入。
+- [钉钉 CLI](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71) 用于接收消息。按 [扩展手册](EXTENDING.md) 安装，本人登录后在「事件源」选定群聊。
+- [GitLab 访问令牌](https://docs.gitlab.com/user/profile/personal_access_tokens/) 用于内置 GitLab 事件源。按项目授予必要的读取权限，无需另装 CLI。
+- [Context7 MCP](https://context7.com/docs/installation) 可查公开开发文档。服务地址为 `https://mcp.context7.com/mcp`。例如“建一个文档查询入口，我提交库名和问题时，帮我找一个最小用法示例”。
+
+密钥只在本机受信任的终端或应用里设置。查询公共服务时请勿提交私有代码或内部文档。
+
+### Context7 接入示例
+
+例如 [Context7](https://context7.com/docs/installation) 可查询公开开发文档。启动工作台前，在项目目录的同一个终端设置地址。本次设置只对该终端和它启动的进程生效。
+
+| 终端 | 设置地址 | 随后启动 |
+| --- | --- | --- |
+| Windows PowerShell | `$env:DOCS_MCP_URL='https://mcp.context7.com/mcp'` | `.\start.cmd` |
+| Mac 终端 | `export DOCS_MCP_URL='https://mcp.context7.com/mcp'` | `bash ./start.command` |
+
+在「工具与授权 → 添加工具 → 外部 MCP」填写服务标识 `Docs`、服务地址环境变量 `DOCS_MCP_URL`。点击「验证连接并发现工具」，按需选 `resolve-library-id` 和 `query-docs`。如使用密钥，另设令牌环境变量。请勿向公共服务提交内部代码、私人文档或凭据。

@@ -1,0 +1,255 @@
+"""单机单主人收件箱。站内信与秘书会话、路由日志的生命周期相互独立。"""
+import base64
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+import sqlite3
+from uuid import uuid4
+
+
+def stamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def uid():
+    return uuid4().hex
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def digest(value):
+    return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+def field(value, limit=200, *, optional=False):
+    if not isinstance(value, str) or len(value) > limit or (not optional and not value.strip()):
+        raise ValueError(f'请检查文字内容，最长 {limit} 字')
+    return value.strip()
+
+
+def image_bytes(value):
+    if not value:
+        return
+    from PIL import Image
+    try:
+        if not isinstance(value, str) or len(value) > 940000:
+            raise ValueError()
+        data = base64.b64decode(value, validate=True)
+        if len(data) > 680 * 1024:
+            raise ValueError()
+        with Image.open(io.BytesIO(data), formats=['PNG', 'JPEG']) as im:
+            if max(im.size) > 3000 or getattr(im, 'n_frames', 1) != 1:
+                raise ValueError()
+            im.verify()
+        with Image.open(io.BytesIO(data), formats=['PNG', 'JPEG']) as im:
+            im.load()
+            return 'image/' + im.format.lower(), data
+    except (ValueError, OSError, Image.DecompressionBombError, SyntaxError):
+        raise ValueError('请上传单张完整 PNG 或 JPEG，最长边 3000 像素，最大 680 KB') from None
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS letters(
+ id TEXT PRIMARY KEY, origin TEXT NOT NULL, subscription TEXT NOT NULL, source TEXT NOT NULL, related TEXT,
+ kind TEXT, title TEXT, body TEXT, purpose TEXT, case_key TEXT, choices TEXT, expires TEXT,
+ created TEXT, updated TEXT, unread INTEGER, state TEXT, UNIQUE(subscription, purpose, case_key));
+CREATE TABLE IF NOT EXISTS cards(letter TEXT PRIMARY KEY, content TEXT);
+CREATE TABLE IF NOT EXISTS sends(
+ subscription TEXT, request TEXT, signature TEXT, letter TEXT, PRIMARY KEY(subscription, request));
+CREATE TABLE IF NOT EXISTS posts(
+ id TEXT PRIMARY KEY, letter TEXT, created TEXT, body TEXT, response TEXT, state TEXT);
+CREATE INDEX IF NOT EXISTS by_letter ON posts(letter);
+CREATE TABLE IF NOT EXISTS responses(
+ id TEXT PRIMARY KEY, letter TEXT, created TEXT, request TEXT UNIQUE, signature TEXT,
+ action TEXT, text TEXT, choice TEXT, attachment TEXT, draft TEXT, confirmation TEXT, edits TEXT);
+CREATE INDEX IF NOT EXISTS replies ON responses(letter);
+CREATE TABLE IF NOT EXISTS outbox(
+ id TEXT PRIMARY KEY, response TEXT, revision INTEGER, created TEXT, state TEXT, request TEXT UNIQUE);
+CREATE INDEX IF NOT EXISTS attempts ON outbox(response);
+CREATE TABLE IF NOT EXISTS images(id TEXT PRIMARY KEY, mime TEXT, bytes BLOB, created TEXT);
+CREATE TABLE IF NOT EXISTS drafts(
+ id TEXT PRIMARY KEY, letter TEXT, response TEXT UNIQUE, attachment TEXT, tool TEXT,
+ title TEXT, label TEXT, fields TEXT, vals TEXT, state TEXT, created TEXT, result TEXT);
+CREATE INDEX IF NOT EXISTS versions ON drafts(letter);
+CREATE TABLE IF NOT EXISTS preferences(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+"""
+
+
+def one(db, sql, *params):
+    row = db.execute(sql, params).fetchone()
+    if not row:
+        raise ValueError('未找到对应信件或记录，请刷新后重试')
+    return row
+
+
+def letter(db, ident):
+    return one(db, 'SELECT * FROM letters WHERE id=?', field(ident))
+
+
+def latest(db, message):
+    return one(db, 'SELECT * FROM responses WHERE letter=? ORDER BY rowid DESC LIMIT 1', message)
+
+
+def post(db, message, response, body, state):
+    now = stamp()
+    db.execute('INSERT INTO posts VALUES (?,?,?,?,?,?)', (uid(), message, now, body, response, state))
+    db.execute('UPDATE letters SET updated=?,unread=1,state=? WHERE id=?', (now, state, message))
+    return now
+
+
+def summary(row):
+    return dict(id=row['id'], originEventId=row['origin'], originSubscriptionId=row['subscription'],
+                source=row['source'], relatedEventIds=json.loads(row['related']), kind=row['kind'],
+                preview=row['body'].splitlines()[0][:100],
+                title=row['title'], purpose=row['purpose'], caseKey=row['case_key'], expiresAt=row['expires'],
+                expired=bool(row['expires'] and row['expires'] <= stamp()), created=row['created'],
+                updated=row['updated'], unread=bool(row['unread']), state=row['state'])
+
+
+class Storage:
+    def __init__(self, config):
+        self.config = config
+        self.notifications = None
+        self.path = config.path.with_suffix('.mail.sqlite3')
+        with self.db() as db:
+            db.executescript(SCHEMA)
+        self.purge()
+
+    def notify(self, ident, updated):
+        """仅在新内容提交成功后调用。重试、已读、回执和历史信件不补发。"""
+        if self.notifications:
+            self.notifications.enqueue(ident, updated)
+
+    @contextmanager
+    def db(self, write=False):
+        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA secure_delete=ON')
+            if write:
+                db.execute('BEGIN IMMEDIATE')
+            yield db
+
+    def purge(self):
+        with self.db(True) as db:
+            db.execute("DELETE FROM images WHERE unixepoch(created) <= unixepoch()-7*86400")
+
+    def links(self, event_id):
+        with self.db() as db:
+            rows = db.execute("""SELECT id,title FROM letters WHERE origin=? OR EXISTS
+                (SELECT 1 FROM json_each(letters.related) WHERE value=?) OR id IN
+                (SELECT r.letter FROM responses r JOIN outbox o ON o.response=r.id WHERE o.id=?)""",
+                (event_id,event_id,event_id))
+            return [dict(row) for row in rows]
+
+    def attachment(self, db, ident):
+        row = db.execute("""SELECT * FROM images WHERE id=? AND
+                           unixepoch(created)>unixepoch()-7*86400""", (ident,)).fetchone()
+        if not row:
+            raise ValueError('附件已清理或过期，请重新上传')
+        return dict(mime=row['mime'], image=base64.b64encode(row['bytes']).decode('ascii'))
+
+    def previous(self, subscription, key, signature):
+        with self.db() as db:
+            r = db.execute('SELECT * FROM sends WHERE subscription=? AND request=?', (subscription,key)).fetchone()
+            if r:
+                if r['signature'] != signature:
+                    raise ValueError('同一 requestKey 不可更换内容')
+                return dict(messageId=r['letter'], status='existing')
+
+    def send(self, subscription, origin, source, args, signature=None, *, update_notice=False):
+        kind = args.get('kind')
+        if kind not in ('notice', 'action'):
+            raise ValueError('来信类型需要为 notice 或 action')
+        choices = args.get('choices', [])
+        if not isinstance(choices, list) or len(choices)>6 or (choices and kind != 'action'):
+            raise ValueError('待办最多提供 6 个选项')
+        choices = [field(c, 30) for c in choices]
+        if len(set(choices)) != len(choices):
+            raise ValueError('快捷选项重复')
+        deadline = args.get('expiresAt')
+        if deadline:
+            expiry = datetime.fromisoformat(field(deadline, 60))
+            if not expiry.tzinfo or kind != 'action':
+                raise ValueError('截止时间仅用于待办，须包含时区')
+            deadline = expiry.astimezone(timezone.utc).isoformat()
+        title, body = field(args.get('title'), 120), field(args.get('body'), 16000)
+        purpose, case = field(args.get('purpose'), 80), field(args.get('caseKey'), 500)
+        key, signature = field(args.get('requestKey'), 500), signature or digest(args)
+        with self.db(True) as db:
+            existing = db.execute('SELECT * FROM sends WHERE subscription=? AND request=?',
+                                  (subscription, key)).fetchone()
+            if existing:
+                if existing['signature'] != signature:
+                    raise ValueError('同一 requestKey 不可更换内容')
+                return dict(messageId=existing['letter'], status='existing')
+            old = db.execute('SELECT id,kind,origin,related FROM letters WHERE subscription=? AND purpose=? AND case_key=?',
+                             (subscription, purpose, case)).fetchone()
+            now, ident = stamp(), uid()
+            status = 'existing' if old else 'sent'
+            if old:
+                ident = old['id']
+                if update_notice:
+                    if old['kind'] != 'notice' or kind != 'notice':
+                        raise ValueError('仅可更新同一事项的通知')
+                    related = json.loads(old['related'])
+                    if origin != old['origin'] and origin not in related:
+                        # 保留原文和主人的知悉状态，更新标题与预览。每个更新事件最多追加一次。
+                        db.execute("""UPDATE letters SET title=?,body=?||body,updated=?,unread=1,
+                                      related=? WHERE id=?""", (title, body + '\n\n【此前提醒】\n', now,
+                                                               encode([*related, origin]), ident))
+                        status = 'updated'
+            else:
+                if deadline and deadline <= now:
+                    raise ValueError('行动时段已结束，不能创建过期待办')
+                db.execute('INSERT INTO letters VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                           (ident, origin, subscription, source, encode(args.get('relatedEventIds', [])),
+                            kind, title, body, purpose, case, encode(choices), deadline or '',
+                            now, now, 1, 'pending'))
+                if args.get('card'):
+                    db.execute('INSERT INTO cards VALUES (?,?)', (ident, encode(args['card'])))
+            db.execute('INSERT INTO sends VALUES (?,?,?,?)', (subscription, key, signature, ident))
+        if status != 'existing':
+            self.notify(ident, now)
+        return dict(messageId=ident, status=status)
+
+    def listing(self, counts=False):
+        with self.db() as db:
+            row = db.execute("""SELECT count(*) AS total,coalesce(sum(unread),0) AS unread,
+                count(*) FILTER (WHERE state!='done' AND (state!='pending' OR expires='' OR expires>?))
+                AS pending,max(updated) AS changed FROM letters""", (stamp(),)).fetchone()
+            result = dict(row)
+            if not counts:
+                result['items'] = [summary(r) for r in db.execute("""SELECT * FROM letters
+                    ORDER BY state='done',CASE WHEN state IN ('pending','attention','draft')
+                    AND expires>? THEN expires ELSE 'z' END,updated DESC""", (stamp(),))]
+            return result
+
+    def detail(self, ident, mark=False, acknowledge=False):
+        with self.db(mark or acknowledge) as db:
+            info = letter(db, ident)
+            if acknowledge:
+                if info['kind'] != 'notice':
+                    raise ValueError('待办需要提交回执')
+                db.execute("UPDATE letters SET unread=0,state='done' WHERE id=?", (ident,))
+            elif mark:
+                db.execute('UPDATE letters SET unread=0 WHERE id=?', (ident,))
+            item = summary(letter(db, ident))
+            card = db.execute('SELECT content FROM cards WHERE letter=?',(ident,)).fetchone()
+            item.update(body=info['body'], choices=json.loads(info['choices']), card=json.loads(card[0]) if card else None)
+            item['posts'] = [dict(r) for r in db.execute(
+                'SELECT id,created,body,response,state FROM posts WHERE letter=? ORDER BY rowid', (ident,))]
+            item['replies'] = [dict(r) for r in db.execute("""SELECT r.id,r.created,r.text,r.choice,r.action,
+                r.attachment,r.draft, i.id IS NOT NULL AS available, o.id AS eventId, o.state AS delivery,
+                (SELECT count(*) FROM outbox WHERE response=r.id) AS attempts FROM responses r LEFT JOIN images i
+                ON i.id=r.attachment AND unixepoch(i.created)>unixepoch()-7*86400
+                JOIN outbox o ON o.rowid=(SELECT max(rowid) FROM outbox WHERE response=r.id)
+                WHERE r.letter=? ORDER BY r.rowid""", (ident,))]
+            drafts = db.execute('SELECT * FROM drafts WHERE letter=? ORDER BY rowid', (ident,))
+            item['drafts'] = [dict(id=r['id'], title=r['title'], state=r['state'], label=r['label'],
+                                   created=r['created'], fields=json.loads(r['fields']), values=json.loads(r['vals']),
+                                   responseId=r['response']) for r in drafts]
+            return item

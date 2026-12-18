@@ -1,0 +1,117 @@
+{
+  "sources": [
+    {
+      "id": "notes",
+      "name": "会议纪要核对",
+      "kind": "manual",
+      "config": {}
+    }
+  ],
+  "local": [
+    "send_inbox_message"
+  ],
+  "subscriptions": [
+    {
+      "id": "notes-check",
+      "name": "发送纪要待办",
+      "match": {
+        "sourceId": "notes",
+        "type": "manual.request"
+      },
+      "delivery": "internal",
+      "tools": [
+        "send_inbox_message"
+      ],
+      "rules": [
+        {
+          "title": "处理与结束条件",
+          "rules": [
+            "只整理 data.text 明确给出的决定、负责人和期限。未知项写“待补充”，原文没有会议内容时在秘书会话中说明并结束。",
+            "调用 send_inbox_message 发一封待办。kind=action，purpose=minutes，caseKey 和 requestKey 均用本次事件顶层 id，title=请核对会议纪要，body 写整理结果，choices 填 [\"无误\",\"需修改\"]。只发站内信。",
+            "核对工具返回的 messageId 和状态。待主人回复再处理，结果不明先查原信，不改键重发。"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "notes-feedback",
+      "name": "处理纪要回执",
+      "match": {
+        "sourceId": "inbox",
+        "type": "inbox.responded",
+        "data.originSubscriptionId": "notes-check",
+        "data.purpose": "minutes",
+        "data.action": "reply"
+      },
+      "delivery": "internal",
+      "tools": [
+        "send_inbox_message"
+      ],
+      "rules": [
+        {
+          "title": "处理与结束条件",
+          "rules": [
+            "只处理本封纪要回执。仅选择“无误”且无矛盾信息时，用 send_inbox_message 在原信追加核对完成，state=done。其余情况列出收到的更正或需要补充的内容，state=attention，等待本人再次反馈。",
+            "只传 body、state 和 requestKey，requestKey 取 data.responseId。核对原信更新结果。附件只有引用，不能声称看过内容。不得另发信或对外发送。"
+          ]
+        }
+      ]
+    }
+  ],
+  "samples": [
+    {
+      "event": {
+        "sourceId": "notes",
+        "type": "manual.request",
+        "data": {
+          "text": "周会决定周五演示，负责人小林。"
+        }
+      },
+      "hits": [
+        "notes-check"
+      ]
+    },
+    {
+      "event": {
+        "sourceId": "other",
+        "type": "manual.request",
+        "data": {
+          "text": "周会决定周五演示，负责人小林。"
+        }
+      },
+      "hits": []
+    },
+    {
+      "event": {
+        "sourceId": "inbox",
+        "type": "inbox.responded",
+        "data": {
+          "originSubscriptionId": "notes-check",
+          "purpose": "minutes",
+          "action": "reply",
+          "choice": "无误",
+          "text": "",
+          "responseId": "example-a"
+        }
+      },
+      "hits": [
+        "notes-feedback"
+      ]
+    },
+    {
+      "event": {
+        "sourceId": "inbox",
+        "type": "inbox.responded",
+        "data": {
+          "originSubscriptionId": "other",
+          "purpose": "minutes",
+          "action": "reply",
+          "choice": "无误",
+          "text": "",
+          "responseId": "example-b"
+        }
+      },
+      "hits": []
+    }
+  ]
+}
