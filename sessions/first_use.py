@@ -12,6 +12,8 @@ from vendor import codex as distribution
 
 READY = ('chatgpt', 'apiKey', 'provider')
 LOGIN_SECONDS = 300
+NEXT_ACTION = {'missing':'install', 'installFailed':'install', 'login':'login',
+               'timeout':'login', 'loginFailed':'login'}
 
 
 def account_mode(result, provider):
@@ -42,7 +44,12 @@ def verify_mode(mode, expected):
     if mode not in READY:
         raise ValueError('请先登录 Codex，再确认发送')
     if mode != expected:
-        raise ValueError('Codex 连接方式已变化，未向模型发送。请核对连接方式后重新发送。')
+        raise ValueError('Codex 连接方式已变化，未向模型发送。请核对新方式后作为新消息发送。重试原消息只使用原方式。')
+
+
+def needs_confirmation(thread_id, statuses, review):
+    waiting = any(status in statuses for status in ('pending', 'running', 'uncertain'))
+    return bool(review or not thread_id and not waiting)
 
 
 class CancellationUnknown(Exception):
@@ -56,6 +63,7 @@ class FirstUse:
         self.connection = threading.Lock()
         self.lock = threading.Lock()
         self.worker = None
+        self.offered = self.deferred = None
         self.cancel = threading.Event()
         self.reopen = threading.Event()
         self.results = None
@@ -111,20 +119,26 @@ class FirstUse:
                     self.state['phase'] = 'cancelling'
                 elif action == 'reopen' and phase == 'authorizing':
                     self.reopen.set()
+                elif action == self.offered:
+                    # 另一页正在自动检测。保留原页面的一次点击，检测结果仍然适用才执行。
+                    self.deferred = action
                 return self.state.copy()
             if action in ('cancel', 'reopen'):
                 return self.state.copy()
-            if (action == 'install' and phase not in ('missing', 'installFailed')
-                    or action == 'login' and phase not in ('login', 'timeout', 'loginFailed')):
+            if action != 'check' and action != NEXT_ACTION.get(phase):
                 raise ValueError('请先重新检测 Codex')
-            self.cancel.clear()
-            self.reopen.clear()
-            # 两页先后检测出相同的空闲状态时，另一页之前拿到的按钮依旧有效。
-            attempt = self.state['attempt'] if action == 'check' else ''
-            self.state = {'phase': 'checking', 'attempt': attempt or secrets.token_hex(12)}
-            self.worker = threading.Thread(target=self._run, args=(action,), daemon=True)
-            self.worker.start()
+            self._start(action)
             return self.state.copy()
+
+    def _start(self, action):
+        self.cancel.clear()
+        self.reopen.clear()
+        self.deferred = None
+        self.offered = NEXT_ACTION.get(self.state['phase']) if action == 'check' else None
+        attempt = self.state['attempt'] if action == 'check' else ''
+        self.state = {'phase': 'checking', 'attempt': attempt or secrets.token_hex(12)}
+        self.worker = threading.Thread(target=self._run, args=(action,), daemon=True)
+        self.worker.start()
 
     def _update(self, **changes):
         with self.lock:
@@ -163,10 +177,12 @@ class FirstUse:
             phase = failure
         finally:
             with self.lock:
-                if self.cancel.is_set() and phase != 'cancelUnknown':
+                if self.cancel.is_set() and phase not in (*READY, 'cancelUnknown'):
                     phase = 'cancelled'
                 self.state = {'phase': phase, 'attempt': self.state['attempt']}
                 self.worker = None
+                if self.deferred and NEXT_ACTION.get(phase) == self.deferred and not self.client.stopping.is_set():
+                    self._start(self.deferred)
 
     def completed(self, process, params):
         with self.lock:

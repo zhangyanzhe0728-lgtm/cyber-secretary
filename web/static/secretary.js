@@ -54,7 +54,8 @@ function conversationRecord(job){
     data.reactionName||data.reactionText,'回应 '+(data.sender?.name||data.sender?.id||'原消息'),
     data.reply?('发送后 '+Math.round(data.reply.elapsedSeconds)+' 秒'):''].filter(Boolean).join(' · '):'';
   const incoming=reaction||text||[eventType(event.type)?.name||event.type,data.title||data.schedule,data.slot||data.url,data.state].filter(Boolean).join(' · ');
-  const actions=['failed','uncertain'].includes(job.status)?'<div class="card-actions">'+(job.status==='failed'?'<button data-secretary-job="'+esc(job.id)+'" data-job-action="retry">重试</button>':'')+'<button data-secretary-job="'+esc(job.id)+'" data-job-action="skip">已确认，跳过</button></div>':'';
+  const redraft=direct&&job.status==='failed'?'<button data-owner-draft="'+esc(job.sequence)+'">填回输入框</button>':'';
+  const actions=['failed','uncertain'].includes(job.status)?'<div class="card-actions">'+redraft+(job.status==='failed'?'<button data-secretary-job="'+esc(job.id)+'" data-job-action="retry">重试</button>':'')+'<button data-secretary-job="'+esc(job.id)+'" data-job-action="skip">已确认，跳过</button></div>':'';
   const internal=['agent.task.updated','agent.report'].includes(event.type);
   const agentName=config.agentTools?.find(tool=>tool.name===data.tool)?.displayName||data.tool||'Agent';
   const input=direct?
@@ -504,6 +505,16 @@ $('#secretary-jobs').addEventListener('click',event=>{
       await navigator.clipboard.writeText(typeof result==='string'?result:JSON.stringify(result));
       toast('已复制完整原文');
     });
+    return;
+  }
+  const draft=event.target.closest('[data-owner-draft]');
+  if(draft){
+    const job=secretaryMessages.get(Number(draft.dataset.ownerDraft));
+    if(sendingOwner||job?.status!=='failed'||job.event.type!=='owner.message')return;
+    if(ownerText.value.trim()&&!confirm('要用这条消息替换当前草稿吗？'))return;
+    ownerText.value=job.event.data.text;
+    ownerText.dispatchEvent(new Event('input'));
+    ownerText.focus();
     return;
   }
   const button=event.target.closest('[data-secretary-job]');if(!button)return;

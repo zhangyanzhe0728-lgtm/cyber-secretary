@@ -125,13 +125,20 @@ class Packages(unittest.TestCase):
             self.assertEqual((backup/'NOTICE').read_bytes(),b'old')
 
     def test_unlaunchable_path_falls_back_to_local_copy(self):
-        with patch.object(codex,'_codex_executable',return_value='broken'), \
-                patch.object(distribution,'installed',side_effect=['local',None]), \
-                patch('sessions.codex.subprocess.Popen',side_effect=[OSError(), 'started', OSError()]) as start:
-            self.assertEqual(codex._launch(),'started')
-            self.assertEqual([c.args[0][0] for c in start.call_args_list],['broken','local'])
-            with self.assertRaises(distribution.MissingCLI):
-                codex._launch()
+        for broken in (OSError(), Mock()):
+            native=codex.CodexConnection(Mock())
+            native.read, native.send, native.rpc=Mock(), Mock(), Mock()
+            if not isinstance(broken, OSError):
+                broken.poll.return_value=127
+                native.rpc.side_effect=[RuntimeError('exited'),{}]
+            with patch.object(codex,'_codex_executable',return_value='broken'), \
+                    patch.object(distribution,'installed',side_effect=['local',None]), \
+                    patch('sessions.codex.subprocess.Popen',side_effect=[broken,Mock(),OSError()]) as start:
+                native.connect()
+                self.assertEqual([c.args[0][0] for c in start.call_args_list],['broken','local'])
+                native.disconnect()
+                with self.assertRaises(distribution.MissingCLI):
+                    native.connect()
 
     @unittest.skipUnless(os.name=='nt','Windows 文件布局')
     def test_windows_native_install_and_npm_shim(self):
@@ -341,6 +348,49 @@ class Access(unittest.TestCase):
         self.act('cancel')
         self.wait('cancelled')
 
+    def test_click_during_another_tabs_check_runs_once_if_still_applicable(self):
+        for action, phase in [('install','missing'),('login','login')]:
+            checking, release = threading.Event(), threading.Event()
+            missing = action == 'install'
+            def connect(timeout):
+                if checking.is_set() and not release.is_set():
+                    raise AssertionError('concurrent launch')
+                if blocking:
+                    checking.set()
+                    release.wait(2)
+                if missing and not self.install.called:
+                    raise distribution.MissingCLI()
+            self.native.connect.side_effect=connect
+            self.browser.reset_mock()
+            self.install.reset_mock()
+            blocking=False
+            self.act('check')
+            attempt=self.wait(phase)['attempt']
+            blocking=True
+            self.act('check')
+            self.assertTrue(checking.wait(2))
+            self.act(action,attempt)
+            self.act(action,attempt)
+            release.set()
+            self.wait('authorizing')
+            self.browser.assert_called_once()
+            self.assertEqual(self.install.call_count, int(missing))
+            self.act('cancel')
+            self.wait('cancelled')
+
+    def test_login_completed_while_cancelling_keeps_verified_account(self):
+        self.act('check')
+        self.wait('login')
+        self.act('login')
+        self.wait('authorizing')
+        def rpc(method,params,timeout):
+            self.client.cancel.set()
+            return self.rpc(method,params,timeout)
+        self.native.rpc.side_effect=rpc
+        self.account={'type':'chatgpt'}
+        self.notify()
+        self.wait('chatgpt')
+
     def test_cancel_without_native_receipt_is_not_reported_as_canceled(self):
         for failure in (TimeoutError(), {'status':'notFound'}):
             def rpc(method, params, timeout):
@@ -360,6 +410,62 @@ class Access(unittest.TestCase):
 
 
 class FirstSend(WorkspaceCase):
+    @patch('sessions.codex.codex_command')
+    def test_every_owner_message_before_initial_turn_keeps_the_confirmed_mode(self, command):
+        first=self.owner()
+        for priority, key in [(False,'normal-02'),(True,'priority-03')]:
+            self.owner(enable=False,revision=2,requestKey=key,priority=priority)
+        restarted=codex.CodexSession(self.store,self.directory)
+        with restarted.db() as db:
+            next_job=codex.turn_control.next_job(db)
+            jobs=db.execute('SELECT * FROM jobs').fetchall()
+        self.assertTrue(json.loads(next_job['event'])['data']['priority'])
+        self.assertEqual(len(jobs),3)
+        self.assertEqual(first['id'],jobs[0]['id'])
+        self.assertFalse(restarted.snapshot()['reviewConnection'])
+        with patch.object(restarted,'prepare_thread'),patch.object(restarted,'rpc') as rpc:
+            rpc.return_value={'account':{'type':'apiKey'}}
+            for job in jobs:
+                self.assertEqual(restarted.meta('connection:'+job['id']),'chatgpt')
+                with self.assertRaisesRegex(ValueError,'连接方式已变化'):
+                    restarted.process_job(job,restarted.settings())
+            self.assertEqual([c.args[0] for c in rpc.call_args_list],['account/read']*3)
+        self.assertTrue(restarted.snapshot()['reviewConnection'])
+
+    @patch('sessions.codex.codex_command')
+    def test_rejected_delivery_cannot_overwrite_a_prior_confirmation(self, command):
+        with patch.object(self.session,'enqueue',side_effect=OSError('write failed')),self.assertRaises(OSError):
+            self.owner(text='原文')
+        self.account.return_value='apiKey'
+        for text in ('另一段文字','原文'):
+            with self.assertRaisesRegex(ValueError,'不能更换'):
+                self.owner(text=text,revision=2,enable=False,connection='apiKey')
+        self.store.journal.recover(self.session.enqueue)
+        job,=self.session.history()['items']
+        self.assertEqual(job['event']['data'],{'text':'原文'})
+        self.assertEqual(self.session.meta('connection:'+job['id']),'chatgpt')
+
+    @patch('sessions.codex.codex_command')
+    def test_failed_or_skipped_first_job_without_thread_restores_prompt(self, command):
+        self.owner()
+        for status in ('failed','skipped'):
+            with self.session.db() as db:
+                db.execute('UPDATE jobs SET status=?',(status,))
+            self.assertTrue(self.session.snapshot()['reviewConnection'])
+            with self.assertRaisesRegex(ValueError,'确认 Codex'):
+                self.owner(enable=False,revision=2,requestKey='another-tab')
+
+    def test_existing_process_with_old_account_reloads_once_between_turns(self):
+        self.session.thread_id='original'
+        self.session.process=previous=Mock()
+        settings=self.session.settings()
+        with patch.object(self.session,'rpc',side_effect=[{'account':{'type':'chatgpt'}},
+                         {'account':{'type':'apiKey'}}]),patch.object(self.session,'prepare_thread') as prepare:
+            self.session._check_job_connection(settings,'apiKey',previous)
+        previous.stdin.close.assert_called_once()
+        prepare.assert_called_once_with(settings)
+        self.assertEqual(self.session.thread_id,'original')
+
     def test_probe_and_working_session_do_not_share_native_state(self):
         controller=self.session.first_use
         self.assertIsNot(controller.client,self.session)

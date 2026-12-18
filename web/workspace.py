@@ -16,7 +16,7 @@ from sessions.dispatch import dispatch, mask
 from integrations.dingtalk_images import verified_download
 from configuration import ConfigurationConflict, validate_config, assess_sample, missing_tools
 from sessions import codex, turn_control
-from sessions.first_use import READY
+from sessions.first_use import READY, needs_confirmation
 
 
 def records(directory, data):
@@ -226,9 +226,15 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
                 raise ValueError('消息已作为本轮引导提交，不能再次入队')
         doc = config.read()
         with journal.db() as db:
-            prior = db.execute('SELECT state FROM inbox WHERE id=?', (event.id,)).fetchone()
+            prior = db.execute('SELECT state,payload FROM inbox WHERE id=?', (event.id,)).fetchone()
         # 响应丢失后即使已建会或用户已停用，也只返回原凭据，绝不重新启用。
         if not prior or prior['state'] in ('pending', 'failed'):
+            if prior:
+                if json.loads(prior['payload'])['data'] != event.data:
+                    raise ValueError('同一事件标识不能更换目标或提交内容')
+                original = secretary.meta('connection:' + event.id)
+                if original and original != data.get('connection', original):
+                    raise ValueError('重试原消息不能更换连接方式，请先核对原消息')
             if data['revision'] != doc['revision']:
                 raise ConfigurationConflict('配置已更新，请保留草稿并重新加载页面核对')
             if (secretary.rebuild_state['state'] in ('pending', 'running')
@@ -250,7 +256,8 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
                 if waiting or has_active_automations(doc):
                     raise ValueError('还有已启用的订阅或积压任务，请先在秘书配置中核对并启用秘书')
             if not checked:
-                confirm = not settings['enabled'] or (not secretary.thread_id and not waiting) or secretary.meta('reviewConnection')
+                confirm = not settings['enabled'] or needs_confirmation(
+                    secretary.thread_id, waiting, secretary.meta('reviewConnection'))
                 if confirm and not data.get('connection'):
                     raise ValueError('请重新检测并确认 Codex 连接方式，再发送')
                 codex.codex_command()
@@ -259,9 +266,9 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
             if not settings['enabled']:
                 settings['enabled'] = True
                 doc = config.save(doc)
-            if checked:
-                # 在事件投递前保存本机确认方式，崩溃恢复和重新投递也必须核对。事件本身只包含消息。
-                secretary.meta('connection:' + event.id, data['connection'])
+            if not prior:
+                # 建会期间的追加消息可能优先出队。投递前逐条绑定，失败重投不得覆盖原确认。
+                secretary.bind_connection(event.id, data.get('connection'))
         matches, state = journal.route(doc, event, secretary.enqueue)
         return dict(id=event.id, state=state, matches=matches, revision=doc['revision'],
                     enabled=doc['secretary']['enabled'])

@@ -17,7 +17,7 @@ import threading
 import time
 
 from . import turn_control
-from .first_use import FirstUse, account_mode, verify_mode
+from .first_use import FirstUse, account_mode, verify_mode, needs_confirmation
 from vendor import codex as distribution
 from .tools import EVENT_INSTRUCTIONS, default_mcp_servers, mcp_config, validate_mcp_servers
 
@@ -113,21 +113,15 @@ def codex_command():
     return [executable, *args]
 
 
-def _launch():
-    command = codex_command()
+class LaunchFailed(RuntimeError):
+    pass
+
+
+def _launch(command):
     options = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                    text=True, encoding='utf-8', bufsize=1,
                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-    try:
-        return subprocess.Popen(command, **options)
-    except OSError:
-        # 系统路径上可能有无法执行的旧版本。只在操作系统拒绝启动时回退。
-        local = distribution.installed()
-        if not local:
-            raise distribution.MissingCLI('已有 Codex 无法启动，请检查安装') from None
-        if local == command[0]:
-            raise
-        return subprocess.Popen([local, *command[1:]], **options)
+    return subprocess.Popen(command, **options)
 
 
 class CodexConnection:
@@ -225,22 +219,42 @@ class CodexConnection:
                 raise RuntimeError('服务正在停止')
             if self.process and self.process.poll() is None:
                 return
-            if self.reader:
-                self.reader.join(timeout=5)
-            self.active_settings = None
-            while not self.notifications.empty():
-                self.notifications.get_nowait()
-            self.process = _launch()
-            self.reader = threading.Thread(target=self.read, args=(self.process,), daemon=True)
-            self.reader.start()
+            command = codex_command()
             try:
-                self.rpc('initialize', {'clientInfo': {'name': 'cyber_secretary', 'version': '1.0.0'},
-                                        'capabilities': {'experimentalApi': True}}, timeout=timeout)
-                self.send({'method': 'initialized', 'params': {}})
-            except Exception:
+                self._initialize(command, timeout)
+            except LaunchFailed:
+                # 可执行文件损坏或包装器在握手前退出。只回退一次，账号或模型错误不触发安装。
+                local = distribution.installed()
+                if not local:
+                    raise distribution.MissingCLI('已有 Codex 无法启动，请检查安装') from None
+                if local == command[0]:
+                    raise
+                self._initialize([local, *command[1:]], timeout)
+
+    def _initialize(self, command, timeout):
+        if self.reader:
+            self.reader.join(timeout=5)
+        self.active_settings = None
+        while not self.notifications.empty():
+            self.notifications.get_nowait()
+        try:
+            self.process = _launch(command)
+        except OSError:
+            raise LaunchFailed('Codex 无法启动') from None
+        self.reader = threading.Thread(target=self.read, args=(self.process,), daemon=True)
+        self.reader.start()
+        try:
+            self.rpc('initialize', {'clientInfo': {'name': 'cyber_secretary', 'version': '1.0.0'},
+                                    'capabilities': {'experimentalApi': True}}, timeout=timeout)
+            self.send({'method': 'initialized', 'params': {}})
+        except Exception:
+            exited = self.process.poll() is not None
+            if not exited:
                 self.process.terminate()
-                self.process.wait(timeout=10)
-                raise
+            self.disconnect()
+            if exited:
+                raise LaunchFailed('Codex 在初始化前退出') from None
+            raise
 
     def disconnect(self):
         if self.process:
@@ -308,6 +322,14 @@ class CodexSession(CodexConnection):
             row = db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
             return row['value'] if row else None
 
+    def bind_connection(self, event_id, mode):
+        """仅由本人消息入口调用。在工作进程首次收件前，普通和优先队列沿用相同的确认。"""
+        with self.lock, self.db() as db:
+            if mode:
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('pendingConnection',?)", (mode,))
+            db.execute("INSERT OR IGNORE INTO meta SELECT ?,value FROM meta WHERE key='pendingConnection'",
+                       ('connection:' + event_id,))
+
     def enqueue(self, event):
         value = asdict(event)
         with self.lock, self.db() as db:
@@ -353,7 +375,7 @@ class CodexSession(CodexConnection):
             active = turn_control.active_turn(db, self.turn_id) if self.identity_task_id=='secretary' else None
         with self.lock:
             return {'state': self.state, 'error': self.error, 'threadId': self.thread_id,
-                    'reviewConnection': bool(review),
+                    'reviewConnection': needs_confirmation(self.thread_id, counts, review),
                     'turnId': self.turn_id, 'counts': counts, 'jobs': jobs, 'blockedJob': blocked,
                     'activeTurn': active if active and active['turnId']==self.turn_id and self.state=='working' else None,
                     'requests': [dict(deepcopy(value), id=key) for key,value in self.requests.items()], 'archives': archives,
@@ -694,6 +716,25 @@ class CodexSession(CodexConnection):
                 self.active_settings = None
                 self.prepare_thread(settings)
 
+    def _check_job_connection(self, settings, expected, previous):
+        def current():
+            account = self.rpc('account/read', {'refreshToken': False}, timeout=10)
+            return account_mode(account, settings['modelProvider'])
+        try:
+            mode = current()
+            if mode != expected and previous is not None and previous is self.process and not self.turn_id:
+                # 本人停用后可能在终端切换了账号。只在两轮之间重载原会话一次，禁止切换到其他模型发送。
+                with self.connect_lock:
+                    self.disconnect()
+                self.prepare_thread(settings)
+                mode = current()
+        except Exception:
+            self.meta('reviewConnection', '1')
+            raise ValueError('无法核实当前 Codex 连接，未发送。请重新检测。') from None
+        if mode != expected:
+            self.meta('reviewConnection', '1')
+            verify_mode(mode, expected)
+
     def process_job(self, job, settings):
         event = json.loads(job['event'])
         target = event.get('data', {}).get('targetThreadId') if event.get('type') == 'agent.report' else None
@@ -705,21 +746,14 @@ class CodexSession(CodexConnection):
             if auto:
                 settings = deepcopy(settings)
                 settings['mcpServers']['events']['_autoApproved'] = auto
+        previous = self.process
         self.prepare_thread(settings)
         if self.stopping.is_set():
             raise RuntimeError('服务正在停止')
         # 首次建会会重新启动进程，队列也可能跨服务重启。以真正接收消息的进程为准。
         expected = self.meta('connection:' + job['id']) if self.identity_task_id == 'secretary' else None
         if expected:
-            try:
-                account = self.rpc('account/read', {'refreshToken': False}, timeout=10)
-                mode = account_mode(account, settings['modelProvider'])
-            except Exception:
-                self.meta('reviewConnection', '1')
-                raise ValueError('无法核实当前 Codex 连接，未发送。请重新检测。') from None
-            if mode != expected:
-                self.meta('reviewConnection', '1')
-                verify_mode(mode, expected)
+            self._check_job_connection(settings, expected, previous)
         prompt = self.prompt(job)
         params = {'threadId': self.thread_id, 'input': [{'type': 'text', 'text': prompt}],
                   'effort': settings['effort'] or None, 'outputSchema': settings['outputSchema']}
@@ -736,7 +770,9 @@ class CodexSession(CodexConnection):
         result = self.rpc('turn/start', params)
         self.turn_id = result['turn']['id']
         if expected:
-            self.meta('reviewConnection', '')
+            with self.lock, self.db() as db:
+                db.execute("DELETE FROM meta WHERE key='pendingConnection' AND value=?", (expected,))
+                db.execute("DELETE FROM meta WHERE key='reviewConnection'")
         request['acceptedTurnId'] = self.turn_id
         with self.db() as db:
             db.execute('UPDATE jobs SET turn_id=?,execution_config=? WHERE id=?', (self.turn_id, json.dumps(request, ensure_ascii=False), job['id']))

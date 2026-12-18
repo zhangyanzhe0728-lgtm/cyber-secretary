@@ -406,6 +406,20 @@ async function start(){
     await page.waitForSelector('#secretary-turn-13 .chat-answer');
     await page.fill('#owner-text','保留草稿，不能自动重新启用。');
     const beforeDisable=posted.length;
+    await page.evaluate(()=>{
+      const job={id:'synthetic',sequence:999,status:'failed',event:{type:'owner.message',
+        occurredAt:new Date().toISOString(),data:{text:'换一种连接方式后重新确认。'}}};
+      const row=document.createElement('div');
+      row.innerHTML=conversationRecord(job);
+      document.querySelector('#secretary-jobs').append(row);
+      secretaryMessages.set(job.sequence,job);
+      document.querySelector('#owner-text').value='';
+      row.querySelector('[data-owner-draft]').click();
+      row.remove();
+      secretaryMessages.delete(job.sequence);
+    });
+    assert.equal(await page.inputValue('#owner-text'),'换一种连接方式后重新确认。');
+    await page.fill('#owner-text','保留草稿，不能自动重新启用。');
     // 注入配置已保存、发送区尚未重绘的一个事件循环，验证提交入口本身也会拦截。
     await page.evaluate(async()=>{
       const next=structuredClone(config);
