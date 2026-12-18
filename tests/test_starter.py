@@ -144,9 +144,12 @@ class WorkspaceCase(unittest.TestCase):
         return workspace({**data, **values}, self.store, self.session, self.agents, None)
 
     def running(self, ident):
+        # 此夹具模拟原生进程已接受这一轮，复用真实收件逻辑，不能只改任务状态。
+        expected = self.session.meta('connection:' + ident)
         with self.session.db() as db:
             db.execute("UPDATE jobs SET status='completed' WHERE status='running'")
             self.assertEqual(db.execute("UPDATE jobs SET status='running' WHERE id=?", (ident,)).rowcount, 1)
+            self.session.connection_accepted(db, expected)
 
     def manual(self, text='会议纪要示例'):
         return workspace(dict(op='manualRequest', sourceId='notes', text=text, requestKey='example-key'),

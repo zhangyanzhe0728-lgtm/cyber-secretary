@@ -336,6 +336,13 @@ class CodexSession(CodexConnection):
             db.execute("INSERT OR IGNORE INTO meta SELECT ?,value FROM meta WHERE key='pendingConnection'",
                        ('connection:' + event_id,))
 
+    @staticmethod
+    def connection_accepted(db, expected):
+        """随原生 turn/start 回执一起提交。本轮失败或未获回执时不能提前解除。"""
+        if expected:
+            db.execute("DELETE FROM meta WHERE key='pendingConnection' AND value=?", (expected,))
+            db.execute("DELETE FROM meta WHERE key='reviewConnection'")
+
     def enqueue(self, event):
         value = asdict(event)
         with self.lock, self.db() as db:
@@ -776,12 +783,9 @@ class CodexSession(CodexConnection):
                 return
         result = self.rpc('turn/start', params)
         self.turn_id = result['turn']['id']
-        if expected:
-            with self.lock, self.db() as db:
-                db.execute("DELETE FROM meta WHERE key='pendingConnection' AND value=?", (expected,))
-                db.execute("DELETE FROM meta WHERE key='reviewConnection'")
         request['acceptedTurnId'] = self.turn_id
-        with self.db() as db:
+        with self.lock, self.db() as db:
+            self.connection_accepted(db, expected)
             db.execute('UPDATE jobs SET turn_id=?,execution_config=? WHERE id=?', (self.turn_id, json.dumps(request, ensure_ascii=False), job['id']))
         self.collect_turn(job['id'], settings['timeoutSeconds'])
 

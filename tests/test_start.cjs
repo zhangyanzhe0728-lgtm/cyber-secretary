@@ -435,10 +435,13 @@ async function start(){
     // 入队回执丢失且模型提交失败。只有回执对应同一失败任务才能换用新标识。
     await page.route(accessURL,phase('apiKey'));
     const fresh=[];
+    let completeLookup;
+    const lookupBlocked=new Promise(resolve=>{completeLookup=resolve});
     await page.route(url+'api/workspace',async route=>{
       const input=route.request().postDataJSON();
       if(input.op==='ownerReceipt'){
         const id=input.requestKey==='failed-key'?'failed-job':'other-job';
+        if(id==='failed-job')await lookupBlocked;
         return route.fulfill({json:{id,state:'queued',jobStatus:'failed'}});
       }
       if(input.op==='ownerMessage'){
@@ -466,6 +469,16 @@ async function start(){
     await retryFailed('other-key');
     await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('同文消息'));
     assert.equal(await page.evaluate(()=>pendingOwner.payload.requestKey),'other-key');
+    await retryFailed('failed-key');
+    await page.waitForFunction(()=>checkingReceipt);
+    await page.fill('#owner-text','请使用新确认的方式发送。');
+    assert.ok(await page.isDisabled('#owner-send'));
+    await page.press('#owner-text','Enter');
+    assert.equal(fresh.length,0);
+    // 手工改稿后核对结果不能覆盖，恢复最初内容后再核对同一任务。
+    completeLookup();
+    await page.waitForFunction(()=>!checkingReceipt);
+    assert.equal(await page.evaluate(()=>pendingOwner.payload.requestKey),'failed-key');
     await retryFailed('failed-key');
     await page.waitForFunction(()=>pendingOwner===null&&ownerText.value.includes('新确认'));
     await page.click('#owner-send');

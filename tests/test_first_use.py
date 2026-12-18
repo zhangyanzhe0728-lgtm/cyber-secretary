@@ -466,6 +466,27 @@ class FirstSend(WorkspaceCase):
         self.assertEqual(self.session.meta('connection:'+job['id']),'chatgpt')
 
     @patch('sessions.codex.codex_command')
+    def test_pending_confirmation_ends_only_on_native_turn_receipt(self, command):
+        session=self.session
+        session.thread_id='first-thread'
+        self.owner(threadId=session.thread_id)
+        with session.db() as db:
+            job=codex.turn_control.next_job(db)
+        def rpc(method,params,**kwargs):
+            if method=='account/read':
+                return {'account':{'type':'chatgpt'}}
+            self.assertEqual(method,'turn/start')
+            self.assertEqual(session.meta('pendingConnection'),'chatgpt')
+            return {'turn':{'id':'receipt-1'}}
+        with patch.object(session,'prepare_thread'),patch.object(session,'rpc',side_effect=rpc), \
+                patch.object(session,'collect_turn'):
+            session.process_job(job,session.settings())
+        self.assertIsNone(session.meta('pendingConnection'))
+        self.assertEqual(session.snapshot()['jobs'][0]['turn_id'],'receipt-1')
+        sent=self.owner(threadId=session.thread_id,enable=False,revision=2,requestKey='ordinary-2')
+        self.assertIsNone(session.meta('connection:'+sent['id']))
+
+    @patch('sessions.codex.codex_command')
     def test_failed_or_skipped_first_job_without_thread_restores_prompt(self, command):
         self.owner()
         for thread in (None, 'identity-pending'):
