@@ -478,6 +478,21 @@ $('#secretary-older').onclick=()=>action(async()=>{
 setInterval(()=>{if(!$('#view-secretary-chat').hidden)refreshSecretary().catch(error=>showError('#secretary-status-error',error));},2000);
 window.addEventListener('DOMContentLoaded',()=>refreshSecretary().catch(()=>{}));
 
+// 同一卡片的核对、重试和跳过不能并发，即使轮询期间重新绘制了卡片。
+const pendingJobActions=new Set();
+function jobAction(control,id,run){
+  if(pendingJobActions.has(id))return;
+  pendingJobActions.add(id);
+  const buttons=control.closest('.card-actions').querySelectorAll('button');
+  for(const button of buttons)button.disabled=true;
+  action(async()=>{
+    try{await run()}
+    finally{
+      pendingJobActions.delete(id);
+      for(const button of buttons)button.disabled=false;
+    }
+  });
+}
 $('#secretary-jobs').addEventListener('click',event=>{
   const follow=event.target.closest('[data-follow-report]');
   if(follow){
@@ -513,9 +528,9 @@ $('#secretary-jobs').addEventListener('click',event=>{
   const draft=event.target.closest('[data-owner-draft]');
   if(draft){
     const job=secretaryMessages.get(Number(draft.dataset.ownerDraft));
-    if(sendingOwner||checkingReceipt||job?.status!=='failed'||job.event.type!=='owner.message')return;
+    if(sendingOwner||checkingReceipt||job?.status!=='failed'||job.event.type!=='owner.message'||pendingJobActions.has(job.id))return;
     if(ownerText.value.trim()&&!confirm('要用这条消息替换当前草稿吗？'))return;
-    action(async()=>{
+    jobAction(draft,job.id,async()=>{
       const text=job.event.data.text,old=pendingOwner,initial=ownerText.value;
       if(old?.text===text){
         // 断线留下的同文请求可能已入队。只在回执与这张失败卡完全一致时重新生成标识。
@@ -523,7 +538,8 @@ $('#secretary-jobs').addEventListener('click',event=>{
         try{
           const sent=await ws('ownerReceipt',{requestKey:old.payload.requestKey});
           if(pendingOwner!==old||ownerText.value!==initial)return;
-          if(sent.id!==job.id||sent.state!=='queued'||sent.jobStatus!=='failed')
+          const current=secretaryMessages.get(job.sequence);
+          if(current?.id!==job.id||current.status!=='failed'||sent.id!==job.id||sent.state!=='queued'||sent.jobStatus!=='failed')
             throw Error('还有同文消息的结果需要核对，已保留原草稿。');
           acceptActivation(sent,old.payload);
           pendingOwner=null;
@@ -539,5 +555,8 @@ $('#secretary-jobs').addEventListener('click',event=>{
     return;
   }
   const button=event.target.closest('[data-secretary-job]');if(!button)return;
-  action(async()=>{await api('secretary/resolve',{id:button.dataset.secretaryJob,action:button.dataset.jobAction});await refreshSecretary();});
+  jobAction(button,button.dataset.secretaryJob,async()=>{
+    await api('secretary/resolve',{id:button.dataset.secretaryJob,action:button.dataset.jobAction});
+    await refreshSecretary();
+  });
 });

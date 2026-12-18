@@ -435,6 +435,11 @@ async function start(){
     // 入队回执丢失且模型提交失败。只有回执对应同一失败任务才能换用新标识。
     await page.route(accessURL,phase('apiKey'));
     const fresh=[];
+    const resolved=[];
+    await page.route(url+'api/secretary/resolve',route=>{
+      resolved.push(route.request().postDataJSON());
+      return route.fulfill({json:{}});
+    });
     let completeLookup;
     const lookupBlocked=new Promise(resolve=>{completeLookup=resolve});
     await page.route(url+'api/workspace',async route=>{
@@ -458,19 +463,24 @@ async function start(){
         occurredAt:new Date().toISOString(),data:{text}}};
       ownerText.value='';
       pendingOwner={text,mode:'queue',payload:{text,requestKey,connection:'chatgpt',enable:true}};
+      document.querySelector('#synthetic-card')?.remove();
       const row=document.createElement('div');
+      row.id='synthetic-card';
       row.innerHTML=conversationRecord(job);
       document.querySelector('#secretary-jobs').append(row);
       secretaryMessages.set(job.sequence,job);
       row.querySelector('[data-owner-draft]').click();
-      row.remove();
-      secretaryMessages.delete(job.sequence);
     },key);
     await retryFailed('other-key');
     await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('同文消息'));
     assert.equal(await page.evaluate(()=>pendingOwner.payload.requestKey),'other-key');
     await retryFailed('failed-key');
     await page.waitForFunction(()=>checkingReceipt);
+    assert.equal(await page.evaluate(()=>{
+      const controls=[...document.querySelectorAll('#synthetic-card [data-secretary-job]')];
+      for(const button of controls)button.click();
+      return controls.filter(button=>button.disabled).length;
+    }),2);
     await page.fill('#owner-text','请使用新确认的方式发送。');
     assert.ok(await page.isDisabled('#owner-send'));
     await page.press('#owner-text','Enter');
@@ -479,8 +489,10 @@ async function start(){
     completeLookup();
     await page.waitForFunction(()=>!checkingReceipt);
     assert.equal(await page.evaluate(()=>pendingOwner.payload.requestKey),'failed-key');
+    assert.deepEqual(resolved,[]);
     await retryFailed('failed-key');
     await page.waitForFunction(()=>pendingOwner===null&&ownerText.value.includes('新确认'));
+    await page.evaluate(()=>{secretaryMessages.delete(999);document.querySelector('#synthetic-card')?.remove()});
     await page.click('#owner-send');
     await page.waitForFunction(()=>!sendingOwner&&ownerText.value==='');
     assert.equal(fresh.length,1);
