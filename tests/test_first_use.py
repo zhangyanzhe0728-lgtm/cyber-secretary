@@ -7,6 +7,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path, PurePosixPath
+import sys
 import tarfile
 import tempfile
 import threading
@@ -139,6 +140,25 @@ class Packages(unittest.TestCase):
                 native.disconnect()
                 with self.assertRaises(distribution.MissingCLI):
                     native.connect()
+
+    def test_real_early_exit_uses_fallback_after_stdout_closes(self):
+        # 真实子进程只处理初始化，不运行 Codex。Windows 的 stdout EOF 可能早于退出码。
+        dead = "import os,time; os.close(1); time.sleep(0.12); os._exit(127)"
+        ready = ("import sys,json; msg=json.loads(sys.stdin.readline()); "
+                 "print(json.dumps({'id':msg['id'],'result':{}}),flush=True); sys.stdin.read()")
+        launch=codex._launch
+        commands=[]
+        def child(command):
+            commands.append(command[0])
+            code = dead if command[0]=='broken' else ready
+            return launch([sys.executable,'-B','-I','-S','-c',code])
+        native=codex.CodexConnection(Mock())
+        self.addCleanup(native.disconnect)
+        with patch.object(codex,'_codex_executable',return_value='broken'), \
+                patch.object(distribution,'installed',return_value='local'), patch.object(codex,'_launch',child):
+            native.connect(timeout=5)
+            self.assertEqual(commands,['broken','local'])
+            self.assertIsNone(native.process.poll())
 
     @unittest.skipUnless(os.name=='nt','Windows 文件布局')
     def test_windows_native_install_and_npm_shim(self):
@@ -448,12 +468,14 @@ class FirstSend(WorkspaceCase):
     @patch('sessions.codex.codex_command')
     def test_failed_or_skipped_first_job_without_thread_restores_prompt(self, command):
         self.owner()
-        for status in ('failed','skipped'):
-            with self.session.db() as db:
-                db.execute('UPDATE jobs SET status=?',(status,))
-            self.assertTrue(self.session.snapshot()['reviewConnection'])
-            with self.assertRaisesRegex(ValueError,'确认 Codex'):
-                self.owner(enable=False,revision=2,requestKey='another-tab')
+        for thread in (None, 'identity-pending'):
+            self.session.thread_id=thread
+            for status in ('failed','skipped'):
+                with self.session.db() as db:
+                    db.execute('UPDATE jobs SET status=?',(status,))
+                self.assertTrue(self.session.snapshot()['reviewConnection'])
+                with self.assertRaisesRegex(ValueError,'确认 Codex'):
+                    self.owner(enable=False,threadId=thread,revision=2,requestKey='another-tab')
 
     def test_existing_process_with_old_account_reloads_once_between_turns(self):
         self.session.thread_id='original'
@@ -499,8 +521,13 @@ class FirstSend(WorkspaceCase):
         self.account.side_effect=RuntimeError('offline')
         self.assertEqual(lookup()['id'],sent['id'])
         self.assertEqual(lookup()['state'],'queued')
+        self.assertEqual(lookup()['jobStatus'],'pending')
         self.assertEqual(self.account.call_count,1)
         self.assertEqual(self.session.snapshot()['counts'],{'pending':1})
+        with self.session.db() as db:
+            db.execute("UPDATE jobs SET status='failed'")
+        self.assertEqual(lookup()['jobStatus'],'failed')
+        self.assertEqual(self.account.call_count,1)
 
     @patch('sessions.codex.codex_command')
     def test_changed_account_during_first_queue_and_after_restart_is_blocked(self, command):

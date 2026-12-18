@@ -257,7 +257,7 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
                     raise ValueError('还有已启用的订阅或积压任务，请先在秘书配置中核对并启用秘书')
             if not checked:
                 confirm = not settings['enabled'] or needs_confirmation(
-                    secretary.thread_id, waiting, secretary.meta('reviewConnection'))
+                    secretary.thread_id, waiting, secretary.meta('reviewConnection'), secretary.meta('pendingConnection'))
                 if confirm and not data.get('connection'):
                     raise ValueError('请重新检测并确认 Codex 连接方式，再发送')
                 codex.codex_command()
@@ -297,12 +297,14 @@ def workspace(data, config, secretary, agents, messenger):
             raise ValueError('消息标识无效')
         now = datetime.now(timezone.utc)
         event = adapters.make_event(CHAT_SOURCE, OWNER_MESSAGE, key, now.isoformat(), now, {})
-        with journal.lock, journal.db() as db:
+        with journal.lock, secretary.lock, journal.db() as db:
             row = db.execute('SELECT state FROM inbox WHERE id=? AND source=? AND type=?',
                              (event.id, event.sourceId, event.type)).fetchone()
+            with secretary.db() as jobs:
+                job = jobs.execute('SELECT status FROM jobs WHERE id=?',(event.id,)).fetchone()
             doc = config.read()
         return dict(id=event.id, state=row['state'] if row else 'unknown', revision=doc['revision'],
-                    enabled=doc['secretary']['enabled'])
+                    enabled=doc['secretary']['enabled'], jobStatus=job['status'] if job else None)
     if method in ('ownerMessage','steerTurn'):
         return owner_message(data, config, secretary)
     if method == 'manualRequest':

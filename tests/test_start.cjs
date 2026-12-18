@@ -432,6 +432,47 @@ async function start(){
     assert.equal(posted.length,beforeDisable);
     assert.equal((await get('config')).secretary.enabled,false);
     assert.equal(await page.inputValue('#owner-text'),'保留草稿，不能自动重新启用。');
+    // 入队回执丢失且模型提交失败。只有回执对应同一失败任务才能换用新标识。
+    await page.route(accessURL,phase('apiKey'));
+    const fresh=[];
+    await page.route(url+'api/workspace',async route=>{
+      const input=route.request().postDataJSON();
+      if(input.op==='ownerReceipt'){
+        const id=input.requestKey==='failed-key'?'failed-job':'other-job';
+        return route.fulfill({json:{id,state:'queued',jobStatus:'failed'}});
+      }
+      if(input.op==='ownerMessage'){
+        fresh.push(input);
+        return route.fulfill({json:{state:'queued'}});
+      }
+      return route.continue();
+    });
+    await page.evaluate(()=>{firstUse.retry();updateComposer()});
+    await heading('已识别现有 API Key');
+    const retryFailed=key=>page.evaluate(requestKey=>{
+      const text='请使用新确认的方式发送。';
+      const job={id:'failed-job',sequence:999,status:'failed',event:{type:'owner.message',
+        occurredAt:new Date().toISOString(),data:{text}}};
+      ownerText.value='';
+      pendingOwner={text,mode:'queue',payload:{text,requestKey,connection:'chatgpt',enable:true}};
+      const row=document.createElement('div');
+      row.innerHTML=conversationRecord(job);
+      document.querySelector('#secretary-jobs').append(row);
+      secretaryMessages.set(job.sequence,job);
+      row.querySelector('[data-owner-draft]').click();
+      row.remove();
+      secretaryMessages.delete(job.sequence);
+    },key);
+    await retryFailed('other-key');
+    await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('同文消息'));
+    assert.equal(await page.evaluate(()=>pendingOwner.payload.requestKey),'other-key');
+    await retryFailed('failed-key');
+    await page.waitForFunction(()=>pendingOwner===null&&ownerText.value.includes('新确认'));
+    await page.click('#owner-send');
+    await page.waitForFunction(()=>!sendingOwner&&ownerText.value==='');
+    assert.equal(fresh.length,1);
+    assert.notEqual(fresh[0].requestKey,'failed-key');
+    assert.equal(fresh[0].connection,'apiKey');
     assert.deepEqual(errors,[]);
     console.log('首次安装、取消、下载重试、登录、复用 API Key、草稿保留、停用后重新确认、能力简介、补充当前任务、优先排队、默认排队、对话、断线重试、只读核对回执、历史、窄屏、试配改动、放弃、启用、暂停、接入、单次审批与事项确认、重新接管通过');
   }finally{

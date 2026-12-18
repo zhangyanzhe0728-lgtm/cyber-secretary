@@ -248,8 +248,12 @@ class CodexConnection:
                                     'capabilities': {'experimentalApi': True}}, timeout=timeout)
             self.send({'method': 'initialized', 'params': {}})
         except Exception:
-            exited = self.process.poll() is not None
-            if not exited:
+            # Windows 上 stdout 已结束时，进程的退出码可能还没就绪。
+            try:
+                self.process.wait(timeout=0.5)
+                exited = True
+            except subprocess.TimeoutExpired:
+                exited = False
                 self.process.terminate()
             self.disconnect()
             if exited:
@@ -270,6 +274,8 @@ class CodexConnection:
                 self.process.wait(timeout=5)
             if self.reader:
                 self.reader.join(timeout=5)
+                if not self.reader.is_alive():
+                    self.process.stdout.close()
             self.process = None
         self.active_settings = None
 
@@ -363,6 +369,7 @@ class CodexSession(CodexConnection):
             db.execute('BEGIN')
             boundary = db.execute("SELECT value FROM meta WHERE key='historyStart'").fetchone()
             review = db.execute("SELECT 1 FROM meta WHERE key='reviewConnection' AND value!=''").fetchone()
+            pending_mode = db.execute("SELECT 1 FROM meta WHERE key='pendingConnection'").fetchone()
             start = int(boundary['value'] or 0) if boundary else 0
             counts = {row['status']: row['n'] for row in db.execute('SELECT status,count(*) n FROM jobs WHERE rowid>=? GROUP BY status', (start,))}
             jobs = [dict(row) for row in db.execute('SELECT id,status,answer,error,turn_id,created_at FROM jobs WHERE rowid>=? ORDER BY rowid DESC LIMIT 20', (start,))]
@@ -375,7 +382,7 @@ class CodexSession(CodexConnection):
             active = turn_control.active_turn(db, self.turn_id) if self.identity_task_id=='secretary' else None
         with self.lock:
             return {'state': self.state, 'error': self.error, 'threadId': self.thread_id,
-                    'reviewConnection': needs_confirmation(self.thread_id, counts, review),
+                    'reviewConnection': needs_confirmation(self.thread_id, counts, review, pending_mode),
                     'turnId': self.turn_id, 'counts': counts, 'jobs': jobs, 'blockedJob': blocked,
                     'activeTurn': active if active and active['turnId']==self.turn_id and self.state=='working' else None,
                     'requests': [dict(deepcopy(value), id=key) for key,value in self.requests.items()], 'archives': archives,

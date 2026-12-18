@@ -47,9 +47,9 @@ def verify_mode(mode, expected):
         raise ValueError('Codex 连接方式已变化，未向模型发送。请核对新方式后作为新消息发送。重试原消息只使用原方式。')
 
 
-def needs_confirmation(thread_id, statuses, review):
+def needs_confirmation(thread_id, statuses, review, pending_mode):
     waiting = any(status in statuses for status in ('pending', 'running', 'uncertain'))
-    return bool(review or not thread_id and not waiting)
+    return bool(review or (not thread_id or pending_mode) and not waiting)
 
 
 class CancellationUnknown(Exception):

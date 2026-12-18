@@ -199,6 +199,12 @@ $('#owner-form').onsubmit=event=>{event.preventDefault();sendOwner('queue',event
 ownerSteer.onclick=()=>sendOwner('steer');
 ownerPriority.onclick=()=>sendOwner('priority');
 $('#owner-receipt').onclick=()=>sendOwner('queue',false,true);
+function acceptActivation(sent,payload){
+  if(payload.enable&&sent.enabled&&config.revision===payload.revision&&sent.revision===config.revision+1){
+    config.secretary.enabled=true;config.revision=sent.revision;
+    secretarySettingsLoaded=false;renderConnection();
+  }
+}
 async function sendOwner(mode,explicit=false,receiptOnly=false){
   if(sendingOwner)return;
   // 切页和保存配置可能早于轮询。过期的「发送」按钮不能替用户确认「启用并发送」。
@@ -245,10 +251,7 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
       if(receiptOnly&&sent.state!=='queued')throw Error('尚未确认入队，没有重发。请稍后再核对。');
       if(sent.state!=='queued')throw Error('请在事件记录中核对本次提交状态后再发送。');
       if(receiptOnly)toast('已确认原消息入队，没有重复发送');
-      if(enable&&sent.enabled&&sent.revision===config.revision+1){
-        config.secretary.enabled=true;config.revision=sent.revision;
-        secretarySettingsLoaded=false;renderConnection();
-      }
+      acceptActivation(sent,pendingOwner.payload);
     }
     pendingOwner=null;draftTurn=null;ownerText.value='';
     if(!steer){setupReview=null;renderSetupReview()}
@@ -512,9 +515,22 @@ $('#secretary-jobs').addEventListener('click',event=>{
     const job=secretaryMessages.get(Number(draft.dataset.ownerDraft));
     if(sendingOwner||job?.status!=='failed'||job.event.type!=='owner.message')return;
     if(ownerText.value.trim()&&!confirm('要用这条消息替换当前草稿吗？'))return;
-    ownerText.value=job.event.data.text;
-    ownerText.dispatchEvent(new Event('input'));
-    ownerText.focus();
+    action(async()=>{
+      const text=job.event.data.text,old=pendingOwner,initial=ownerText.value;
+      if(old?.text===text){
+        // 断线留下的同文请求可能已入队。只在回执与这张失败卡完全一致时重新生成标识。
+        const sent=await ws('ownerReceipt',{requestKey:old.payload.requestKey});
+        if(pendingOwner!==old||sendingOwner||ownerText.value!==initial)return;
+        if(sent.id!==job.id||sent.state!=='queued'||sent.jobStatus!=='failed')
+          throw Error('还有同文消息的结果需要核对，已保留原草稿。');
+        acceptActivation(sent,old.payload);
+        pendingOwner=null;
+      }
+      ownerText.value=text;
+      draftTurn=null;
+      ownerText.dispatchEvent(new Event('input'));
+      ownerText.focus();
+    });
     return;
   }
   const button=event.target.closest('[data-secretary-job]');if(!button)return;
