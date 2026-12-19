@@ -14,14 +14,17 @@ async function start(){
   const python=process.env.PYTHON||'python';
   const groups=process.argv.includes('--group-watch'),guidance=process.argv.includes('--guidance');
   const buddy=process.argv.includes('--codebuddy');
+  const direct=process.argv.includes('--model-api');
+  let modelPort;
   const unsent=process.argv.includes('--unsent');
   const recovery=unsent||process.argv.includes('--recovery');
   const connections=recovery||process.argv.includes('--connections');
   const first=process.argv.find(arg=>arg.startsWith('--first='))?.slice(8)||'';
   const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
-    {cwd:root,stdio:['ignore','pipe','inherit'],windowsHide:true,env:{...process.env,
-      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:buddy?'codebuddy':first,
-      SECRETARY_UI_TOOL_TASKS:buddy?'1':'0',
+    {cwd:root,stdio:['pipe','pipe','inherit'],windowsHide:true,env:{...process.env,
+      SECRETARY_UI_CONTROL:'stdin',
+      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:direct?'empty':buddy?'codebuddy':first,
+      SECRETARY_UI_TOOL_TASKS:buddy||direct?'1':'0',SECRETARY_UI_MODEL:direct?'1':'0',
       SECRETARY_UI_GROUP_WATCH:groups||guidance?'1':'0',SECRETARY_UI_GUIDANCE:guidance?'1':'0'}});
   let browser;
   try{
@@ -31,7 +34,10 @@ async function start(){
       child.stdout.on('data',chunk=>{
         output+=chunk;
         const result=output.match(/http:\/\/127\.0\.0\.1:\d+\//);
-        if(result)resolve(result[0]);
+        if(result){
+          if(direct)modelPort=Number(output.match(/MODEL_PORT=(\d+)/)?.[1]);
+          resolve(result[0]);
+        }
       });
       child.on('error',reject);
       child.on('exit',()=>reject(Error('工作台未能启动')));
@@ -48,10 +54,15 @@ async function start(){
       if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false,animations:'disabled'});
     };
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    if(direct){
+      assert.ok(modelPort);
+      await require('./test_model_api.cjs')({url,page,snap,get,errors,modelPort});
+      return;
+    }
     if(first){
       const cx='当前使用 Codex',cb='当前使用 CodeBuddy';
-      const states={empty:['codex','选择一个助手，安装并登录。'],both:['codex',cx],
-        codebuddy:['codebuddy',cb],login:['codebuddy','选择一个助手，完成连接。'],codexOnly:['codex',cx],
+      const states={empty:['codex','选择一种方式开始'],both:['codex',cx],
+        codebuddy:['codebuddy',cb],login:['codebuddy','选择一种方式开始'],codexOnly:['codex',cx],
         buddyOnly:['codebuddy',cb],limited:['codebuddy',cb]};
       if(first==='slow'){
         // 只有无人编辑、没有手动选择的新工作台，才能采用较晚确认的可用套餐。
@@ -106,6 +117,7 @@ async function start(){
         await page.waitForSelector('#assistant-start [data-assistant=codex]:enabled');
       }
       if(first==='empty'||first==='login'){
+        assert.ok(await page.isVisible('#assistant-start [data-model-open]'));
         const before=await get('config');
         const pick=page.locator('#assistant-start [data-assistant=codebuddy]');
         assert.match(await pick.innerText(),first==='empty'?/安装并登录/:/对话与自动任务.*\n登录/);
@@ -686,8 +698,11 @@ async function start(){
     if(browser)await browser.close();
     if(child.exitCode===null&&child.signalCode===null){
       const ended=once(child,'exit');
-      child.kill();
+      // Windows 虚拟环境可能有一层启动器。让持有数据库的解释器自己退出。
+      child.stdin.end();
+      const fallback=setTimeout(()=>child.kill(),20000);
       await ended;
+      clearTimeout(fallback);
     }
     if(fs.realpathSync(scratch)===scratch&&path.dirname(scratch)===tmpRoot&&path.basename(scratch).startsWith('starter-ui-'))
       fs.rmSync(scratch,{recursive:true,force:true,maxRetries:3});

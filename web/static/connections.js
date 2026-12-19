@@ -8,24 +8,30 @@ const connections=(()=>{
   let picked='',switching=false,expected='',savedRuns=[],loaded=false,externalDraft=false,preparing=null;
   const entries=()=>conversation.providers||[];
   const current=()=>entries().find(item=>item.id===conversation.provider);
+  const pickedEntry=()=>entries().find(p=>p.id===picked);
+  const title=p=>p.modelApi?modelApi.label(p):p.shortName;
   const capability=p=>p.textOnly?'仅对话':'对话与自动任务';
   function row(p,where){
     const selected=p.id===(where==='settings'?picked:conversation.provider);
     const ready=firstUse.ready(p),status=firstUse.label(p);
     const action=firstUse.labelAction(p);
-    const summary=where==='start'&&firstUse.simpleAction(p)?capability(p):[status,capability(p)].join(' · ');
+    const summary=p.modelApi?[modelApi.display(p),capability(p),ready?'':status].filter(Boolean).join(' · '):
+      where==='start'&&firstUse.simpleAction(p)?capability(p):[status,capability(p)].join(' · ');
     const next=where==='settings'?'':ready?selected?'✓':'›':action;
-    const icon=!p.nativeThreads?'<path d="M7 7 2 12l5 5M17 7l5 5-5 5M15 3 9 21"/>':
+    const icon=p.modelApi?'<rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 12h6m-3-3v6"/>':!p.nativeThreads?'<path d="M7 7 2 12l5 5M17 7l5 5-5 5M15 3 9 21"/>':
       '<rect x="2" y="3" width="20" height="18" rx="4"/><path d="m7 9 3 3-3 3m6 0h4"/>';
-    return '<button type="button" data-assistant="'+esc(p.id)+'"'+
+    return '<button type="button" data-assistant="'+esc(p.id)+'"'+(p.modelApi?' data-api':'')+
       (where==='settings'?' aria-pressed="'+selected+'"':ready&&selected?' aria-current="true"':'')+
       (switching||firstUse.busy(p)?' disabled':'')+'>'+
       (where==='settings'?'':'<span class="assistant-mark" aria-hidden="true"><svg viewBox="0 0 24 24">'+icon+'</svg></span>')+
-      '<span><strong>'+esc(p.name)+'</strong><small>'+esc(summary)+'</small></span>'+
+      '<span><strong>'+esc(p.modelApi?p.shortName:p.name)+'</strong><small>'+esc(summary)+'</small></span>'+
       (next?'<span class="assistant-next">'+esc(next)+'</span>':'')+'</button>';
   }
   function paintList(box,where){
-    const html=entries().map(p=>row(p,where)).join('');
+    let html=entries().map(p=>row(p,where)).join('');
+    if(where==='start')html+='<button type="button" data-model-open>'+
+      '<span class="assistant-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 8V3m8 5V3M5 8h14M7 8v4a5 5 0 0 0 10 0V8m-5 9v1a3 3 0 0 1-3 3H6"/></svg></span>'+
+      '<span><strong>模型 API</strong><small>用已有的 API Key</small></span><span class="assistant-next">直接连接</span></button>';
     if(box.dataset.render===html)return;
     const focused=box.contains(document.activeElement)?document.activeElement.dataset.assistant:null;
     box.innerHTML=html;box.dataset.render=html;
@@ -37,31 +43,36 @@ const connections=(()=>{
     const waiting=firstUse.busy(),plan=$('#assistant-plan');
     picker.hidden=!entries().length;
     flag.disabled=switching||!entries().length;
-    const name=preparing?preparing.entry.shortName+' 连接中…':vague?(waiting?'正在检测':'选择助手'):active.name;
+    const name=preparing?preparing.entry.shortName+' 连接中…':vague?(waiting?'正在检测':'选择助手'):active.modelApi?active.shortName:active.name;
     $('#conversation-name').textContent=name;
-    plan.textContent=preparing||vague?'':firstUse.label(active,true);
+    plan.textContent=preparing||vague?'':active.modelApi&&firstUse.ready(active)?
+      modelApi.display(active):firstUse.label(active,true);
     plan.hidden=!plan.textContent;
     flag.dataset.tone=vague||preparing?'idle':firstUse.ready(active)?'ready':'warn';
-    flag.setAttribute('aria-label',[name,plan.textContent,'切换助手'].filter(Boolean).join('，'));
+    flag.title=!preparing&&!vague&&active.modelApi?title(active):'';
+    flag.setAttribute('aria-label',[flag.title||name,flag.title&&firstUse.ready(active)?'':plan.textContent,'切换助手'].filter(Boolean).join('，'));
     paintList($('#assistant-list'),'menu');
     $('#assistant-refresh').disabled=waiting||switching||firstUse.detecting();
+    $('#assistant-refresh').textContent=entries().some(p=>p.modelApi)?'刷新状态':'重新检测';
     const processor=entries().find(p=>p.id===conversation.automationProvider);
-    $('#assistant-hint').textContent=(config.secretary?.enabled&&processor?'自动任务由 '+processor.shortName+' 处理。':'')+
+    $('#assistant-hint').textContent=(config.secretary?.enabled&&processor?'自动任务由 '+title(processor)+' 处理。':'')+
       (savedRuns.length?'切换只影响新消息，原任务继续处理。':'不会自动转发其他助手的对话。');
     if(!$('#view-secretary').hidden)paintProcessor();
     if(!$('#assistant-start').hidden)paintList($('#assistant-start'),'start');
     if(!entries().some(p=>p.id===picked))picked=active?.id||entries()[0]?.id;
-    const entry=entries().find(p=>p.id===picked);
+    const entry=pickedEntry();
     if(!entry)return;
     paintList(choices,'settings');
     const same=entry===active,ready=firstUse.ready(entry);
     check.disabled=waiting||switching||firstUse.detecting();
     select.disabled=firstUse.busy(entry)||switching;
-    check.hidden=false;
+    check.hidden=!!entry.modelApi;
+    modelApi.paint(entry);
     select.textContent=waiting?'正在检测…':!ready?firstUse.labelAction(entry):same?'进入会话':'切换并返回会话';
-    $('#conversation-current').textContent=active?'当前使用 '+active.shortName:'请选择助手';
+    $('#conversation-current').textContent=active?'当前使用 '+title(active):'请选择助手';
     const note=$('#conversation-note');
     let html='<p>切换只影响新消息。已接收的任务、审批和授权仍由原助手处理。</p>';
+    if(entry.modelApi)html+='<p>服务地址 · '+esc(entry.modelApi.base)+'</p>';
     if(entry.textOnly)html+='<p>仅支持文字对话，不执行工具或自动任务。'+esc(entry.loginHint)+'</p>';
     if(entry.installUrl&&!ready)html+='<a href="'+esc(entry.installUrl)+'" target="_blank" rel="noopener noreferrer">官方安装说明 ↗</a>';
     if(note.dataset.render!==html){note.innerHTML=html;note.dataset.render=html}
@@ -72,21 +83,25 @@ const connections=(()=>{
     const all=entries().filter(p=>!p.textOnly),box=$('#automation-choices');
     if(!all.length)return;
     const configured=!!config.automationProvider||config.secretary?.enabled||!conversation.initialProcessor;
+    // 连接轮询和配置重载可能先后返回。表单始终以这次要提交的配置版本为准。
     const saved=config.automationProvider||conversation.automationProvider;
     const original=all.find(p=>p.id===saved);
     const selected=(processorEdited&&box.querySelector(':checked')?.value)||(!configured&&firstUse.ready(current())&&!current().textOnly?current().id:saved);
     const choice=all.find(p=>p.id===selected)||original;
     if(!choice)return;
-    const html=all.map(p=>'<label class="processor-choice"><input type="radio" name="automationProvider" value="'+esc(p.id)+'" '+
-      (choice===p?'checked':'')+'><span>'+esc(p.shortName)+'</span><small>'+esc(firstUse.label(p,true))+'</small></label>').join('');
-    if(box.dataset.render!==html){
+    const html=all.map(p=>'<label class="processor-choice"><input type="radio" name="automationProvider" value="'+esc(p.id)+'" '+(p.modelApi?'data-api ':'')+
+      (choice===p?'checked':'')+'><span>'+esc(title(p))+'</span><small>'+esc(firstUse.label(p,true))+'</small></label>').join('');
+    if(box.dataset.render!==html||box.querySelector(':checked')?.value!==choice.id){
       const focused=box.contains(document.activeElement);box.innerHTML=html;box.dataset.render=html;
       if(focused)box.querySelector(':checked')?.focus();
     }
-    $('#automation-current').textContent=configured&&original?'当前使用 '+original.shortName:'首次启用时确定';
-    $('#automation-note').textContent=(configured&&selected!==saved?'保存后，新触发的事件会交给 '+choice.shortName+' 处理，可能消耗该账号额度。':'右上角切换对话不会更改这里。')+
+    const mismatch=config.automationProvider&&conversation.automationProvider&&saved!==conversation.automationProvider;
+    $('#automation-current').textContent=mismatch?'执行助手有变，请刷新核对':
+      configured&&original?'当前使用 '+title(original):'首次启用时确定';
+    $('#automation-note').textContent=(configured&&selected!==saved?'保存后，新触发的事件会交给 '+title(choice)+' 处理，可能消耗该账号额度。':'右上角切换对话不会更改这里。')+
       '已接收的任务、审批和回报仍归原助手。';
     $('#session-scope').textContent=choice.nativeThreads?'指令、超时和工作台工具由助手共用。下方原生参数仅适用于 '+choice.shortName+'。':
+      choice.modelApi?'模型 API 使用当前连接的模型和密钥，仅可使用工作台授权的工具。':
       choice.shortName+' 使用本机 CLI 的账号和模型，只接收工作台授权的工具。';
     secretaryEditor.setProvider(choice);
   }
@@ -102,7 +117,7 @@ const connections=(()=>{
     action(()=>refreshSecretary(true));
   }
   async function choose(entry,automatic=false,review=false){
-    if(switching||!entry&&!automatic)return;
+    if(switching||modelApi.active()||!entry&&!automatic)return;
     openMenu(false);
     const settings=!$('#view-secretary').hidden;
     const errorBox=settings?'#conversation-error':'#owner-error';
@@ -136,6 +151,10 @@ const connections=(()=>{
         const data=await ws('connections',automatic?{action:'recommend',selection:previous}:
           {action:review?'review':'select',provider:entry.id,selection:previous,...proof});
         if(data.recheck){
+          if(entry.modelApi){
+            await refreshSecretary(true);
+            throw Error('连接状态已变化，请核对后重新选择助手。');
+          }
           if(!n&&previous===conversation.selection)continue;
           throw Error('连接检测结果已过期，请重新选择助手。');
         }
@@ -157,6 +176,20 @@ const connections=(()=>{
       }finally{
         switching=false;updateComposer();
       }
+    }
+  }
+  async function modelSaved(data){
+    switching=true;
+    if(conversation.selection!==data.selection)expected=data.selection;
+    firstUse.resume();
+    try{
+      if(!$('#view-secretary').hidden)navigate('secretary-chat');
+      await refreshSecretary(true);
+      if(conversation.selection!==data.selection)toast('已保存模型连接，请核对右上角当前助手。',true);
+    }finally{
+      switching=false;
+      if(expected===data.selection)expected='';
+      updateComposer();
     }
   }
   function adopt(next,runs=[]){
@@ -204,6 +237,23 @@ const connections=(()=>{
     $('#chat-info .runtime-status')?.toggleAttribute('hidden',next.textOnly);
     savedRuns=runs;paintRuns();
   }
+  let refreshing=false;
+  async function refreshSettings(){
+    // 配置页只核对连接状态和用量。回到会话时再按原游标增量读历史和审批。
+    const snapshot=conversation,before=config;
+    const skip=()=>$('#view-secretary').hidden||secretaryLoading||switching||preparing||sendingOwner||checkingReceipt||setupBusy;
+    if(refreshing||skip())return;
+    refreshing=true;
+    try{
+      const {current:provider,...state}=await ws('connections',{action:'list'});
+      if(skip()||snapshot!==conversation||before!==config)return;
+      const selected=state.providers.find(p=>p.id===provider);
+      if(!selected)return;
+      const {name,textOnly,nativeThreads}=selected;
+      adopt({...conversation,...state,provider,name,textOnly,nativeThreads},savedRuns);
+      paint();
+    }finally{refreshing=false}
+  }
   function paintRuns(){
     const box=$('#owner-runs');
     const key=run=>JSON.stringify([run.jobId,run.turnId]);
@@ -217,8 +267,9 @@ const connections=(()=>{
       const row=document.createElement('div'),title=document.createElement('strong');
       const state=document.createElement('span'),button=document.createElement('button');
       const background=run.provider!==conversation.provider;
-      const label=run.name+' · '+(run.preview||eventType(run.type)?.name||'当前任务');
-      title.textContent=label;
+      const provider=entries().find(p=>p.id===run.provider);
+      const label=(provider?.modelApi?modelApi.label(provider):run.name)+' · '+(run.preview||eventType(run.type)?.name||'当前任务');
+      title.textContent=title.title=label;
       state.textContent=stopping.has(key(run))?'中断中…':background?'后台处理中':'处理中';
       button.type='button';button.className='interrupt-turn';
       button.textContent='中断本轮';button.dataset.interrupt=run.provider;
@@ -262,11 +313,11 @@ const connections=(()=>{
   check.onclick=()=>firstUse.refresh();
   select.onclick=()=>choose(entries().find(p=>p.id===picked));
   function verifyDraft(){
-    if(externalDraft&&!confirm('当前助手已变化。确认将这份草稿发送给 '+conversation.name+' 吗？'))return false;
+    if(externalDraft&&!confirm('当前助手已变化。确认将这份草稿发送给 '+providerLabel(conversation.provider)+' 吗？'))return false;
     externalDraft=false;return true;
   }
   ownerText.addEventListener('input',()=>{if(!ownerText.value)externalDraft=false});
-  return {adopt,paint,paintProcessor,processorEdited:()=>processorEdited,choose,current,entries,openMenu,verifyDraft,
+  return {adopt,paint,paintProcessor,refreshSettings,modelSaved,picked:pickedEntry,title,processorEdited:()=>processorEdited,choose,current,entries,openMenu,verifyDraft,
     review:id=>choose(entries().find(p=>p.id===id),false,true),
     busy:()=>switching||!!preparing||!!expected,running:()=>savedRuns.some(r=>r.provider===conversation.provider),
     load:()=>{picked=conversation.provider;paint()}};

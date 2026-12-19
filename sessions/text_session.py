@@ -1,4 +1,4 @@
-"""按轮调用本地 CLI 的持久队列。纯对话模式由运行层代查规则。"""
+"""按轮调用助手的持久队列。纯对话模式由运行层代查规则。"""
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
@@ -9,8 +9,7 @@ import threading
 from events.catalog import event_definition
 from events.impl.chat import CHAT_SOURCE, OWNER_MESSAGE
 from . import turn_control
-from .agent_cli import Cancelled, ConnectionIssue, LocalCLI
-from .access import TextSetup
+from .agent_cli import Cancelled, ConnectionIssue, RejectedRequest, TurnAssistant
 from .log import SessionLog
 
 
@@ -23,7 +22,7 @@ def require_lookup(document):
 
 
 class LocalSession(SessionLog):
-    def __init__(self, config, directory, engine: LocalCLI):
+    def __init__(self, config, directory, engine: TurnAssistant):
         self.config, self.engine = config, engine
         self.initialize_log(directory)
         with self.db() as db:
@@ -31,10 +30,12 @@ class LocalSession(SessionLog):
         self.thread_id = self.meta('threadId') or self.meta('threadId', 'chat-' + secrets.token_hex(16))
         self.lock = threading.RLock()
         self.stopping = threading.Event()
-        self.first_use = TextSetup(engine, self.stopping)
+        self.first_use = engine.access(self.stopping)
         self.wakeup = threading.Event()
         self.active = None
+        self.paused = False
         self.worker = threading.Thread(target=self.run, daemon=True)
+        self.dormant = False
         self.error = ''
 
     def start(self):
@@ -44,7 +45,23 @@ class LocalSession(SessionLog):
             db.execute("DELETE FROM meta WHERE key='preparingJob'")
             db.execute("""UPDATE jobs SET status='uncertain',error='处理时服务退出，请核对结果。不会自动重发。'
                           WHERE status='running'""")
-        self.worker.start()
+        # 连接可以长期保留历史。没有待办时不为每条历史连接常驻一个轮询线程。
+        with self.lock, self.db() as db:
+            self.dormant = hasattr(self, 'conversations') and not db.execute(
+                "SELECT 1 FROM jobs WHERE status='pending' LIMIT 1").fetchone()
+            if not self.dormant:
+                self.worker.start()
+
+    def notify_work(self):
+        with self.lock:
+            self.wakeup.set()
+            if self.dormant and not self.stopping.is_set():
+                self.dormant = False
+                self.worker = threading.Thread(target=self.run, daemon=True)
+                self.worker.start()
+
+    def running_job(self):
+        return None if self.dormant else super().running_job()
 
     def close(self):
         with self.lock:
@@ -63,7 +80,7 @@ class LocalSession(SessionLog):
             db.execute('INSERT OR IGNORE INTO jobs (id,event,status,created_at) VALUES (?,?,?,?)',
                        (event.id, json.dumps(asdict(event), ensure_ascii=False), 'pending',
                         datetime.now(timezone.utc).isoformat()))
-        self.wakeup.set()
+        self.notify_work()
 
     def snapshot(self):
         with self.lock, self.db() as db:
@@ -99,7 +116,7 @@ class LocalSession(SessionLog):
                                  ('pending' if action == 'retry' else 'skipped', int(action=='retry'), ident, turn, status))
             if not changed.rowcount:
                 raise ValueError('消息轮次或结果已变化，请刷新核对')
-        self.wakeup.set()
+        self.notify_work()
 
     def text_prompt(self, job):
         doc = self.config.read()
@@ -122,15 +139,20 @@ class LocalSession(SessionLog):
         return json.dumps(dict(handlingRules=rules['handlingRules'], history=history[::-1],
                                event=dict(type=event['type'], data=event['data'])), ensure_ascii=False)
 
-    def enabled(self, job):
-        return True
+    def _next_job(self, db):
+        return turn_control.next_job(db)
 
     def _claim(self):
         with self.lock, self.db() as db:
-            if self.stopping.is_set() or db.execute("SELECT 1 FROM jobs WHERE status='uncertain' LIMIT 1").fetchone():
+            self.paused = False
+            # 先查状态索引。空闲时不读连接；暂停时不解析整批事件或为优先级排序。
+            if (self.stopping.is_set() or
+                    not db.execute("SELECT 1 FROM jobs WHERE status='pending' LIMIT 1").fetchone() or
+                    db.execute("SELECT 1 FROM jobs WHERE status='uncertain' LIMIT 1").fetchone()):
                 return None
-            job = turn_control.next_job(db)
-            if not job or not self.enabled(job):
+            job = None if self.engine.paused() else self._next_job(db)
+            self.paused = job is None
+            if self.paused:
                 return None
             sequence = int(self.meta('lastTurn') or 0) + 1
             if not db.execute("""UPDATE jobs SET status='running',turn_id=?
@@ -153,7 +175,7 @@ class LocalSession(SessionLog):
         ident, cancel = self.active
         sent = False
 
-        def before_send():
+        def before_send(reserve=None):
             nonlocal sent
             if sent:
                 raise ConnectionIssue('protocol')
@@ -161,9 +183,11 @@ class LocalSession(SessionLog):
             with self.lock, self.db() as db:
                 if cancel.is_set():
                     raise Cancelled()
-                # 在交给 CLI 前持久化发送边界，重启只把可能已提交的轮次归为待核对。
+                # 先取得队列写锁。若提交前的校验失败，发送标记随本次事务一起回滚。
                 if not db.execute("DELETE FROM meta WHERE key='preparingJob' AND value=?", (ident,)).rowcount:
                     raise ConnectionIssue('protocol')
+                if reserve is not None:
+                    reserve()
             sent = True
 
         access = getattr(self, 'account_access', self.first_use)
@@ -179,10 +203,13 @@ class LocalSession(SessionLog):
         except Exception as exc:
             answer = ''
             if isinstance(exc, ConnectionIssue):
-                access.connection_lost(generation, exc.phase)
-            status = 'uncertain' if sent else 'failed'
+                access.connection_lost(generation if exc.generation is None else exc.generation, exc.phase)
+            status = 'uncertain' if sent and not isinstance(exc, RejectedRequest) else 'failed'
             error = str(exc) if isinstance(exc, ConnectionIssue) else '会话处理失败，请检查助手连接和事件定义查询权限。'
-            if sent:
+            if status == 'failed' and isinstance(exc, ConnectionIssue) and exc.phase in ('modelLimit', 'disabled'):
+                # 领取后额度用完或秘书停用。未提交的任务保留原位置，恢复后重新核对。
+                status, error = 'pending', ''
+            if status == 'uncertain':
                 error += ' 消息可能已送达，请核对后跳过，不会自动重发。'
         with self.lock, self.db() as db:
             db.execute("""UPDATE jobs SET status=?,answer=?,error=? WHERE id=? AND status='running'""",
@@ -204,7 +231,13 @@ class LocalSession(SessionLog):
                     self.active = None
                     self.error = '本机会话记录读写失败，已暂停。请检查磁盘后重启工作台。'
                 return
-            self.wakeup.wait(getattr(self, 'check_interval', None))
+            if not self.paused and hasattr(self, 'conversations'):
+                with self.lock:
+                    if self.wakeup.is_set():
+                        continue
+                    self.dormant = True
+                    return
+            self.wakeup.wait(2 if self.paused else None)
 
 
 class TextSession(LocalSession):

@@ -1,10 +1,10 @@
-"""按轮启动的工具助手。工作台持久保存逻辑会话，CLI 进程只接收当轮上下文。"""
+"""按轮启动的工具助手。工作台持久保存逻辑会话，助手只接收当轮上下文。"""
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import sqlite3
 
-from .agent_cli import ConnectionIssue
+from .agent_cli import ConnectionIssue, RejectedRequest
 from .text_session import LocalSession, require_lookup
 from .tool_turn import ToolTurn, encoded, offer
 from .transparency import LOCAL_RULES, fingerprint
@@ -12,8 +12,6 @@ from .work_session import WorkspaceSession
 
 
 class ToolSession(WorkspaceSession, LocalSession):
-    check_interval = .5
-
     def __init__(self, config, directory, engine):
         super().__init__(config, directory, engine)
         self.identity_task_id = 'secretary'
@@ -37,9 +35,6 @@ class ToolSession(WorkspaceSession, LocalSession):
     def bind(self, agents, messenger):
         self.agents, self.messenger = agents, messenger
         self.account_access = agents.secretary.first_use
-        if self.identity_task_id != 'secretary':
-            # 子任务的队列只由入队、人工恢复和关闭唤醒，闲置持锁期间无需轮询。
-            self.check_interval = None
         self.agent_bridge = dict(url=agents.bridge_url, canReport=bool(
             getattr(self, 'caller_context', {}).get('callerThreadId')))
 
@@ -65,11 +60,29 @@ class ToolSession(WorkspaceSession, LocalSession):
             self.lease.close()
             self.lease = None
 
-    def enabled(self, job):
-        return self.config.read()['secretary']['enabled'] or self.meta('text:' + job['id']) == '1'
+    def _workspace_enabled(self):
+        # 受托会话的 self.config 是委派时的模板。全局开关始终读取发起工作台的最新版本。
+        config = self.config if self.identity_task_id == 'secretary' else self.agents.config
+        return config.read()['secretary']['enabled']
+
+    def _next_job(self, db):
+        if self._workspace_enabled():
+            return super()._next_job(db)
+        # v0.5 已入队的纯文字消息不依赖秘书开关，仍按原队列顺序处理。
+        if self.identity_task_id == 'secretary' and db.execute(
+                """SELECT 1 FROM meta WHERE key GLOB 'text:*' AND value='1'
+                   AND EXISTS (SELECT 1 FROM jobs WHERE id=substr(meta.key,6) AND status='pending')
+                   LIMIT 1""").fetchone():
+            job = super()._next_job(db)
+            if job and self.meta('text:' + job['id']) == '1':
+                return job
+        return None
 
     def check_send(self, job):
-        if not self.owns_lock or not self.enabled(job):
+        if not self.owns_lock:
+            raise ConnectionIssue('restricted')
+        if not self._workspace_enabled() and not (
+                self.identity_task_id == 'secretary' and self.meta('text:' + job['id']) == '1'):
             raise ConnectionIssue('disabled')
         if self.identity_task_id == 'secretary':
             require_lookup(self.config.read())
@@ -130,8 +143,19 @@ class ToolSession(WorkspaceSession, LocalSession):
                 db.execute("UPDATE jobs SET timeline='[]', execution_config=? WHERE id=?",
                            (encoded(request), job['id']))
 
-            def submitted():
-                before_send()
+            def submitted(reserve=None):
+                if reserve is None:
+                    before_send()
+                else:
+                    def check_and_reserve():
+                        # 领取后可能等待队列写锁，取得锁后复查工作台的当前开关。
+                        if not self._workspace_enabled():
+                            raise ConnectionIssue('disabled')
+                        reserve()
+
+                    before_send(check_and_reserve)
+                    if not self._workspace_enabled():
+                        raise RejectedRequest('disabled')
                 self.active_settings = settings
                 turn.started = True
 

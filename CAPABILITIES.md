@@ -13,6 +13,7 @@
 
 ## 需要时再接入
 
+- [模型 API](README.md#只用模型-api) 可直接接入 [DeepSeek](https://api-docs.deepseek.com/zh-cn/)、[阿里云百炼](https://help.aliyun.com/zh/model-studio/base-url)或兼容的 Chat Completions 接口。本人在右上角连接，验证工具调用后即可配置、执行和委派。密钥只填在专用连接窗口。
 - [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) 用于对话和自动任务。周报提醒和会议待办无需额外接入。
 - [CodeBuddy Code](https://www.workbuddy.cn/docs/cli/installation) 可单独用于对话、配置、工作台工具、自动任务和委派。右上角切换对话助手，在「秘书配置」选择自动任务助手。两边的聊天内容不会自动互传。
 - [钉钉 CLI](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71) 用于接收消息。取得企业授权后在会话里按需安装并登录。手动接入见[扩展手册](EXTENDING.md#gitlab-与钉钉)。

@@ -21,7 +21,8 @@ function nativeProvider(key){
   return !key||connections.entries().some(p=>p.id===key&&p.nativeThreads);
 }
 function providerLabel(key){
-  return connections.entries().find(p=>p.id===key)?.shortName||key||'助手';
+  const provider=connections.entries().find(p=>p.id===key);
+  return provider?connections.title(provider):key||'助手';
 }
 function agentFeedback(job,agentName,time){
   const data=job.event.data;
@@ -159,7 +160,7 @@ function renderConversation(prepend=false){
   }
 }
 // 各助手使用各自的原生会话与本机游标。仅浏览器合并展示记录。
-const moreHistory=new Map();
+const moreHistory=new Map(),inactiveHistory=new Map();
 const recordFor=key=>secretaryMessages.get(key)||secretaryMessages.get(Number(key));
 const compareRecord=(a,b)=>a.created_at.localeCompare(b.created_at)||a.localSequence-b.localSequence||
   String(a.provider).localeCompare(String(b.provider));
@@ -168,6 +169,9 @@ async function loadConversation(older=false){
   const sources=conversation.providers.length?conversation.providers:[conversation];
   const pages=await Promise.all(sources.map(async provider=>{
     const id=provider.id||provider.provider;
+    // 只复用本页已成功合并的停用档案。缺少标记、首次读取和向前翻页仍取历史。
+    const revision=provider.modelApi&&provider.phase==='keyRequired'?provider.historyRevision:null;
+    if(!older&&loaded&&revision&&inactiveHistory.get(id)===revision)return;
     const items=[...secretaryMessages.values()].filter(item=>item.provider===id).sort((a,b)=>a.localSequence-b.localSequence);
     // 分页已明确指向某个助手，切换期间也能读取它的原有历史。提交仍严格校验选择标识。
     const params=new URLSearchParams(provider.id?{provider:id}:{selection});
@@ -176,7 +180,7 @@ async function loadConversation(older=false){
       for(const item of page.items){
         const localSequence=item.sequence;
         const sequence=provider.nativeThreads?localSequence:id+':'+localSequence;
-        batch.push({...item,localSequence,sequence,provider:id,assistantName:provider.name,textOnly:provider.textOnly});
+        batch.push({...item,localSequence,sequence,provider:id,assistantName:provider.modelApi?modelApi.label(provider):provider.name,textOnly:provider.textOnly});
       }
     }
     if(older){
@@ -200,14 +204,18 @@ async function loadConversation(older=false){
       if(!params.has('after')||!page.hasMore||!page.items.length)break;
       params.set('after',page.items.at(-1).sequence+1);
     }while(true);
-    return {id,batch,hasMore:params.has('after')?moreHistory.get(id):page.hasMore};
+    return {id,batch,revision,hasMore:params.has('after')?moreHistory.get(id):page.hasMore};
   }));
   if(selection!==conversation.selection)return;
-  if(!loaded)moreHistory.clear();
+  if(!loaded){moreHistory.clear();inactiveHistory.clear()}
   for(const page of pages){
     if(!page)continue;
     moreHistory.set(page.id,page.hasMore);
     for(const item of page.batch)secretaryMessages.set(item.sequence,item);
+    if(!older){
+      if(page.revision)inactiveHistory.set(page.id,page.revision);
+      else inactiveHistory.delete(page.id);
+    }
   }
   secretaryHasOlder=[...moreHistory.values()].some(Boolean);
   renderConversation(older);secretaryHistoryLoaded=true;
@@ -237,14 +245,24 @@ function updateComposer(){
   ownerSteer.disabled=ownerPriority.disabled=ownerSend.disabled=blocked;
   $('#owner-receipt').hidden=sendingOwner||pendingSubmission(ownerText.value.trim())?.mode!=='queue';
   $('#owner-receipt').disabled=sendingOwner||checkingReceipt;
-  const limited=firstUse.limited();
+  const direct=connections.current()?.modelApi;
+  const limited=!direct&&firstUse.limited();
   ownerSend.formNoValidate=limited;
   if(limited)ownerSend.disabled=sendingOwner||checkingReceipt||firstUse.busy()||connections.busy();
   ownerSend.querySelector('span').textContent=limited?'切换助手':checkingReceipt?'核对中…':sendingOwner?'发送中…':enable?'启用并发送':busy?'排到队尾':'发送';
   ownerSend.title=limited?'选择可用的助手':enable?'确认启用后发送':busy?'作为新任务，排在所有等待中的消息后（Enter）':'发送（Enter）';
-  $('#owner-hint').textContent=!conversation.nativeThreads&&(enable||reviewConnection)?'使用 '+providerLabel(conversation.provider)+' 和已授权工具，可能消耗额度':
+  const hint=$('#owner-hint');
+  hint.textContent=direct?
+    firstUse.limited()?(ownerText.value?'草稿尚未发送':'今日调用已暂停'):
+    (conversation.textOnly?'仅对话 · ':'')+(direct.service==='custom'?'可能按量计费':'按 API 用量计费')+' · '+modelApi.count(conversation.modelUsage):
+    !conversation.nativeThreads&&(enable||reviewConnection)?'使用 '+providerLabel(conversation.provider)+' 和已授权工具，可能消耗额度':
     enable?'发送前需确认启用 '+conversation.name:
     busy?(ownerBacklog?ownerBacklog+' 条等待 · 优先消息排在普通消息前，':'')+'Enter 排到队尾':'Enter 发送，Shift + Enter 换行';
+  if(direct?.service==='custom'&&connections.entries().some(p=>p.id!==conversation.provider&&p.shortName===connections.current().shortName)){
+    const target=document.createElement('span');
+    target.textContent=target.title=direct.base;
+    hint.prepend(target);
+  }
 }
 function growComposer(){
   ownerText.style.height='auto';
@@ -292,7 +310,7 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
     (old?.mode==='steer'&&old.payload.turnId!==ownerTurn.turnId));
   if(changed&&!confirm('原轮次已结束。要把补充说明另发给现在的任务“'+targetName(ownerTurn)+'”吗？'))return;
   // 按钮已明确标注「启用并发送」和费用。首次用 Enter 时仍需确认。
-  if(enable&&!explicit&&!receiptOnly&&!confirm('启用秘书并发送这条消息？消息将交给本机 '+conversation.name+' 处理，可能消耗额度。启用后可在「秘书配置」中停用。'))return;
+  if(enable&&!explicit&&!receiptOnly&&!confirm('启用秘书并发送这条消息？消息将交给 '+providerLabel(conversation.provider)+' 处理，可能消耗额度。启用后可在「秘书配置」中停用。'))return;
   if(old&&old.mode!==mode) {
     if(!confirm('上一条消息的结果尚未核实。更换发送方式可能重复执行，仍要另发一条吗？'))return;
   }
@@ -322,7 +340,7 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
       if(!prior.jobStatus&&['unknown','pending','failed'].includes(prior.state)){
         if(old.payload.answerTo&&(setupReview?.id!==old.payload.answerTo||old.payload.threadId!==payload.threadId))
           throw Error('原问题已变化。请核对当前问题后重新回答。');
-        if(!confirm('未查到这条消息入队。配置或会话已变化，确认按当前设置重试发送给 '+conversation.name+' 吗？'))return;
+        if(!confirm('未查到这条消息入队。配置或会话已变化，确认按当前设置重试发送给 '+providerLabel(conversation.provider)+' 吗？'))return;
         const refreshed={...payload,requestKey:old.payload.requestKey};
         if(old.payload.answerTo)refreshed.answerTo=old.payload.answerTo;
         pendingOwner.payload=refreshed;
@@ -585,19 +603,24 @@ $('#secretary-form').onsubmit=event=>{
     const settings={...secretaryEditor.read(config.secretary),enabled:form.elements.enabled.checked,
       cwd:form.elements.cwd.disabled?config.secretary.cwd:form.elements.cwd.value,
       eventInstructions:form.elements.eventInstructions.value,mcpServers:structuredClone(config.secretary.mcpServers)};
-    const processor=connections.entries().find(p=>p.id===form.elements.automationProvider?.value);
-    if(conversation.providers.length&&!processor)throw Error('请先选择自动任务的执行助手。');
-    if(processor){
-      const previous=config.automationProvider||conversation.automationProvider;
-      if(processor.id!==previous||settings.enabled&&!config.secretary.enabled){
-        if(!firstUse.ready(processor))throw Error('请先在上方连接 '+processor.shortName+'，再保存配置。');
-        if(processor.id!==previous&&!confirm('将新触发的自动任务交给 '+processor.shortName+'？\n事件内容会发送给该助手配置的模型，可能消耗额度。已接收的任务、回报和审批继续由原助手处理。'))return;
+    const previous=next.automationProvider||conversation.automationProvider;
+    const enabling=settings.enabled&&!next.secretary.enabled;
+    // 修改指令等字段不重写已有绑定。只有主动改选或首次启用且尚未绑定时才采用单选值。
+    const choose=connections.processorEdited()||enabling&&!next.automationProvider;
+    if((choose||enabling)&&conversation.providers.length){
+      const target=choose?form.elements.automationProvider?.value:previous;
+      const processor=connections.entries().find(p=>p.id===target&&!p.textOnly);
+      if(!processor)throw Error('请先选择自动任务的执行助手。');
+      if(processor.id!==previous||enabling){
+        if(!firstUse.ready(processor))throw Error(processor.modelApi&&processor.quota==='limited'?
+          '已达模型 API 每日上限，请先调整上限或次日再试。':'请先在上方连接 '+connections.title(processor)+'，再保存配置。');
+        if(processor.id!==previous&&!confirm('将新触发的自动任务交给 '+connections.title(processor)+'？\n事件内容会发送给该助手配置的模型，可能消耗额度。已接收的任务、回报和审批继续由原助手处理。'))return;
       }
-      if(config.automationProvider||processor.id!==previous||settings.enabled||connections.processorEdited())
-        next.automationProvider=processor.id;
+      if(choose)next.automationProvider=processor.id;
     }
     next.secretary=settings;
     await save(next);
+    if(config.automationProvider)conversation.automationProvider=config.automationProvider;
     // 保存的是提交时的值。回包前新增的编辑仍是草稿。
     if(secretaryEdits!==submitted)return;
     clearDirty('secretary');
@@ -625,7 +648,10 @@ $('#secretary-older').onclick=()=>action(async()=>{
     resumeSecretaryRefresh();
   }
 });
-setInterval(()=>{if(!$('#view-secretary-chat').hidden)refreshSecretary().catch(error=>showError('#secretary-status-error',error));},2000);
+setInterval(()=>{
+  if(!$('#view-secretary-chat').hidden)refreshSecretary().catch(error=>showError('#secretary-status-error',error));
+  else if(!$('#view-secretary').hidden&&conversation.modelUsage)connections.refreshSettings().catch(error=>showError('#conversation-error',error));
+},2000);
 window.addEventListener('DOMContentLoaded',()=>refreshSecretary().catch(()=>{}));
 
 // 同一卡片的核对、重试和跳过不能并发，即使轮询期间重新绘制了卡片。

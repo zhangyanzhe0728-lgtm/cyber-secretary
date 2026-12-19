@@ -18,16 +18,26 @@
 
 分享时建议直接转发仓库链接。若另行打包分发，先核实具体发行物和依赖是否允许再分发。对于上述 Apache-2.0 组件，请随包提供适用的许可文本，保留相关版权和 `NOTICE` 声明，并在修改过的上游文件中标明改动。参见 [Apache-2.0 第 4 条](https://www.apache.org/licenses/LICENSE-2.0)。
 
+## 模型服务
+
+模型 API 直连通过 HTTPX 发送请求。项目不分发模型权重、账号、密钥或厂商 SDK。服务账号、模型权限、费用与数据处理条款由所选服务提供方规定。仅向允许接收相应事件和工具结果的地址提交数据。
+
+- [DeepSeek 接入文档](https://api-docs.deepseek.com/zh-cn/)和[工具调用说明](https://api-docs.deepseek.com/zh-cn/guides/tool_calls/)。
+- [阿里云百炼端点列表](https://help.aliyun.com/zh/model-studio/base-url)、[密钥与地域](https://help.aliyun.com/zh/model-studio/get-api-key)和[工具调用说明](https://help.aliyun.com/zh/model-studio/qwen-function-calling)。
+- 自定义服务采用 Chat Completions 格式。接口兼容不代表模型能力、数据策略或计费规则相同。
+
 ## Python 运行依赖
 
 版本范围见 [requirements.txt](requirements.txt)。以下列出直接依赖和本次 Windows 验证环境的安装结果，其他系统、Python 版本或安装日期可能解析到不同版本。发布包不内置这些包或虚拟环境。
 
 | 组件 | 用途 | 验证版本 | 包元数据中的许可 |
 | --- | --- | --- | --- |
-| [regex](https://pypi.org/project/regex/) | 限时正则匹配 | 2026.12.10 | Apache-2.0 AND CNRI-Python |
+| [regex](https://pypi.org/project/regex/) | 限时正则匹配 | 2026.12.19 | Apache-2.0 AND CNRI-Python |
 | [tzdata](https://pypi.org/project/tzdata/) | 时区数据 | 2026.6 | Apache-2.0 |
 | [Pillow](https://pypi.org/project/pillow/) | 图片处理 | 13.0.0 | MIT-CMU |
-| [HTTPX](https://pypi.org/project/httpx/) | GitLab 等 HTTP 请求 | 0.29.0 | BSD-3-Clause |
+| [HTTPX](https://pypi.org/project/httpx/) | 模型、GitLab 等 HTTP 请求 | 0.29.0 | BSD-3-Clause |
+| [pywin32](https://pypi.org/project/pywin32/) | 仅 Windows，系统凭据管理器 | 312 | PSF，另见 [Win32 扩展许可](https://github.com/mhammond/pywin32/blob/main/win32/License.txt) |
+| [keyring](https://keyring.readthedocs.io/en/latest/) | 仅 macOS，系统钥匙串 | 未在 Mac 真机验证 | [MIT](https://github.com/jaraco/keyring/blob/main/pyproject.toml) |
 | [MCP Python SDK](https://pypi.org/project/mcp/) | 外部 MCP 接入 | 1.30.0 | MIT |
 
 用项目解释器运行 `python -m pip list` 查看实际版本。直接与间接依赖的完整许可请核对所安装的发行包及其声明。

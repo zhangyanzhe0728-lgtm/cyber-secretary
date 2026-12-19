@@ -28,7 +28,9 @@ def validate_config(document: dict) -> dict:
         raise ValueError('配置需要 revision、dingtalk、sources、subscriptions、secretary、agentTools，请刷新页面后重试')
     if 'automationProvider' in document:
         from sessions.agent_cli import registered
-        if document['automationProvider'] not in [cli.key for cli in registered() if not cli.text_only]:
+        from sessions.model_store import valid_id
+        if (not valid_id(document['automationProvider']) and
+                document['automationProvider'] not in [cli.key for cli in registered() if not cli.text_only]):
             raise ValueError('请选择支持自动任务的助手')
     validate_settings(document['secretary'])
     validate_event_handling(document.get('eventHandlingRules', {}))
@@ -147,37 +149,76 @@ def assess_sample(doc, sample):
 
 def missing_tools(doc, sub):
     """声明需求不能授予权限。试配只检查装配情况，不调用工具。"""
+    missing, unsupported = _tool_gaps(doc, sub)
+    return missing | unsupported
+
+
+def _tool_gaps(doc, sub):
+    """分开记录未授权和执行助手无法接收的输出，切换助手时仅检查后者。"""
     from integrations.external import exposed, agent_extensions, local_agent_names
+    from sessions.model_store import valid_id
+    from sessions.tools import tool_output
+    outputs = None
+    if valid_id(doc.get('automationProvider')):
+        from sessions.model_api import ToolModel
+        outputs = ToolModel.output_types
+    missing, unsupported = set(), set()
+
+    def check(required, allowed, reachable=True):
+        missing.update(required - allowed)
+        if reachable and outputs is not None:
+            unsupported.update(name for name in required & allowed if tool_output(name) not in outputs)
+
     available = doc['secretary']['availableTools']
     events = doc['secretary']['mcpServers']['events']
     names = {t['name'] for t in events['tools'] if t['name'] in available and events['enabled']}
     names.update(t['name'] for t in doc['agentTools'] if t['enabled'] and t['id'] in available)
     names.update(t['name'] for t,_ in exposed(doc))
-    missing = (set(sub.get('tools',[])) | {'get_event_definition'}) - names
+    direct = set(sub.get('tools', [])) | {'get_event_definition'}
+    if sub.get('delivery') == 'origin' or sub.get('grants'):
+        direct.add('reply_dingtalk_message')
+    check(direct, names)
     # 委派只看各自模板的授权。下级工具不必同时授权给秘书，但必须启用且可供上级调用。
     agents = {a['id']: a for a in doc.get('agentTools', [])}
     builtin = {t['name'] for t in events['tools'] if events['enabled']}
     local_names = local_agent_names()
-    pending = [a for a in agents.values() if a['name'] in sub.get('tools', [])]
+    pending = [(a, a['name'] in names) for a in agents.values() if a['name'] in direct]
     seen = set()
     while pending:
-        agent = pending.pop()
-        if agent['id'] in seen:
+        agent, reachable = pending.pop()
+        scope = (agent['id'], reachable)
+        if scope in seen:
             continue
-        seen.add(agent['id'])
+        seen.add(scope)
         required = set(agent['availableTools'])
         local = required & local_names
-        missing.update(local - {d['name'] for d,_ in agent_extensions(doc, agent['id'], local)})
-        missing.update((required & BUILTIN_TOOL_NAMES) - builtin)
+        check(local, {d['name'] for d,_ in agent_extensions(doc, agent['id'], local)}, reachable)
+        check(required & BUILTIN_TOOL_NAMES, builtin, reachable)
         for ident in required & agents.keys():
             child = agents[ident]
             if not child['enabled'] or child.get('subscriptionOnly'):
                 missing.add(child['name'])
             else:
-                pending.append(child)
-    if (sub.get('delivery') == 'origin' or sub.get('grants')) and 'reply_dingtalk_message' not in names:
-        missing.add('reply_dingtalk_message')
-    return missing
+                check({child['name']}, {child['name']}, reachable)
+                pending.append((child, reachable))
+    return missing, unsupported
+
+
+def _check_enabled_outputs(previous, document):
+    """只阻止新产生的能力冲突。允许打开旧配置、关闭秘书、暂停或逐项修复。"""
+    unchanged = (previous.get('automationProvider') == document['automationProvider'] and
+                 (previous['secretary']['enabled'] or not document['secretary']['enabled']))
+    old = {s['id']: s for s in previous['subscriptions'] if s['enabled']} if unchanged else {}
+    for sub in document['subscriptions']:
+        if not sub['enabled']:
+            continue
+        unsupported = _tool_gaps(document, sub)[1]
+        if unsupported and sub['id'] in old:
+            unsupported -= _tool_gaps(previous, old[sub['id']])[1]
+        if unsupported:
+            tools = '、'.join(sorted(unsupported))
+            raise ConfigurationConflict(f"订阅「{sub.get('name') or sub['id']}」需要 {tools}。"
+                                        "当前自动任务助手不支持该工具的返回类型，请更换执行助手或暂停该订阅。")
 
 
 def initial_config():
@@ -239,6 +280,11 @@ class ConfigStore:
                 self._mailbox = Mailbox(self)
             return self._mailbox
 
+    @property
+    def secretary_enabled(self) -> bool:
+        # save 在写入成功后整体替换快照。出站前只取这个开关，避免等待配置锁或复制整份配置。
+        return self._document['secretary']['enabled']
+
     def read(self) -> dict:
         with self.lock:
             return deepcopy(self._document)
@@ -246,8 +292,15 @@ class ConfigStore:
     def save(self, document: dict) -> dict:
         document = deepcopy(validate_config(document))
         with self.lock:
+            from sessions.model_store import valid_id
+            provider = document.get('automationProvider')
+            if (valid_id(provider) and provider != self._document.get('automationProvider')
+                    and 'chat/' + provider not in self.journal.secretary_targets):
+                raise ConfigurationConflict('请先在工作台验证模型的工具调用能力')
             if document['revision'] != self._document['revision']:
                 raise ConfigurationConflict('配置已被其他页面修改，请重新加载后再编辑')
+            if valid_id(provider):
+                _check_enabled_outputs(self._document, document)
             if not any(source['kind'] == AGENT_SOURCE['kind'] and source['id'] == self.agent_source_id
                        for source in document['sources']):
                 raise ValueError('不能修改内置事件源 ID')

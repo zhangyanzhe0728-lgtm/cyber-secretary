@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"><link rel="stylesheet" href="/first-use.css"><link rel="stylesheet" href="/setup-guide.css"></head>
+<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"><link rel="stylesheet" href="/first-use.css"><link rel="stylesheet" href="/setup-guide.css"><link rel="stylesheet" href="/model-api.css"></head>
 <body>
 <aside id="sidebar">
 <div class="brand"><span class="brand-mark">S</span><div>赛博秘书</div></div>
@@ -14,7 +14,7 @@
 <button id="first-flag" type="button" aria-controls="assistant-menu" aria-expanded="false"><span id="conversation-name">检测助手</span><span id="assistant-plan" hidden></span><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="m3 6 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
 <div id="assistant-menu" role="group" aria-label="切换助手" hidden>
 <div id="assistant-list"></div><p id="assistant-hint"></p>
-<div class="assistant-menu-actions"><button id="assistant-refresh" type="button" class="quiet">重新检测</button><button id="chat-settings" type="button" class="quiet">连接设置</button></div></div></div></div>
+<div class="assistant-menu-actions"><button id="assistant-refresh" type="button" class="quiet">重新检测</button><button type="button" class="quiet" data-model-open>连接模型 API</button><button id="chat-settings" type="button" class="quiet">连接设置</button></div></div></div></div>
 <section id="view-inbox" hidden>
 <div class="heading"><div class="line"><h1>站内信</h1><span id="mail-summary" class="muted"></span></div>
 <div class="line"><button data-op="mailNotifications">系统通知</button><button data-op="mailRules">回执订阅</button><button data-op="mailRefresh">刷新</button></div></div>
@@ -77,7 +77,7 @@
 </section>
 <div id="chat-dock">
 <div id="assistant-start" hidden></div>
-<p id="quota-note" role="status" hidden></p>
+<p id="quota-note" role="status" hidden><span id="quota-reason"></span><button id="model-adjust" type="button" class="quiet" hidden>调整上限</button></p>
 <form id="owner-form" aria-label="给秘书发消息">
 <div id="owner-runs" aria-live="polite" hidden></div>
 <label for="owner-text" id="first-label" hidden>第一条消息</label>
@@ -122,15 +122,27 @@
 <section id="view-secretary" hidden>
 <div class="heading"><h1>秘书配置</h1><button type="button" id="return-chat" class="quiet">返回会话</button></div>
 <section id="conversation-settings" aria-labelledby="conversation-heading">
-<h2 id="conversation-heading">会话助手</h2>
+<div class="card-head"><h2 id="conversation-heading">会话助手</h2><button type="button" class="quiet" data-model-open>连接模型 API</button></div>
 <div id="conversation-choices" role="group" aria-label="选择会话助手"></div>
 <div id="conversation-note" aria-live="polite"></div>
 <div class="conversation-actions">
 <span id="conversation-current" class="muted"></span>
+<button type="button" id="model-forget" class="quiet" hidden>移除密钥</button>
+<button type="button" id="model-update" hidden>更新密钥</button>
 <button type="button" id="conversation-check" hidden>重新检测</button>
 <button type="button" id="conversation-select" class="primary" disabled>正在读取</button>
 </div>
 <p id="conversation-error" class="form-error" role="alert" hidden></p>
+</section>
+<section id="model-usage" aria-labelledby="usage-heading" class="source-card" hidden>
+<div class="card-head"><h2 id="usage-heading">模型 API 用量</h2><span id="usage-today" role="status"></span></div>
+<div class="model-usage-line">
+  <label for="usage-limit">每日请求上限</label><input id="usage-limit" type="number" min="3" max="10000" required step="1" inputmode="numeric" aria-describedby="usage-help"><span>次</span>
+  <button type="button" class="quiet" id="usage-add">增加 50 次</button>
+  <button type="button" id="usage-save" disabled>保存上限</button>
+</div>
+<small id="usage-help">所有模型 API 共用。每次模型请求都计数，包括连接检测和回传工具结果。达到上限后暂停，本机次日零点恢复。</small>
+<p id="usage-error" class="form-error" role="alert" hidden></p>
 </section>
 <h2>自动任务</h2>
 <form id="secretary-form" class="source-card">
@@ -165,6 +177,53 @@
 <div class="dialog-actions" hidden><button type="submit" class="primary">保存工具配置</button></div>
 </form>
 </section>
+<dialog id="model-dialog" aria-labelledby="model-title" aria-describedby="model-subtitle">
+<header>
+  <span class="assistant-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 8V3m8 5V3M5 8h14M7 8v4a5 5 0 0 0 10 0V8m-5 9v1a3 3 0 0 1-3 3H6"/></svg></span>
+  <div><h2 id="model-title">连接模型 API</h2><p id="model-subtitle"></p></div>
+  <button type="button" class="close" aria-label="关闭模型连接" id="model-close">×</button>
+</header>
+<div id="model-body" hidden>
+  <div class="model-pair">
+    <label>模型服务<select id="model-service"></select></label>
+    <div><label id="model-model-label" for="model-model">模型</label><select id="model-model"></select><input id="model-custom" placeholder="填写模型 ID" spellcheck="false" autocomplete="off" required hidden></div>
+  </div>
+  <label id="model-custom-base" hidden>服务地址 <span>Base URL</span>
+    <input id="model-base" type="url" placeholder="https://models.example.com/v1" spellcheck="false" autocomplete="off" required>
+    <small>只填受信任的基础地址。检测时会将密钥发给该服务。</small>
+  </label>
+  <p id="model-existing" role="status" hidden>此模型已有连接。只需换密钥时，请在秘书配置中更新原连接。</p>
+  <div class="model-key">
+    <label for="model-secret">API Key</label>
+    <div class="model-key-field">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 8a5 5 0 1 1 4 4.9l-1.4-.5L12 15H9v3H6v3H3v-4l9.5-9.5M18 6h.01"/></svg>
+      <input id="model-secret" type="password" placeholder="粘贴 API Key" aria-describedby="model-privacy" autocomplete="off" spellcheck="false" autocapitalize="none" required>
+      <button class="quiet" type="button" id="model-clear" aria-label="清空密钥" hidden>清空</button>
+    </div>
+    <small id="model-privacy"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 2 9 4v5q0 7-9 11-9-4-9-11V6zM8 12l3 3 5-6"/></svg><span>密钥由本机系统保管，不写入项目配置。</span></small>
+  </div>
+  <details id="model-options">
+    <summary><span id="model-option-title">连接与用量设置</span><span id="model-option-limit"></span></summary>
+    <div class="model-options-body">
+      <div id="model-address"><strong>服务地址</strong> <span></span></div>
+      <div class="model-usage-line">
+        <label for="model-limit">每日请求上限</label><input id="model-limit" type="number" required min="3" max="10000" step="1" inputmode="numeric"><span>次</span>
+        <button type="button" class="quiet" id="model-change-limit">单独保存上限</button>
+      </div>
+      <small id="model-count"></small>
+    </div>
+  </details>
+</div>
+<div id="model-result" role="status"></div>
+<div id="model-error" role="alert" hidden></div>
+<footer id="model-footer">
+  <p id="model-hint"></p>
+  <button type="button" class="quiet" id="model-edit" hidden>重新编辑</button>
+  <button type="button" class="primary" id="model-test" disabled>检测连接</button>
+  <button type="button" class="primary" id="model-save" hidden>保存并使用</button>
+</footer>
+</dialog>
+
 <dialog id="assistant-dialog" aria-labelledby="assistant-title">
 <div class="wizard-top"><h2 id="assistant-title"></h2><button class="quiet" type="button" id="assistant-close" aria-label="关闭接入窗口">×</button></div>
 <ol class="assistant-steps"><li>安装</li><li>账号授权</li><li>连接检测</li></ol>
@@ -286,4 +345,4 @@
 <dialog id="wizard" aria-labelledby="wizard-title"></dialog>
 <div id="toast" role="status" hidden></div><script src="/connectors.js"></script><script src="/app.js"></script><script src="/runtime.js"></script><script src="/session-settings.js"></script><script src="/reports.js"></script><script src="/secretary.js"></script><script src="/tools.js"></script>
 <script src="/workspace.js"></script><script src="/business.js"></script><script src="/activity.js"></script>
-<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/inbox.js"></script></body></html>
+<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/inbox.js"></script></body></html>

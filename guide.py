@@ -15,7 +15,8 @@ DEFAULT_CONFIG = ROOT / 'data' / 'config.json'
 
 def doctor():
     packages = {}
-    for name in ('regex', 'tzdata', 'Pillow', 'httpx', 'mcp'):
+    platform_packages = {'win32': ['pywin32'], 'darwin': ['keyring']}
+    for name in ['regex', 'tzdata', 'Pillow', 'httpx', 'mcp'] + platform_packages.get(sys.platform, []):
         try:
             packages[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
@@ -253,6 +254,10 @@ def execute(args):
                     caution='暂停不删除记录、撤销全局权限或终止已入队的任务。')
     plan = json.loads(args.plan.read_text('utf-8-sig'), object_pairs_hook=unique_objects)
     candidate = prepare(base, plan)
+    # 首次启用显式选择的助手也必须参与试配。保存前仍核对原工作台、权限和连接状态。
+    requested = getattr(args, 'assistant', None)
+    if requested is not None:
+        candidate['automationProvider'] = requested
     result = inspect_plan(candidate, plan)
     if args.action == 'check':
         return dict(result, mode='live-preview' if server else 'offline-preview')
@@ -266,7 +271,6 @@ def execute(args):
         candidate['secretary']['enabled'] = True
     from sessions.agent_cli import registered
     from vendor.dingtalk import installed
-    requested = getattr(args, 'assistant', None)
     if requested is not None:
         if not args.start_secretary or base['secretary']['enabled']:
             raise ValueError('只在首次启用时指定执行助手。切换已有执行助手请在秘书配置中确认')
@@ -274,11 +278,17 @@ def execute(args):
             raise ValueError('工作台已使用过其他执行助手，请在秘书配置中核对并切换')
         if base.get('automationProvider', requested) != requested:
             raise ValueError('已指定其他执行助手，请在秘书配置中核对')
-        candidate['automationProvider'] = requested
     provider = candidate.get('automationProvider')
     engine = next((cli for cli in registered() if (cli.key == provider if provider else cli.primary_queue)), None)
-    if not engine or engine.text_only or not engine.installed():
-        raise ValueError('请先在秘书配置中选择并安装自动任务助手')
+    if engine:
+        if engine.text_only or not engine.installed():
+            raise ValueError('请先在秘书配置中选择并安装自动任务助手')
+    else:
+        # 连接在工作台验证，配置助手只核对已登记的能力，不读取或探测密钥。
+        choices = server.request('secretary/status?scope=conversation')['conversation']['providers']
+        if not any(p['id'] == provider and p.get('modelApi') and not p['textOnly']
+                   and p.get('phase') == 'ready' and p.get('quota') != 'limited' for p in choices):
+            raise ValueError('请在工作台验证模型的工具调用能力并核对每日上限')
     dingtalk_ids = {s['id'] for s in candidate['sources'] if s['kind'] == 'dingtalk'}
     uses_dingtalk = (plan.get('accounts') or any(s['id'] in dingtalk_ids for s in plan.get('sources', []))
                      or any(s['match']['sourceId'] in dingtalk_ids or s.get('delivery') in ('self', 'group', 'origin')

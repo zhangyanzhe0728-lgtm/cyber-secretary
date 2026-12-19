@@ -17,7 +17,7 @@ async function loadRuntime(){
     if(sequence!==runtimeSequence)return;
     panel.replaceChildren();
     const status=document.createElement('p');status.textContent=configurationLabel(detail.configuration);panel.append(status);
-    const note=document.createElement('p');note.className='muted';note.textContent=detail.provider?'由 '+detail.startup.transport+' 处理。模型与账号沿用本机 CLI，工具按轮授权。':'这里只展示本应用提交的参数。null 使用 Codex 默认值。凭证环境值已隐藏。';panel.append(note);
+    const note=document.createElement('p');note.className='muted';note.textContent=detail.provider?'由 '+detail.startup.transport+' 处理。工具按本轮授权使用。':'这里只展示本应用提交的参数。null 使用 Codex 默认值。凭证环境值已隐藏。';panel.append(note);
     if(detail.creationSettings){
       const change=document.createElement('p');change.textContent='已有任务保留创建时的会话设置。'+(detail.templateDifferences.length?'与当前模板不同的字段：'+detail.templateDifferences.join('、'):'与当前模板的会话设置一致。');panel.append(change);
       panel.append(runtimeSection('创建时的配置快照',detail.creationSettings));

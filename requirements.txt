@@ -2,6 +2,9 @@
 regex>=2025.7.34
 tzdata>=2025.2
 Pillow>=12.2.0
-# GitLab 和可选的 HTTP MCP 客户端
+# 模型 API 密钥只写入系统凭据库
+pywin32>=310; sys_platform == 'win32'
+keyring>=25.6,<27; sys_platform == 'darwin'
+# 模型 API、GitLab 和可选的 HTTP MCP 客户端
 httpx>=0.28,<1
 mcp>=1.27,<2

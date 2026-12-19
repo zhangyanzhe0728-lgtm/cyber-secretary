@@ -111,6 +111,11 @@ def execute_tool(name, arguments, definitions, env=None):
     raise ValueError('未实现的工具：' + str(name))
 
 
+def tool_output(name):
+    """工作台内置工具的返回类型。文字协议不提供图片工具。"""
+    return 'image' if name == 'download_dingtalk_image' else 'text'
+
+
 def default_mcp_servers():
     return {'events': {'enabled': True, 'tools': [deepcopy(t) for t in TOOL_DEFINITIONS if t['name'] == 'get_event_definition']}}
 
@@ -198,7 +203,7 @@ def handle_mcp(message, definitions, env=None):
     if method == 'tools/call':
         try:
             result = execute_tool(params.get('name'), params.get('arguments', {}), definitions, env)
-            if params['name'] == 'download_dingtalk_image':
+            if tool_output(params['name']) == 'image':
                 return {'content': [result], 'isError': False}
             return {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}], 'isError': False}
         except (ValueError, TypeError, KeyError) as exc:

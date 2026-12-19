@@ -1,5 +1,5 @@
 """浏览器测试专用工作台。模拟外部进程边界，使用合成消息和临时目录。"""
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import json
 import os
 from pathlib import Path
@@ -353,6 +353,13 @@ def finish(session,turn,text):
 if __name__ == '__main__':
     if '--config' not in sys.argv or Path(sys.argv[sys.argv.index('--config') + 1]).exists():
         raise SystemExit('仅允许使用全新的测试配置')
+    if os.environ.get('SECRETARY_UI_CONTROL') == 'stdin':
+        import _thread
+        import threading
+        def wait_for_parent():
+            sys.stdin.read()
+            _thread.interrupt_main()
+        threading.Thread(target=wait_for_parent, daemon=True).start()
     directory = nullcontext()
     if os.environ.get('SECRETARY_UI_GROUP_WATCH') == '1':
         folder = Path(sys.argv[sys.argv.index('--config') + 1]).parent / 'guides'
@@ -364,6 +371,13 @@ if __name__ == '__main__':
         demo.installed = demo.logged_in = False
         directory = demo.mocks()
         directory.enter_context(patch('integrations.dingtalk.DingTalkStream.start', stream_start))
+    if os.environ.get('SECRETARY_UI_MODEL') == '1':
+        from probe_model import serve_model, MemoryVault
+        directory = ExitStack()
+        directory.enter_context(patch('sessions.model_store.SystemVault', return_value=MemoryVault()))
+        model = serve_model(directory)
+        model.secret = 'browser-fixture-only'
+        print('MODEL_PORT=' + str(model.server_port), flush=True)
     if os.environ.get('SECRETARY_UI_TOOL_TASKS') == '1':
         from datetime import datetime
         class TestClock:

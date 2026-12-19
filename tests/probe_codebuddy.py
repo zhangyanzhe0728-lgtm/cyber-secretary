@@ -47,6 +47,8 @@ def tool_result(entry):
     value = entry['content']
     if isinstance(value, str):
         value = json.loads(value)
+    if isinstance(value, dict):  # 模型 API 直接回填 JSON，MCP 则包在文本块中。
+        return value
     return json.loads(value[0]['text'])
 
 
@@ -115,7 +117,7 @@ def wait(read, seconds=100):
         if result:
             return result
         time.sleep(.12)
-    raise AssertionError('等待真实 CLI 回执超时')
+    raise AssertionError('等待助手回执超时')
 
 
 class Workspace:
@@ -183,7 +185,7 @@ class Workspace:
         return self.config.read()
 
 
-def weekly(app, model):
+def weekly_decision():
     plan = json.loads((ROOT/'examples/weekly.json').read_text('utf-8'))
 
     def decide(prompt, index, messages):
@@ -199,12 +201,16 @@ def weekly(app, model):
             return 'send_inbox_message', dict(kind='notice', purpose='weekly', caseKey=event['data']['slot'],
                 requestKey=event['id'], title='本周小结', body='请整理本周进展和下周计划。')
 
-    model.next_call = decide
+    return decide
+
+
+def weekly(app, model):
+    model.next_call = weekly_decision()
     app.finish(app.submit('fixture-owner-1', '每周五下午四点半提醒我写周报。'))
     assert not app.config.mailbox.listing()['unread'] and len(app.config.read()['subscriptions']) == 1
     assert 'awaiting_confirmation' in dump(model.results)
     doc = app.confirm()
-    assert doc['automationProvider'] == 'codebuddy'
+    assert doc['automationProvider'] == app.chat.provider == app.hub.key
     assert not app.config.mailbox.listing()['unread']
     def slot(day):
         when = datetime(2030, 1, day, 8, 30, 15, tzinfo=timezone.utc)
@@ -221,11 +227,14 @@ def weekly(app, model):
     assert app.hub.snapshot()['setupReview']['progress']['letter'] == sent['messageId']
     assert model.turns[-1]['history'] == []
     assert not app.main.history()['items']
-    print('通过 · 真实 MCP 试配、确认、定时触发、重复事件、重复调用和站内信凭据', flush=True)
+    print('通过 · 工具试配、确认、定时触发、重复事件、重复调用和站内信凭据', flush=True)
 
 
 def group_watch(stack, app, model):
-    from directory_fixture import Directory
+    if __package__:
+        from .directory_fixture import Directory
+    else:
+        from directory_fixture import Directory
     from integrations.dingtalk_streams import DingTalkStreams
     from events.routing import DurableBus
 
@@ -392,7 +401,8 @@ def delegation(app, model):
     assert row['event']['data']['result'] == '还有两处需补材料。'
     assert row['timeline'][1]['tool'] == 'get_agent_result' and row['timeline'][1]['status'] == 'completed'
     task, = app.agents.list()
-    assert task['provider'] == 'codebuddy' and task['connection'] == 'connected' and task['taskStatus'] == 'open'
+    assert task['provider'] == app.chat.provider == app.hub.key
+    assert task['connection'] == 'connected' and task['taskStatus'] == 'open'
     assert lock_held(child.path)
     print('通过 · 受托执行、显式回报、原会话查询、单轮结束后保留事项锁', flush=True)
     return {k: task[k] for k in task_lifecycle.KEYS}

@@ -25,7 +25,7 @@ class WorkspaceSession(SessionLog):
                     raise DeliveryExpired('原问题已失效，回答未入队') from exc
             db.execute('INSERT OR IGNORE INTO jobs (id,event,status,created_at) VALUES (?,?,?,?)',
                        (event.id, json.dumps(value, ensure_ascii=False), 'pending', datetime.now(timezone.utc).isoformat()))
-        self.wakeup.set()
+        self.notify_work()
 
     def enqueue_report(self, event, expected_thread_id):
         """只响应显式回报调用；目标绑定与入队去重使用同一锁和事务。"""
@@ -44,7 +44,7 @@ class WorkspaceSession(SessionLog):
                 raise ValueError('发起会话已归档，回报未入队')
             db.execute('INSERT INTO jobs (id,event,status,created_at) VALUES (?,?,?,?)',
                        (event.id, json.dumps(value, ensure_ascii=False), 'pending', datetime.now(timezone.utc).isoformat()))
-        self.wakeup.set()
+        self.notify_work()
         return True
 
     def settings(self):

@@ -14,11 +14,12 @@ const firstUse=(()=>{
   const states=new Map(),pending=new Set(),timers=new Map(),probing=new Set(),checkedAt=new Map();
   let modalAttempt='',closeRequested=false;
   let scanning=false,started=false,modal=null,skipped=false,state={},lastContext='',mode=null;
-  const access=p=>states.get(p?.id)||{phase:'checking'};
+  const access=p=>p?.modelApi?p:states.get(p?.id)||{phase:'checking'};
   const ready=p=>connected.has(access(p).phase)&&access(p).quota!=='limited';
   const busy=p=>scanning||!!modal||probing.has(p?.id);
   const detecting=()=>!!probing.size;
   function label(p,short=false){
+    if(p?.modelApi)return modelApi.status(p);
     const {phase,plan,quota}=access(p);
     if(quota==='limited')return !short&&plan?'ChatGPT '+plan+' · 额度受限':'额度受限';
     if(phase==='chatgpt'){
@@ -38,6 +39,7 @@ const firstUse=(()=>{
     return 'check';
   }
   function labelAction(p){
+    if(p?.modelApi)return p.quota==='limited'?'调整上限':'更新密钥';
     if(probing.has(p.id))return '检测中…';
     if(access(p).phase==='unsupported'||!p.managed)return '查看安装说明';
     return {check:'重新检测',install:'安装并登录',login:'登录'}[next(p)];
@@ -76,6 +78,7 @@ const firstUse=(()=>{
     if(!scanning)updateComposer();
   }
   async function verify(p){
+    if(p.modelApi)return p;
     if(!checkedAt.has(p.id)||performance.now()-checkedAt.get(p.id)>4000){
       const checking=probe(p);
       updateComposer();
@@ -88,13 +91,14 @@ const firstUse=(()=>{
     if(busy()||detecting()||!connections.entries().length)return;
     started=true;scanning=true;skipped=false;
     const at=conversation.selection;
-    for(const p of connections.entries())states.set(p.id,{phase:'checking'});
+    const local=connections.entries().filter(p=>!p.modelApi);
+    for(const p of local)states.set(p.id,{phase:'checking'});
     updateComposer();
     let remaining;
     try{
       // 不让慢启动或另一页未完成的授权挡住其他助手，迟到的检测也不能换走正在编辑的草稿。
       const grace=new Promise(resolve=>setTimeout(resolve,1800));
-      const all=Promise.all(connections.entries().map(p=>probe(p)));
+      const all=Promise.all(local.map(p=>probe(p)));
       await Promise.race([all,grace]);
       if(probing.size)remaining=all;
       if(at===conversation.selection)await recommend();
@@ -167,6 +171,7 @@ const firstUse=(()=>{
     updateComposer();
   }
   function begin(p){
+    if(p.modelApi)return modelApi.begin(p);
     if(busy(p))return;
     const action=next(p);
     if(!p.managed||access(p).phase==='unsupported'){
@@ -198,6 +203,7 @@ const firstUse=(()=>{
   }
   function render(phase,enable,p){
     const name=p.name;
+    if(p.modelApi)return show('请更新 '+p.shortName+' 的密钥','该连接已暂停。','alert','','model','更新密钥');
     if(!p.nativeThreads){
       const hint=p.loginHint;
       switch(phase){
@@ -294,14 +300,14 @@ const firstUse=(()=>{
     const inline=!modal&&active&&!needChoice&&!waiting&&(intervene||paid);
     const showStatus=!!modal||!!inline;
     account.hidden=!showStatus;
-    foot.hidden=!showStatus&&!needChoice;
+    foot.hidden=!showStatus&&!needChoice||!!selected?.modelApi;
     $('#first-help').hidden=!showStatus;
     buttons.hidden=!modal&&(!inline||!intervene||probing.has(selected?.id));
     progress.hidden=!showStatus||phase!=='installing';
     if(!progress.hidden){
       progress.value=state.progress||0;progress.setAttribute('aria-label',selected.name+' 下载进度');
     }
-    later.hidden=!!modal||skipped||!intervene||working.has(phase)&&!needChoice;
+    later.hidden=!!modal||!!selected?.modelApi||skipped||!intervene||working.has(phase)&&!needChoice;
     if(selected)render(phase,enable,selected);
     if(modal){
       $('#assistant-title').textContent=modal.name;
@@ -312,20 +318,23 @@ const firstUse=(()=>{
     }
     $('#first-label').hidden=true;
     $('#quota-note').hidden=!limited;
-    if(limited)$('#quota-note').textContent=active.name+' 额度受限。可切换助手或稍后重新检测。';
-    $('#owner-hint').hidden=(first&&(!confirmation||active?.nativeThreads))||intervene||limited||conversation.textOnly;
+    $('#model-adjust').hidden=!limited||!active?.modelApi;
+    if(limited)$('#quota-reason').textContent=active.modelApi?'今日已达 '+conversation.modelUsage.limit+' 次请求上限，本机次日零点恢复。':active.name+' 额度受限。可切换助手或稍后重新检测。';
+    $('#owner-hint').hidden=active?.modelApi?intervene:
+      (first&&(!confirmation||active?.nativeThreads))||intervene||limited||conversation.textOnly;
     $('.send-options').hidden=intervene;
-    $('#chat-capabilities').hidden=!!inline||waiting||(!first&&!conversation.textOnly);
+    $('#chat-capabilities').hidden=!!active?.modelApi||!!inline||waiting||(!first&&!conversation.textOnly);
     $('#chat-capabilities').textContent=first?'能做什么？':'发给 '+conversation.name;
     $('#chat-scope').textContent=(conversation.textOnly?'可以整理文字、总结纪要和起草回复。仅支持文字对话。':
       '可以整理文字、调用已授权工具，按你的需求试配自动任务。')+'不会自动转发其他助手的对话。';
     $('#start-setup').hidden=!first||!skipped;
     $('#start-title').textContent=skipped?'先看看工作台':'欢迎使用赛博秘书';
     $('#start-caption').textContent=skipped?'连接后再开始对话。':waiting?'正在检测助手…':
-      needChoice?(all.every(p=>access(p).phase==='missing')?'选择一个助手，安装并登录。':'选择一个助手，完成连接。'):
+      needChoice?'选择一种方式开始':
       active?'当前使用 '+active.shortName:'请从右上角选择助手';
     ownerText.placeholder=first?'告诉秘书你想做什么…':'给 '+conversation.name+' 发消息…';
-    ownerText.setAttribute('aria-label','给 '+conversation.name+' 的消息');
+    ownerText.title=active?.modelApi?connections.title(active):'';
+    ownerText.setAttribute('aria-label','给 '+(ownerText.title||conversation.name)+' 的消息');
     connections.paint();
     return !canChat||!!modal;
   }

@@ -9,7 +9,7 @@ from events.catalog import restricted
 from .agent_cli import ConnectionIssue
 from .dispatch import automatic_tools, invoke
 from .tool_config import AGENT_CONTROL_DEFINITIONS
-from .tools import mcp_config
+from .tools import mcp_config, tool_output
 
 
 def encoded(value):
@@ -24,6 +24,9 @@ def offer(session, settings, event=None, token=''):
                         bridge, secretary=owner)['secretary_events']
     env = server['env']
     definitions = json.loads(env['CYBER_SECRETARY_TOOLS'])
+    outputs = getattr(getattr(session, 'engine', None), 'output_types', None)
+    if isinstance(outputs, tuple):
+        definitions = [d for d in definitions if tool_output(d['name']) in outputs]
     if owner and event:
         if restricted(event['type']):
             grants = {name for sub in session.config.journal.matched(event['id']) for name in sub.get('tools', [])}
@@ -74,12 +77,16 @@ class ToolTurn:
         with self.session.lock:
             self.session.requests.clear()
 
+    @property
+    def workspace_enabled(self):
+        return self.agents.config.secretary_enabled
+
     def guard(self):
         if (not self.started or self.closed or self.disconnected.is_set() or self.session.turn_id != self.turn_id
                 or self.session.stopping.is_set() or self.cancel.is_set()
                 or time.monotonic() >= self.deadline):
             raise PermissionError('本轮工具请求已结束')
-        if self.caller == 'secretary' and not self.agents.config.read()['secretary']['enabled']:
+        if not self.workspace_enabled:
             raise PermissionError('秘书已停用，本次操作未执行')
 
     def automatic(self, name):

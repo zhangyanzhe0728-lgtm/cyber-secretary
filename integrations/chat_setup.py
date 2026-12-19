@@ -164,6 +164,12 @@ class SetupReviews:
                 thread TEXT PRIMARY KEY, event TEXT, id TEXT UNIQUE, revision INTEGER,
                 request TEXT, preview TEXT, expected TEXT, state TEXT, saved INTEGER)""")
 
+    def pending_threads(self):
+        """找出可能仍待本人处理的卡。具体有效性继续由 visible 核对。"""
+        with self.config.journal.db() as db:
+            return {row[0] for row in db.execute(
+                "SELECT thread FROM setup_reviews WHERE state IN ('ready','saving','recheck')")}
+
     def _load(self, thread):
         with self.config.journal.db() as db:
             row = db.execute('SELECT * FROM setup_reviews WHERE thread=?',(thread,)).fetchone()

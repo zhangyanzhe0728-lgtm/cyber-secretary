@@ -269,7 +269,10 @@ def _admit(data, config, primary, session, event, condition, checked):
         if data['revision'] != doc['revision'] or data['threadId'] != session.thread_id:
             raise ConfigurationConflict('当前配置或会话已变化，请核对后再发')
         require_lookup(doc)
-        phase = session.first_use.handle({'action': 'status'})['phase']
+        state = session.first_use.handle({'action': 'status'})
+        if state.get('quota') == 'limited':
+            raise ValueError('已达到每日上限，请先核对用量')
+        phase = state['phase']
         if phase not in ('idle', 'ready', 'checking'):
             raise ValueError('原助手尚未连接，请先完成登录并重新检测')
         with session.lock, session.db() as db:
@@ -312,7 +315,10 @@ def _admit(data, config, primary, session, event, condition, checked):
             if waiting or has_active_automations(doc) or any(backlog.get(k) for k in ('pending', 'running', 'uncertain')):
                 raise ValueError('还有已启用的订阅或积压任务，请先在秘书配置中核对并启用秘书')
         if not native:
-            phase = session.first_use.handle({'action': 'status'})['phase']
+            state = session.first_use.handle({'action': 'status'})
+            if state.get('quota') == 'limited':
+                raise ValueError('已达到每日上限，请先核对用量')
+            phase = state['phase']
             if phase != 'ready' or not session.engine.installed() or session.error or session.stopping.is_set():
                 raise ValueError('原助手尚未连接，请先登录并重新检测')
             if 'connection' in data and data['connection'] != 'ready':

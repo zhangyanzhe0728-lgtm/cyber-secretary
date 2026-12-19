@@ -187,7 +187,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                          '/session-settings.js': ('session-settings.js', 'text/javascript'),
                          '/runtime.js': ('runtime.js', 'text/javascript'),
                          '/style.css': ('style.css', 'text/css')}
-                for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','inbox.js','reports.js','connectors.js','choices.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css'):
+                for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','inbox.js','reports.js','connectors.js','choices.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css','model-api.js','model-api.css'):
                     files['/'+name]=(name, 'text/css' if name.endswith('.css') else 'text/javascript')
                 if path in files:
                     filename, mime = files[path]
@@ -213,17 +213,30 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 path = urlparse(self.path).path
                 if self.headers.get('Authorization') and path != '/api/agent-tools/call':
                     raise PermissionError('工具凭据不可用于工作台操作')
-                if path not in ('/api/workspace','/api/config', '/api/secretary/first-use', '/api/secretary/respond', '/api/secretary/resolve',
+                if path not in ('/api/workspace','/api/config','/api/model-api', '/api/secretary/first-use', '/api/secretary/respond', '/api/secretary/resolve',
                                 '/api/agent-tools/call', '/api/agent-tools/definition', '/api/agent-tasks/respond', '/api/agent-tasks/resolve', '/api/secretary/rebuild', '/api/session-instructions/preview'):
                     return self.reply({'error': 'Not found'}, 404)
                 document = json.loads(body)
                 if not isinstance(document, dict):
                     raise ValueError('请求正文必须为对象')
-                if (path in ('/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond','/api/agent-tasks/resolve') or (path == '/api/workspace'
+                if (path in ('/api/model-api','/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond','/api/agent-tasks/resolve') or (path == '/api/workspace'
                         and document.get('op') in ('inbox', 'connections', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask', 'stop'))):
                     if (self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')
                             or self.headers.get('Sec-Fetch-Site') != 'same-origin'):
                         raise PermissionError('仅允许从本机工作台提交')
+                if path == '/api/model-api':
+                    chats = getattr(secretary, 'conversations', None)
+                    if not chats:
+                        return self.reply({'error': '秘书服务未启动'}, 503)
+                    try:
+                        result = chats.models.handle(document)
+                    except (ConfigurationConflict, ValueError) as exc:
+                        return self.reply({'error': str(exc)}, 409 if isinstance(exc, ConfigurationConflict) else 400)
+                    except Exception as exc:
+                        from sessions.agent_cli import ConnectionIssue
+                        error = str(exc) if isinstance(exc, ConnectionIssue) else '连接操作未完成，请在工作台核对原连接'
+                        return self.reply({'error': error}, 502)
+                    return self.reply(result)
                 if path == '/api/secretary/first-use':
                     if not secretary:
                         return self.reply({'error': '秘书服务未启动'}, 503)

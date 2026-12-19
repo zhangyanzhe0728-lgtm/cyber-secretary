@@ -1,6 +1,7 @@
 """各会话使用独立目录，复用相同的消息、游标与本机回执格式。"""
 from contextlib import contextmanager
 import json
+import secrets
 from pathlib import Path
 import sqlite3
 
@@ -9,6 +10,7 @@ from . import turn_control
 
 class SessionLog:
     def initialize_log(self, directory):
+        self.history_revision = secrets.token_hex(12)
         self.path = Path(directory) / 'secretary.sqlite3'
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
@@ -35,6 +37,9 @@ class SessionLog:
         try:
             with db:
                 yield db
+            if db.total_changes:
+                # 仅已提交的写入使缓存失效。进程重启也会更换标识，无需读取整份历史。
+                self.history_revision = secrets.token_hex(12)
         finally:
             db.close()
 
@@ -53,6 +58,9 @@ class SessionLog:
             return bool(db.execute("""UPDATE jobs SET status='stopped'
                                       WHERE id=? AND status='pending' AND queue_version=?""",
                                    (ident, version)).rowcount)
+
+    def notify_work(self):
+        self.wakeup.set()
 
     def running_job(self):
         with self.db() as db:
