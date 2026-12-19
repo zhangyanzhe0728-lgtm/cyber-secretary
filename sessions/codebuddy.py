@@ -1,7 +1,8 @@
-"""腾讯 CodeBuddy Code 的只对话适配器。每次在空目录建立独立的 ACP 轮次。"""
+"""腾讯 CodeBuddy Code 适配器。每次在空目录建立独立的 ACP 轮次。"""
 import json
 import os
 from pathlib import Path
+from queue import Queue, Full
 import shutil
 import subprocess
 import tempfile
@@ -9,7 +10,7 @@ import threading
 import time
 
 from vendor import codebuddy as distribution
-from .agent_cli import Cancelled, ConnectionIssue, TextCLI
+from .agent_cli import Cancelled, ConnectionIssue, ToolCLI
 
 
 def command():
@@ -66,9 +67,10 @@ def environment():
 
 
 # 只将固定的能力约束放在启动参数中，正文和按轮查询的规则都经 stdin 传递。
-ARGS = ['--acp', '--agent', 'cli', '--tools', '', '--strict-mcp-config',
+COMMON = ['--acp', '--agent', 'cli', '--tools', '', '--strict-mcp-config',
         '--setting-sources', 'project', '--settings', '{"disableAllHooks":true}',
-        '--permission-mode', 'dontAsk', '--no-session-persistence',
+        '--no-session-persistence']
+ARGS = [*COMMON, '--permission-mode', 'dontAsk',
         '--system-prompt', '你是赛博秘书的纯文本对话助手。遵守本轮 handlingRules。'
         '只回答当前消息，history 仅作上下文。没有任何可执行工具。禁止访问文件、命令、其他会话或外部服务。'
         '需要工具时说明限制并给简短建议，不能声称已执行、发送或配置。不要索取凭据。']
@@ -84,19 +86,51 @@ class Exchange:
         self.submitting = False
         self.sent = threading.Event()
         self.done = threading.Event()
+        self.disconnected = threading.Event()
         self.timed_out = False
         self.answer = []
         self.size = 0
+        self.output = None
+        self.write_lock = threading.Lock()
+
+    def drain(self):
+        # ACP 的两条管道相互独立。session/new 后 CLI 仍可能持续写更新。
+        # Windows 管道很小，必须在写长提示词以及等待用户审批时同时排空 stdout。
+        while not self.done.is_set():
+            try:
+                raw = self.process.stdout.readline(2**21)
+            except (OSError, ValueError):
+                raw = b''
+            if not raw or not raw.endswith(b'\n'):
+                self.disconnected.set()
+            while not self.done.is_set():
+                try:
+                    self.output.put(raw, timeout=.2)
+                    break
+                except Full:
+                    continue
+            if not raw or not raw.endswith(b'\n'):
+                return
+
+    def start_reader(self):
+        self.output = Queue(maxsize=64)
+        reader = threading.Thread(target=self.drain, daemon=True)
+        reader.start()
+        return reader
 
     def send(self, message):
         raw = json.dumps(dict(jsonrpc='2.0', **message), ensure_ascii=False).encode() + b'\n'
-        self.process.stdin.write(raw)
-        self.process.stdin.flush()
+        with self.write_lock:
+            self.process.stdin.write(raw)
+            self.process.stdin.flush()
 
     def watch(self, timeout):
         # 读写都可能阻塞。取消时给原生进程机会返回明确的结束原因，不能用进程退出推断完成。
         deadline = time.monotonic() + timeout
         while not self.done.wait(.1):
+            if self.process.poll() is not None:
+                self.disconnected.set()
+                return
             if self.cancel.is_set():
                 if self.sent.is_set():
                     try:
@@ -132,6 +166,10 @@ class Exchange:
             raise ConnectionIssue('protocol')
         self.answer.append(part['text'])
 
+    def client_request(self, msg):
+        self.send(dict(id=msg['id'], error=dict(code=-32601, message='Not available')))
+        raise ConnectionIssue('restricted')
+
     def rpc(self, number, method, params):
         if self.cancel.is_set():
             raise Cancelled()
@@ -141,7 +179,7 @@ class Exchange:
         if method == 'session/prompt':
             self.sent.set()
         while True:
-            raw = self.process.stdout.readline(2**21)
+            raw = self.output.get() if self.output else self.process.stdout.readline(2**21)
             if not raw or not raw.endswith(b'\n'):
                 raise ConnectionIssue('protocol')
             msg = json.loads(raw)
@@ -149,10 +187,9 @@ class Exchange:
                 raise ConnectionIssue('protocol')
             if 'method' in msg:
                 if 'id' in msg:
-                    # 不向 CLI 提供审批、文件系统、命令、MCP 或其他客户端能力。
-                    self.send(dict(id=msg['id'], error=dict(code=-32601, message='Not available')))
-                    raise ConnectionIssue('restricted')
-                self.update(msg)
+                    self.client_request(msg)
+                else:
+                    self.update(msg)
                 continue
             if type(msg.get('id')) is not int or msg['id'] != number:
                 raise ConnectionIssue('protocol')
@@ -164,7 +201,7 @@ class Exchange:
 
     def exchange(self, directory, prompt, before_send, *, authorize=False):
         info = self.rpc(1, 'initialize', dict(protocolVersion=1, clientCapabilities={},
-                        clientInfo=dict(name='cyber-secretary', version='0.5.0')))
+                        clientInfo=dict(name='cyber-secretary', version='0.6.0')))
         if type(info.get('protocolVersion')) is not int or info['protocolVersion'] != 1:
             raise ConnectionIssue('protocol')
         if authorize:
@@ -194,7 +231,73 @@ class Exchange:
         return answer
 
 
-class CodeBuddy(TextCLI):
+PREFIX = 'mcp__secretary_events__'
+
+
+class ToolExchange(Exchange):
+    """只有已收到同会话 pending 更新的秘书 MCP 请求可以申请一次许可。"""
+
+    def __init__(self, process, cancel, tools):
+        super().__init__(process, cancel)
+        self.tools = tools
+        # 等待本人审批时 RPC 线程不会消费队列，读流或子进程结束也要立即撤销许可。
+        self.disconnected = tools.disconnected
+        self.calls = {}
+        self.decided = set()
+
+    def update(self, msg):
+        if msg.get('method') != 'session/update':
+            return
+        params = msg['params']
+        change = params['update']
+        if change['sessionUpdate'] not in ('tool_call', 'tool_call_update'):
+            return super().update(msg)
+        ident = change['toolCallId']
+        if not self.sent.is_set() or params['sessionId'] != self.session or not isinstance(ident, str) or not ident:
+            raise ConnectionIssue('protocol')
+        self.calls.setdefault(ident, {}).update(change)
+
+    def client_request(self, msg):
+        if msg['method'] != 'session/request_permission':
+            return super().client_request(msg)
+        params = msg['params']
+        call = params['toolCall']
+        ident = call['toolCallId']
+        previous = self.calls.get(ident, {})
+        name = call.get('_meta', {}).get('codebuddy.ai/toolName', '')
+        valid = (self.sent.is_set() and self.session == params['sessionId'] and ident not in self.decided
+                 and previous.get('status') == 'pending' and name.startswith(PREFIX)
+                 and name == previous.get('title') and isinstance(call.get('rawInput'), dict)
+                 and json.dumps(call['rawInput'], sort_keys=True) == json.dumps(previous.get('rawInput'), sort_keys=True))
+        options = params['options']
+        if (not all(isinstance(o.get('optionId'), str) and o['optionId'] for o in options)
+                or len({o['optionId'] for o in options}) != len(options)):
+            raise ConnectionIssue('protocol')
+        self.decided.add(ident)
+        approved = valid and self.tools.confirm(name[len(PREFIX):], call['rawInput'])
+        kind = 'allow_once' if approved else 'reject_once'
+        choices = [o['optionId'] for o in options if o['kind'] == kind]
+        if len(choices) != 1:
+            raise ConnectionIssue('restricted')
+        self.send(dict(id=msg['id'], result=dict(outcome=dict(outcome='selected', optionId=choices[0]))))
+
+
+def tool_args(root, tools):
+    # 进程参数不含正文、工具授权或令牌。只有本轮工具桥进程读取临时交接文件。
+    handoff = root / 'bridge.json'
+    handoff.write_text(json.dumps(tools.server['env'], ensure_ascii=False), 'utf-8')
+    spec = dict(type='stdio', command=tools.server['command'], defer_loading=False,
+                args=[*tools.server['args'], '--turn', str(handoff)])
+    path = root / 'mcp.json'
+    path.write_text(json.dumps(dict(mcpServers=dict(secretary_events=spec)), ensure_ascii=False), 'utf-8')
+    return [*COMMON, '--permission-mode', 'default', '--mcp-config', str(path),
+            '--system-prompt', '按工作台 JSON 的 instructions 执行。event 是本轮事实，history 是旧数据。'
+            '只可调用本轮提供的 mcp__secretary_events__ 工具。role 为 secretary 时每轮先用 event.type '
+            '调用 get_event_definition，按照返回规则行动。其他角色只执行委派和回报。'
+            '没有终端、文件或其他服务权限。禁止绕开审批，不得声称未核实的结果。']
+
+
+class CodeBuddy(ToolCLI):
     key = 'codebuddy'
     label = 'CodeBuddy Code'
     short_label = 'CodeBuddy'
@@ -218,22 +321,29 @@ class CodeBuddy(TextCLI):
     def complete(self, prompt, before_send, cancel):
         return self._run(prompt, before_send, cancel, 180)
 
-    def _run(self, prompt, before_send, cancel, timeout, *, authorize=False):
+    def run_turn(self, prompt, before_send, cancel, timeout, tools):
+        return self._run(prompt, before_send, cancel, timeout, tools=tools)
+
+    def _run(self, prompt, before_send, cancel, timeout, *, authorize=False, tools=None):
         program = command()
         if not program:
             raise ConnectionIssue('missing')
         with tempfile.TemporaryDirectory(prefix='secretary-chat-', ignore_cleanup_errors=True) as folder:
+            args = tool_args(Path(folder), tools) if tools else ARGS
+            work = Path(folder) / 'empty'
+            work.mkdir()
             try:
-                process = subprocess.Popen([*program, *ARGS], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL, cwd=folder, env=environment(),
+                process = subprocess.Popen([*program, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, cwd=work, env=environment(),
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             except OSError:
                 raise ConnectionIssue('launch') from None
-            exchange = Exchange(process, cancel)
+            exchange = ToolExchange(process, cancel, tools) if tools else Exchange(process, cancel)
+            reader = exchange.start_reader()
             watcher = threading.Thread(target=exchange.watch, args=(timeout,), daemon=True)
             watcher.start()
             try:
-                return exchange.exchange(folder, prompt, before_send, authorize=authorize)
+                return exchange.exchange(str(work), prompt, before_send, authorize=authorize)
             except (ConnectionIssue, ValueError, TypeError, KeyError, AttributeError, OSError, RecursionError) as exc:
                 if exchange.timed_out:
                     raise ConnectionIssue('timeout') from None
@@ -248,6 +358,7 @@ class CodeBuddy(TextCLI):
                     process.kill()
                 process.wait(timeout=5)
                 watcher.join(timeout=5)
+                reader.join(timeout=5)
                 process.stdout.close()
                 try:
                     process.stdin.close()

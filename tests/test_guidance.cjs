@@ -1,7 +1,10 @@
 'use strict';
 // 浏览器和工作台、目录选择、入队、草案都走真实代码。仅模型、CLI 与外部账号由夹具提供。
 const assert=require('node:assert/strict');
-module.exports=async({url,page,snap,get,errors})=>{
+module.exports=async({url,page,snap,get,errors,buddy})=>{
+  const ready=(target)=>target.waitForFunction(mode=>firstUse.mode()===mode,buddy?'ready':'chatgpt');
+  const shot=snap;
+  snap=name=>shot((buddy?'cb-guide-':'')+name);
   const card=page.locator('#setup-review'),input=page.locator('#owner-text');
   const selections=card.locator('.answer-choices button');
   const button=key=>card.locator('[data-op="guideStep"][data-key="'+key+'"]');
@@ -34,12 +37,12 @@ module.exports=async({url,page,snap,get,errors})=>{
   try{
     page.setDefaultTimeout(12000);
     await page.goto(url);
-    await page.waitForFunction(()=>document.querySelector('#first-heading')?.textContent==='已连接 ChatGPT');
+    await ready(page);
     const other=await page.context().newPage();
     other.setDefaultTimeout(12000);
     other.on('pageerror',e=>errors.push(e.message));
     await other.goto(url);
-    await other.waitForFunction(()=>document.querySelector('#first-heading')?.textContent==='已连接 ChatGPT');
+    await ready(other);
     await other.fill('#owner-text','保留跨页草稿');
     page.once('dialog',d=>d.accept());
     await send('帮我盯着项目协作群里程诺的消息，发站内信给我。');
@@ -69,6 +72,8 @@ module.exports=async({url,page,snap,get,errors})=>{
     assert.equal(await input.inputValue(),'仅 @我');
     assert.equal(await card.locator('[aria-pressed=true]').count(),1);
     assert.equal(posts.length,1);
+    await page.setViewportSize({width:1366,height:1060});
+    await page.waitForFunction(()=>document.querySelector('#first-flag').dataset.tone==='ready');
     await snap('02-answer');
     await fit(390);
     await snap('03-answer-small');
@@ -104,6 +109,33 @@ module.exports=async({url,page,snap,get,errors})=>{
     await card.locator('.guide-cases').waitFor();
     assert.match(await card.innerText(),/交付/);
     await card.locator('[data-op=setupCancel]').click();
+    if(buddy){
+      await idle();
+      assert.equal(initial.automationProvider,'codebuddy');
+      await send('每次给你会议纪要时，帮我整理。');
+      await selections.first().waitFor();
+      await selections.nth(1).click();
+      await selections.nth(2).click();
+      await send('负责人、截止时间，缺失的标为待确认');
+      const choose=card.locator('[data-op=setupAskInbox]');
+      await choose.first().waitFor();
+      assert.equal(await choose.count(),2);
+      await choose.last().click();
+      await card.locator('[data-op=setupAutoInbox]').waitFor();
+      const proposal=await page.evaluate(()=>setupReview.subscriptions);
+      assert.deepEqual(proposal.map(s=>s.autoTools),[['send_inbox_message'],[]]);
+      assert.deepEqual(await get('config'),initial);
+      await fit(390);
+      await snap('06-permissions');
+      await card.locator('[data-op=setupCancel]').click();
+      await idle();
+      await send('帮我自动调节台灯的亮度。');
+      await page.waitForSelector('.chat-answer:has-text("台灯")');
+      assert.deepEqual(await get('config'),initial);
+      assert.deepEqual((await get('secretary/history?provider=codex')).items,[]);
+      console.log('仅有 CodeBuddy 的跨页提问、授权预填、按订阅调整确认、未知场景建议通过');
+      return;
+    }
     await idle();
 
     await send('每次给你会议纪要时，帮我整理。');

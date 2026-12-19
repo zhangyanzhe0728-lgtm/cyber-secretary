@@ -146,6 +146,9 @@ async function editAgentTool(tool){
   $('#agent-projects').replaceChildren();
   for(const project of tool?.projects||[])addAgentProject(project);
   agentEditor.fill(values,[...builtinToolChoices,...agentLocalChoices(),...agentToolDrafts]);
+  const processor=connections.entries().find(p=>p.id===agentEditor.provider);
+  $('#agent-scope').textContent=processor&&!processor.nativeThreads?
+    '新任务随发起方使用 '+processor.shortName+'，在临时目录中执行。可用工具以工作台授权为准。':'委派使用发起方的助手。修改模板只影响新建的任务。';
   $('#agent-tool-dialog').showModal();
   loadCodexOptions().catch(()=>{});
 }
@@ -174,9 +177,10 @@ $('#agent-tool-form').onsubmit=event=>{
   }catch(error){showError('#agent-tool-error',error);}
 };
 
-let toolsView='list', loadedTools=null, checkingTools=false, healthRequest=0;
+let toolsView='list', scopedTools=null, loadedTools=null, checkingTools=false, healthRequest=0;
 function loadBadge(name){
   if(checkingTools)return pill('检查中');
+  if(scopedTools)return scopedTools.has(name)?pill('按轮加载','ok'):pill('未配置');
   if(!loadedTools)return pill('加载待核实','warn');
   return loadedTools.has(name)?pill('秘书已加载','ok'):pill('未加载');
 }
@@ -283,6 +287,7 @@ async function renderToolsIndex(view=toolsView){
   let status;
   try{status=await api('secretary/tools-status')}catch{status=null}
   if(seq!==healthRequest)return;
+  scopedTools=status?.state==='configured'?new Set(status.tools.map(t=>t.name)):null;
   const server=status?.servers?.find(s=>s.name==='secretary_events');
   loadedTools=server?.tools?new Set(Array.isArray(server.tools)?server.tools.map(t=>typeof t==='string'?t:t.name):Object.keys(server.tools)):null;
   checkingTools=false;

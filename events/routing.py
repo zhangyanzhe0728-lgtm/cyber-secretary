@@ -45,6 +45,8 @@ class Journal:
         self.path = path
         self.lock = threading.RLock()
         self.destinations = {}
+        self.automatic_target = None
+        self.secretary_targets = {'secretary'}
         with self.db() as db:
             db.executescript('''
             CREATE TABLE IF NOT EXISTS inbox(
@@ -104,7 +106,7 @@ class Journal:
             row = db.execute('SELECT value FROM cursors WHERE key=?', (key,)).fetchone()
             return row[0] if row else None
 
-    def route(self, document, event, deliver, target='secretary', *, condition=None):
+    def route(self, document, event, deliver, target=None, *, condition=None):
         body = asdict(event)
         ident = event.id
         properties = event_properties(event.type)
@@ -113,6 +115,14 @@ class Journal:
         with self.lock:
             with self.db() as db:
                 row = db.execute('SELECT * FROM inbox WHERE id=?', (ident,)).fetchone()
+                if target is None:
+                    # 首次接收时确定队列。重采、回执丢失和恢复只回到原目标。
+                    target = (row['target'] or 'secretary') if row else (
+                        self.automatic_target(document) if self.automatic_target else 'secretary')
+                    if target != 'secretary':
+                        if target not in self.secretary_targets or target not in self.destinations:
+                            raise ValueError('原处理助手不可用，不能更换处理目标')
+                        deliver = self.destinations[target]
                 if row:
                     if row['source'] != event.sourceId or row['type'] != event.type or row['target'] != target or (
                             properties.get('immutable') and digest != row['fingerprint']):

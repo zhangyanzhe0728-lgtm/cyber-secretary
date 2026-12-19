@@ -43,15 +43,19 @@ function setupEntry(s,review){
   if(!['manual','timer'].includes(source?.kind))trigger.push(eventType(s.match.type)?.name||s.match.type);
   const conditions=setupConditions(s.match);
   const inbox=s.tools?.includes('send_inbox_message')
-    ?(s.autoTools?.includes('send_inbox_message')?'本订阅可自动写入，无需逐次确认':'写入时沿用会话审批设置'):'';
+    ?(s.autoTools?.includes('send_inbox_message')?'本订阅可自动写入，无需逐次确认':(nativeProvider(conversation.automationProvider)?'写入时沿用会话审批设置':'每次写入先征得你的同意')):'';
   const grant=inbox&&review.additions.includes('send_inbox_message')?'启用站内信工具，'+inbox:inbox;
+  const canAdjust=inbox&&s.delivery==='internal'&&!review.blockers.length;
+  const adjust=canAdjust?(s.autoTools?.includes('send_inbox_message')?
+    cmd(nativeProvider(conversation.automationProvider)?'使用会话审批':'改为每次确认','setupAskInbox',review.id,'quiet'):
+    cmd('改为自动发送','setupAutoInbox',review.id,'quiet')):'';
   const previous=review.previous?.find(p=>p.id===s.id);
   const mode=previous?(previous.enabled?'调整':'恢复'):'新增';
-  return `<div class="setup-entry"><h3>${esc(s.name||s.id)} ${pill(mode)}</h3>
+  return `<div class="setup-entry" data-subscription="${esc(s.id)}"><h3>${esc(s.name||s.id)} ${pill(mode)}</h3>
     <div class="setup-kv"><span>触发</span><span>${esc(trigger.join(' · '))}</span>
     ${conditions?'<span>筛选</span><span>'+esc(conditions)+'</span>':''}
     <span>交付</span><span>${esc([tools||'在会话中回复',delivery].join(' · '))}</span>
-    ${grant?'<span>授权</span><span>'+esc(grant)+'</span>':''}</div></div>`;
+    ${grant?'<span>授权</span><span>'+esc(grant)+' '+adjust+'</span>':''}</div></div>`;
 }
 function setupEvidence(review){
   const specs=review.subscriptions.map(s=>`<h4>${esc(s.name||s.id)}</h4>
@@ -71,6 +75,10 @@ function setupEvidence(review){
 function questionNeedsSync(r){
   return r?.mode==='ask'&&config.revision<r.currentRevision;
 }
+function processorText(){
+  const key=conversation.automationProvider;
+  return key?'执行助手 · '+providerLabel(key):'';
+}
 function setupBody(r){
   if(r.mode==='ask'){
     if(questionNeedsSync(r))return `<div class="setup-end">配置有更新，请先同步再继续。${cmd('同步配置','setupReload')}</div>`;
@@ -87,8 +95,13 @@ function setupBody(r){
     const version=r.savedRevision;
     const text=config.revision>version?'有更新的配置，请以当前版本为准':
       status.appliedRevision===version?'事件接收已应用 v'+version:'已保存 v'+version+'，等待事件接收服务应用';
-    return `<div class="setup-end"><div><strong>${esc(names)} · ${pause?'已暂停':'已保存'}</strong>
-      <p>${esc(text)}。${pause?'已入队的任务不会自动取消。':'实际执行和交付请在触发后查看事件记录。'}</p>
+    const active=status.appliedRevision===version&&r.currentRevision===version;
+    const letter=r.progress?.letter;
+    const delivery=letter?(r.progress.later?'后续站内信已送达':'站内信已送达'):r.progress?.event?
+      ({failed:'处理失败',uncertain:'结果待核实',stopped:'本次已停止'}[r.progress.job]||'已收到匹配事件，请核对执行记录'):'等待首次触发';
+    return `<div class="setup-end"><div><strong>${esc(names)} · ${pause?'已暂停':active?'已启用':'已保存'}</strong>
+      <p>${esc(text)}。${pause?'已入队的任务不会自动取消。':active&&r.progress?esc(processorText()+' · '+delivery):'实际执行和交付请在触发后查看事件记录。'}</p>
+      ${letter?cmd('查看站内信','mailLink',letter):''}
       </div>${cmd('查看订阅','setupSubs')}</div>`;
   }
   if(r.state==='stale'||r.state==='recheck'){
@@ -117,6 +130,7 @@ function setupBody(r){
     `<div class="setup-tests"><span>✓　试配通过</span>${esc(counts)}</div>${setupEvidence(r)}`;
   return `<div class="setup-head"><span>${pause?'暂停订阅':'配置方案'}</span>${pill(r.blockers.length?'待补充':'待确认')}</div>
     ${detail}
+    ${!pause?'<p class="muted">'+esc(processorText())+'</p>':''}
     ${r.external.map(text=>`<p class="setup-risk">${esc(text)}</p>`).join('')}
     ${r.blockers.map(text=>`<p class="form-error">${esc(text)}</p>`).join('')}
     <div class="setup-actions"><small>${r.blockers.length?'补齐后请重新试配':'要修改，直接在下方告诉秘书'}</small>
@@ -166,7 +180,7 @@ actions.setupConnect=async key=>{
   await registryReady;
   openSource(null,key);
 };
-async function decideSetup(id,action){
+async function decideSetup(id,action,subscriptionId){
   if(setupBusy||sendingOwner||setupReview?.id!==id||setupReview.state!=='ready')return;
   if(action==='apply'&&ownerText.value.trim())throw Error('你还有未发送的消息，请先发送修改意见，或清空输入后再确认。');
   if(action==='apply'&&dirty.size)throw Error('请先处理页面上未保存的配置草稿，再核对方案。');
@@ -174,9 +188,9 @@ async function decideSetup(id,action){
     !confirm('请核对以下访问与交付范围。确认保存并启用？\n\n'+setupReview.external.join('\n')))return;
   setupBusy=true;updateComposer();
   try{
-    const result=await ws('setupDecision',{id,action,threadId:secretaryThreadId});
+    const result=await ws('setupDecision',{id,action,threadId:secretaryThreadId,subscriptionId});
     if(setupReview?.id===id){
-      if(result.id&&result.id!==id)setupReview=(await api('secretary/status')).setupReview;
+      if(result.id&&result.id!==id)setupReview=(await api('secretary/status?scope=conversation')).setupReview;
       else Object.assign(setupReview,result);
     }
     renderSetupReview();
@@ -193,5 +207,7 @@ async function decideSetup(id,action){
     await refreshSecretary();
   }
 }
+actions.setupAskInbox=(id,b)=>decideSetup(id,'askInbox',b.closest('[data-subscription]').dataset.subscription);
+actions.setupAutoInbox=(id,b)=>decideSetup(id,'autoInbox',b.closest('[data-subscription]').dataset.subscription);
 actions.setupCancel=id=>decideSetup(id,'cancel');
 actions.setupApply=id=>decideSetup(id,'apply');

@@ -10,7 +10,12 @@ module.exports=async({url,page,ctx,snap,get,errors})=>{
     if(data.op==='ownerMessage')requests.push(data);
     if(data.op==='stop')stops.push(data);
   });
-  page.on('dialog',async d=>{dialogs.push(d.message());await d.dismiss()});
+  let allowSwitch=false;
+  page.on('dialog',async d=>{
+    dialogs.push(d.message());
+    if(allowSwitch&&d.message().startsWith('将新触发的自动任务交给'))await d.accept();
+    else await d.dismiss();
+  });
   const waitFor=provider=>page.waitForFunction(id=>!secretaryLoading&&!sendingOwner&&secretaryHistoryLoaded&&
     !connections.busy()&&!firstUse.busy()&&conversation.provider===id&&!document.querySelector('#view-secretary-chat').hidden,provider);
   const fits=async()=>assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
@@ -72,15 +77,15 @@ module.exports=async({url,page,ctx,snap,get,errors})=>{
   await other.close();
   assert.equal(await page.inputValue('#owner-text'),'Codex 专用草稿');
   assert.equal(requests.length,0);
-  assert.equal(await page.innerText('#start-caption'),'当前使用 CodeBuddy，右上角可切换');
+  assert.equal(await page.innerText('#start-caption'),'当前使用 CodeBuddy');
   await page.click('#chat-capabilities');
-  assert.match(await page.innerText('#chat-scope'),/仅支持文字对话/);
+  assert.match(await page.innerText('#chat-scope'),/调用已授权工具/);
   assert.deepEqual(await get('config'),original);
   await send('帮我把这段纪要整理成待办。小林周三交初稿，小周周五核对数据。');
   await row('codebuddy:1').locator('.chat-answer').waitFor();
-  assert.equal(requests[0].enable,false);assert.equal(requests[0].connection,undefined);
+  assert.equal(requests[0].enable,true);assert.equal(requests[0].connection,'ready');
   assert.ok(requests[0].selection.startsWith('codebuddy:'));
-  assert.equal(await row('codebuddy:1').locator('[data-runtime]').count(),0);
+  assert.equal(await row('codebuddy:1').locator('[data-runtime]').count(),1);
   await snap('buddy-first-response');
   await page.fill('#owner-text','换个说法');
   await select('codex');
@@ -88,13 +93,14 @@ module.exports=async({url,page,ctx,snap,get,errors})=>{
   await page.click('[data-quote]');
   assert.match(await page.inputValue('#owner-text'),/小林/);
   assert.equal(requests.length,1);
-  assert.equal((await get('secretary/history')).items.length,0);
+  assert.equal((await get('secretary/history?provider=codex')).items.length,0);
   await page.fill('#owner-text','');
   await select('codebuddy');await page.reload();await waitFor('codebuddy');
   await send('改成一句话');
   await row('codebuddy:2').locator('.chat-answer').waitFor();
   assert.match(await row('codebuddy:2').innerText(),/上次对话/);
-  assert.deepEqual(await get('config'),original);
+  assert.deepEqual(await get('config'),{...original,automationProvider:'codebuddy',revision:original.revision+1,
+    secretary:{...original.secretary,enabled:true}});
   await select('codex');
   await send('请帮我整理本周进展，写成一份简报。');
   await stop('codex').waitFor();
@@ -166,11 +172,82 @@ module.exports=async({url,page,ctx,snap,get,errors})=>{
   await page.unroute(access);
   assert.equal((await get('secretary/status?scope=conversation')).conversation.provider,'codex');
   assert.equal((await get('config')).revision,original.revision+1);
-  assert.equal((await get('secretary/status')).threadId,'test-thread');
+  assert.equal((await get('secretary/status?scope=conversation')).threadId,'test-thread');
+  assert.equal((await get('secretary/status')).automationProvider,'codebuddy');
+  assert.match((await get('secretary/status')).threadId,/^chat-/);
   await page.reload();await waitFor('codex');
   await row('codebuddy:1').locator('.chat-answer').waitFor();
   assert.equal(await page.locator('#secretary-jobs article').count(),4);
-  console.log('助手切换、两页保护、主动引用、独立历史、双任务精确中断和窄屏通过');
+  await page.waitForFunction(()=>connections.entries().every(p=>firstUse.ready(p)));
+  await page.setViewportSize({width:1366,height:900});
+  await page.click('[data-view=secretary]');
+  const option=id=>page.locator('#automation-choices input[value="'+id+'"]');
+  await page.waitForSelector('#automation-choices input[value=codebuddy]:checked');
+  await option('codex').check();
+  const saveSettings=()=>page.click('#secretary-form [type=submit]');
+  await saveSettings();
+  await page.waitForFunction(()=>!document.querySelector('#secretary-form [type=submit]').disabled);
+  assert.match(dialogs.pop(),/已接收的任务/);
+  assert.equal((await get('config')).automationProvider,'codebuddy');
+  allowSwitch=true;
+  for(const id of ['codex','codebuddy']){
+    const previous=(await get('config')).secretary;
+    const cwd=page.locator('#secretary-form [name=cwd]');
+    if(id==='codebuddy'){
+      await cwd.fill('');
+      await page.click('#secretary-form .secretary-advanced > summary');
+      await page.click('#secretary-form [data-role=add-codex-setting]');
+      await page.fill('#secretary-form [name=model]','未保存的原生参数');
+    }
+    await option(id).check();
+    assert.equal(await cwd.isDisabled(),id==='codebuddy');
+    if(id==='codex'){
+      await page.fill('#secretary-form [name=model]','saved-model');
+      await page.selectOption('#secretary-form [name=sandbox]','workspace-write');
+    }
+    await saveSettings();
+    await page.waitForFunction(id=>config.automationProvider===id,id);
+    assert.match(dialogs.pop(),/将新触发的自动任务交给/);
+    assert.equal((await get('secretary/status')).automationProvider,id);
+    if(id==='codex'){
+      await page.waitForFunction(()=>config.secretary.sandbox==='workspace-write'&&!dirty.has('secretary'));
+      await page.selectOption('#secretary-form [name=sandbox]','read-only');
+      await saveSettings();
+      await page.waitForFunction(()=>config.secretary.sandbox==='read-only'&&!dirty.has('secretary'));
+    }
+    const applied=(await get('config')).secretary;
+    assert.equal(applied.model,'saved-model');
+    assert.equal(applied.sandbox,'read-only');
+    if(id==='codebuddy')assert.deepEqual(applied,previous);
+    assert.equal((await get('secretary/status?scope=conversation')).conversation.provider,'codex');
+  }
+  // 人工延后配置保存回包。Ctrl+S 后输入的内容仍应保留并能再次保存。
+  let releaseSave,receivedSave;
+  const holdSave=new Promise(r=>{releaseSave=r}),saveInFlight=new Promise(r=>{receivedSave=r});
+  const configUrl=url+'api/config';
+  const delay=async route=>{
+    if(route.request().method()!=='POST')return route.continue();
+    const response=await route.fetch();
+    receivedSave();await holdSave;
+    await route.fulfill({response});
+  };
+  await page.route(configUrl,delay);
+  const instructions=page.locator('#secretary-form [name=developerInstructions]');
+  try{
+    await instructions.fill('先核对任务条件。');
+    await instructions.press('Control+s');
+    await Promise.race([saveInFlight,page.waitForTimeout(8000).then(()=>{throw Error('没有收到保存动作')})]);
+    await instructions.fill('先核对任务条件，再核对完成凭据。');
+  }finally{releaseSave()}
+  await page.waitForFunction(()=>config.secretary.developerInstructions==='先核对任务条件。'&&
+    !document.querySelector('#secretary-form [type=submit]').disabled);
+  assert.equal(await instructions.inputValue(),'先核对任务条件，再核对完成凭据。');
+  assert.ok(await page.evaluate(()=>dirty.has('secretary')));
+  await page.unroute(configUrl,delay);
+  await saveSettings();
+  await page.waitForFunction(()=>config.secretary.developerInstructions==='先核对任务条件，再核对完成凭据。'&&!dirty.has('secretary'));
+  assert.deepEqual(dialogs,[]);
+  console.log('助手切换、两页保护、主动引用、独立历史、双任务精确中断、窄屏、单独切换自动任务助手和取消保存通过');
 };
 
 module.exports.recovery=async({url,page,get,unsent})=>{
@@ -256,7 +333,7 @@ module.exports.recovery=async({url,page,get,unsent})=>{
   assert.equal((await get('secretary/history?provider=codebuddy')).items.length,1);
   assert.equal(await page.inputValue('#owner-text'),'');
   await select('codex');
-  const original=(await get('secretary/status')).activeTurn.turnId;
+  const original=(await get('secretary/status?scope=conversation')).activeTurn.turnId;
   await send(hold);
   await page.fill('#owner-text','只保留三点');
   await select('codebuddy');

@@ -103,10 +103,13 @@ class ReplyReferences:
         if not any(a['id']==receiver.account.id and a['profile']==receiver.account.profile
                    for a in doc['dingtalk']['accounts']):
             return False
-        with self.secretary.db() as db:
-            original = db.execute('SELECT event FROM jobs WHERE id=?', (row['id'],)).fetchone()
-            echo = db.execute('SELECT event FROM jobs WHERE id=?',
-                              (message_event_id(event.sourceId, cid, mid),)).fetchone()
+        def lookup(ident):
+            chats = getattr(self.secretary, 'conversations', None)
+            target = chats.for_job(ident) if chats else self.secretary
+            with target.db() as db:
+                return db.execute('SELECT event FROM jobs WHERE id=?', (ident,)).fetchone()
+        original = lookup(row['id'])
+        echo = lookup(message_event_id(event.sourceId, cid, mid))
         if not original:
             return False
         original = json.loads(original[0])
@@ -141,8 +144,12 @@ class ReplyReferences:
         return True
 
     def sending(self):
-        with self.secretary.db() as db:
-            return bool(db.execute("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").fetchone())
+        chats = getattr(self.secretary, 'conversations', None)
+        for session in chats.sessions.values() if chats else [self.secretary]:
+            with session.db() as db:
+                if db.execute("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").fetchone():
+                    return True
+        return False
 
 
 class ReactionReceiver(DingTalkReceiver):

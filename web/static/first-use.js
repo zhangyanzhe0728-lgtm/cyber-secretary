@@ -44,14 +44,14 @@ const firstUse=(()=>{
   }
   async function request(p,action){
     const data={action};
-    if(p.textOnly)data.provider=p.id;
+    if(!p.nativeThreads)data.provider=p.id;
     if(!['check','status'].includes(action))data.attempt=access(p).attempt;
     try{return await api('secretary/first-use',data)}
     catch{return {phase:'offline'}}
   }
   function update(p){
-    if(p?.phase&&!['idle','installed'].includes(p.phase)&&!probing.has(p.id))
-      states.set(p.id,p);
+    if(p?.phase&&!['idle','installed'].includes(p.phase)&&!probing.has(p.id)&&modal?.id!==p.id)
+      remember(p,p);
   }
   function recommend(){
     if(conversation.automatic&&!modal&&!skipped&&!pendingOwner&&!sendingOwner&&!checkingReceipt&&
@@ -198,7 +198,7 @@ const firstUse=(()=>{
   }
   function render(phase,enable,p){
     const name=p.name;
-    if(p.textOnly){
+    if(!p.nativeThreads){
       const hint=p.loginHint;
       switch(phase){
         case 'missing':return show('需要安装 '+name,'','download',hint,'install','安装并登录');
@@ -207,7 +207,7 @@ const firstUse=(()=>{
         case 'authorizing':return show('请在官方页面完成授权','登录后将自动检测连接。','login',hint,'cancel','取消登录');
         case 'installFailed':return show('安装未完成','请检查网络和磁盘空间。','alert',hint,'install','重新下载','check','重新检测');
         case 'loginFailed':return show('登录未完成','可以重试或使用已登录的官方 CLI。','alert',hint,'login','重新登录','check','重新检测');
-        case 'ready':return show('已连接 '+name,'','done','');
+        case 'ready':return show('已连接 '+name, p.textOnly?'':'仅可使用工作台授权的工具。','done','');
         case 'cancelling':return show('正在取消','','clock','','','请稍候');
         case 'checking':return show('正在检测 '+name,'','clock','','','检测中…');
         case 'later':return show('秘书尚未连接','','clock','','check','继续设置');
@@ -313,7 +313,7 @@ const firstUse=(()=>{
     $('#first-label').hidden=true;
     $('#quota-note').hidden=!limited;
     if(limited)$('#quota-note').textContent=active.name+' 额度受限。可切换助手或稍后重新检测。';
-    $('#owner-hint').hidden=first||intervene||limited||conversation.textOnly;
+    $('#owner-hint').hidden=(first&&(!confirmation||active?.nativeThreads))||intervene||limited||conversation.textOnly;
     $('.send-options').hidden=intervene;
     $('#chat-capabilities').hidden=!!inline||waiting||(!first&&!conversation.textOnly);
     $('#chat-capabilities').textContent=first?'能做什么？':'发给 '+conversation.name;
@@ -323,7 +323,7 @@ const firstUse=(()=>{
     $('#start-title').textContent=skipped?'先看看工作台':'欢迎使用赛博秘书';
     $('#start-caption').textContent=skipped?'连接后再开始对话。':waiting?'正在检测助手…':
       needChoice?(all.every(p=>access(p).phase==='missing')?'选择一个助手，安装并登录。':'选择一个助手，完成连接。'):
-      active?'当前使用 '+active.shortName+(canChat&&available.length>1?'，右上角可切换':''):'请从右上角选择助手';
+      active?'当前使用 '+active.shortName:'请从右上角选择助手';
     ownerText.placeholder=first?'告诉秘书你想做什么…':'给 '+conversation.name+' 发消息…';
     ownerText.setAttribute('aria-label','给 '+conversation.name+' 的消息');
     connections.paint();

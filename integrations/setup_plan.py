@@ -207,7 +207,7 @@ def _review(base, candidate, plan, tools, mode):
                 blockers.append('工作台缺少该 MCP 的地址或令牌环境变量，请在本机核对并重启')
     for agent in candidate['agentTools']:
         if agent['name'] in tools:
-            external.append('委派给已授权的 '+agent['displayName']+'，使用其工作目录和权限')
+            external.append('委派给已授权的 '+agent['displayName']+'，仅按执行助手支持的能力和已授权范围处理')
     added = set(candidate.get('extensions',{}).get('local',[]))-set(base.get('extensions',{}).get('local',[]))
     tests = []
     for result, sample in zip(checked['samples'], plan['samples']):

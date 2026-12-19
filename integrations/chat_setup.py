@@ -85,8 +85,12 @@ def inspect_setup(context, args):
                     enabledSubscriptionCount=sum(1 for s in subscriptions if s['enabled']),
                     knowledge=setup_knowledge.catalog(context.config),
                     note='仅代表已配置，未验证登录、授权和连通性。')
+    chats = getattr(context.owner_session, 'conversations', None)
     result = dict(baseRevision=doc['revision'], appliedRevision=context.config.setup.applied_revision(),
-        environment={k:state[k] for k in ('system','codexFound','dingtalkFound','recordsSearch')},
+        environment={**{k:state[k] for k in ('system','codexFound','dingtalkFound','recordsSearch')},
+                     'assistantsFound': state.get('assistantsFound', {}),
+                     'conversationProvider': getattr(context.owner_session, 'provider', None),
+                     'automationProvider': chats.processor(doc).provider if chats else doc.get('automationProvider')},
         sources=[safe_source(s) for s in doc['sources'] if s['kind']!=CHAT_SOURCE['kind']],
         accounts=[dict(id=a['id'], name=a['name']) for a in doc['dingtalk']['accounts']],
         subscriptions=[dict(id=s['id'],name=s.get('name'),enabled=s['enabled'],source=s['match']['sourceId'],
@@ -284,6 +288,9 @@ class SetupReviews:
             if state=='ready' and current!=item['revision']:
                 state = 'recheck' if review['mode']=='connect' else 'stale'
             progress = self.connections.decorate(item, state, current, review)
+            if (state == 'saved' and current == item['saved'] and review['mode'] in ('create', 'update')
+                    and len(review['subscriptions']) == 1):
+                progress = True
         if progress:
             review['progress'] = self.connections.progress(secretary, review['subscriptions'][0], current)
             # 进度和应用版本随同一张卡返回，避免页面尚未轮询到新版本时先显示送达。
@@ -337,7 +344,10 @@ class SetupReviews:
 
     def decide(self, secretary, args):
         from configuration import ConfigurationConflict
-        if (set(args)!={'op','action','id','threadId'} or args['action'] not in ('apply','cancel')
+        fields = {'op','action','id','threadId'}
+        if args.get('action') in ('autoInbox', 'askInbox') and isinstance(args.get('subscriptionId'), str):
+            fields.add('subscriptionId')
+        if (set(args)!=fields or args['action'] not in ('apply','cancel','autoInbox','askInbox')
                 or not isinstance(args['id'],str) or not args['id']):
             raise ValueError('确认仅接收原方案标识和操作，不接受客户端改写内容')
         with secretary.lock, self.config.lock:
@@ -355,6 +365,27 @@ class SetupReviews:
                 return dict(state='cancelled')
             self._active(secretary, item)
             request = json.loads(item['request'])
+            if args['action'] in ('autoInbox', 'askInbox'):
+                # 在原草案上只切换单个内部订阅的站内信授权。重新试配并换凭据，仍需另行确认。
+                subs = request.get('plan', {}).get('subscriptions', [])
+                if 'subscriptionId' in args:
+                    subs = [s for s in subs if s['id'] == args['subscriptionId']]
+                if (request.get('mode', 'create') not in ('create', 'update') or len(subs) != 1
+                        or subs[0].get('delivery') != 'internal'
+                        or 'send_inbox_message' not in subs[0].get('tools', [])):
+                    raise ValueError('请在原订阅中核对授权范围')
+                sub = subs[0]
+                prior = next((s for s in json.loads(item['preview'])['subscriptions'] if s['id'] == sub['id']), None)
+                if not prior:
+                    raise ConfigurationConflict('试配内容已变化，请重新核对')
+                sub['autoTools'] = [t for t in prior.get('autoTools', []) if t != 'send_inbox_message']
+                if args['action'] == 'autoInbox':
+                    sub['autoTools'].append('send_inbox_message')
+                base = self._active(secretary, item)
+                candidate, review = compile_request(base, request)
+                if candidate == base:
+                    raise ValueError('调整后的配置与当前版本相同')
+                return dict(id=self.replace(item, base, request, candidate, review))
             if request.get('mode')=='ask':
                 raise ValueError('问题不能确认或保存，请在秘书会话中回答。')
             if request.get('mode')=='connect':

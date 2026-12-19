@@ -1,5 +1,5 @@
 'use strict';
-let codexModels=[],codexSettingChoices=null,sessionDefaults=null,sessionCatalogPromise=null,runtimeRules={};
+let codexModels=[],codexSettingChoices=null,sessionDefaults=null,sessionCatalogPromise=null,runtimeRules={},localRules={};
 const sessionEditors=[];
 const builtinToolChoices=[{id:'get_event_definition',displayName:'事件定义查询'},{id:'reply_dingtalk_message',displayName:'钉钉回复消息'},{id:'download_dingtalk_image',displayName:'钉钉图片下载'}];
 const automaticToolChoices=[{id:'get_agent_result',displayName:'Agent 结果查询'},{id:'send_agent_message',displayName:'Agent 对话'},{id:'complete_agent_task',displayName:'确认事项完成'}];
@@ -7,13 +7,15 @@ const outputFieldTypes={string:'文本',number:'数字',integer:'整数',boolean
 async function loadSessionCatalog(){
   if(!sessionCatalogPromise)sessionCatalogPromise=api('session-settings').then(result=>{
     // 新建会话使用统一默认值；已保存的配置仍由 fill 原样载入。
-    sessionDefaults=result.defaults;runtimeRules=result.rules;
+    sessionDefaults=result.defaults;runtimeRules=result.rules;localRules=result.localRules||{};
     codexSettingChoices=result.fields;
   }).catch(error=>{sessionCatalogPromise=null;throw error;});
   await sessionCatalogPromise;
 }
 async function loadCodexOptions(){
   if(!config.secretary?.enabled)return;
+  const native=connections.entries().find(p=>p.nativeThreads);
+  if(connections.entries().length&&(!native||!firstUse.ready(native)))return;
   const result=await api('secretary/options');codexModels=result.models;
   $('#codex-models').innerHTML=[...new Set(codexModels.map(item=>item.model))].map(model=>'<option value="'+esc(model)+'"></option>').join('');
   for(const editor of sessionEditors){editor.renderCodexEfforts();editor.renderCodexTiers();}
@@ -71,6 +73,10 @@ class SessionSettingsForm {
       this.$('[data-role="event-convention"]').append($('#secretary-event-template').content.cloneNode(true));
     }
     this.form.elements.model.addEventListener('input',()=>{this.renderCodexEfforts('');this.renderCodexTiers('');});
+    // 增减配置项的按钮不产生原生 input 事件，也需要保留这些草稿。
+    root.addEventListener('click',event=>{
+      if(event.target.closest('.advanced-item button'))root.dispatchEvent(new Event('input',{bubbles:true}));
+    },true);
     this.$('[data-role="add-codex-setting"]').onclick=()=>this.addCodexSetting();
     this.$('[data-role="add-output-field"]').onclick=()=>this.addOutputField();
     this.$('[data-role="instruction-preview"]').ontoggle=()=>{
@@ -97,19 +103,34 @@ class SessionSettingsForm {
     state.textContent='正在加载指令…';content.hidden=true;
     try{
       const fields=Object.fromEntries(['developerInstructions','baseInstructions','eventInstructions'].map(name=>[name,this.form.elements[name]?.value||'']));
-      const result=await api('session-instructions/preview',{kind:this.kind,fields});
+      const result=await api('session-instructions/preview',{kind:this.kind,fields,provider:this.provider});
       if(sequence!==this.instructionPreviewSequence)return;
-      this.$('[data-role="preview-base"]').textContent=result.baseInstructions||'使用 Codex 默认基础指令';
+      this.$('[data-role="preview-base"]').textContent=result.baseInstructions||'使用助手默认基础指令';
       this.$('[data-role="preview-developer"]').textContent=result.developerInstructions||'未配置';
       this.$('[data-role="preview-identity"]').textContent=result.identityInstructions||'会话创建后确定';
       state.textContent='当前表单预览';content.hidden=false;
     }catch(error){if(sequence===this.instructionPreviewSequence)state.textContent='预览失败：'+error.message;}
   }
-  fill(settings,choices){
-    this.$('[data-role="runtime-rules"]').replaceChildren();
-    for(const [title,value] of Object.entries(runtimeRules)){
-      this.$('[data-role="runtime-rules"]').append(runtimeSection(title,value));
+  setProvider(choice){
+    const native=choice?.nativeThreads!==false;
+    const provider=choice?.id;
+    const rules=this.$('[data-role="runtime-rules"]');
+    if(this.provider===provider&&rules.childElementCount)return;
+    this.provider=provider;
+    this.native=native;
+    const sections=['model','modelProvider','sandbox'].map(name=>this.$('[name="'+name+'"]').closest('.form-grid'));
+    sections.push(this.$('[name="approvalsReviewer"]').closest('label'),this.$('[data-role="context"]'),
+      ...this.root.querySelectorAll('.advanced-item:not([data-role="base-instructions-panel"])'));
+    for(const section of sections){
+      section.hidden=!native;
+      for(const field of section.querySelectorAll('input,textarea,select'))field.disabled=!native;
     }
+    this.$('[data-runtime]').dataset.provider=provider||'';
+    rules.replaceChildren(...Object.entries(native?runtimeRules:localRules).map(([k,v])=>runtimeSection(k,v)));
+    if(this.$('[data-role="instruction-preview"]').open)this.refreshInstructionPreview();
+  }
+  fill(settings,choices){
+    this.saved=structuredClone(settings);
     this.instructionPreviewSequence++;
     this.$('[data-role="instruction-preview-content"]').hidden=true;
     this.$('[data-role="instruction-preview-state"]').textContent='';
@@ -121,7 +142,9 @@ class SessionSettingsForm {
     this.loadAdvancedSettings(settings);
     this.renderAvailableTools(settings.availableTools,choices);
     this.renderCodexEfforts(settings.effort);this.renderCodexTiers(settings.serviceTier);
-    if(this.$('[data-role="instruction-preview"]').open)this.refreshInstructionPreview();
+    this.$('[data-role="runtime-rules"]').replaceChildren();
+    const id=config.automationProvider||conversation.automationProvider;
+    this.setProvider(connections.entries().find(p=>p.id===id)||connections.current());
   }
   renderAvailableTools(selected,choices){
     const panel=this.$('[data-role="available-tools"]');panel.replaceChildren();
@@ -154,11 +177,14 @@ class SessionSettingsForm {
       }
     }
   }
-  read(){
+  read(saved=this.saved){
     const settings={};
-    for(const input of this.root.querySelectorAll('[data-session-field]'))settings[input.name]=input.type==='number'?Number(input.value):input.value;
+    for(const input of this.root.querySelectorAll('[data-session-field]'))
+      settings[input.name]=input.disabled?saved[input.name]:input.type==='number'?Number(input.value):input.value;
     settings.availableTools=this.selectedTools();
-    return {...settings,...this.readAdvancedSettings()};
+    // 切换期间暂存尚未填完的原生参数。保存其他助手时原样保留已生效的值。
+    const advanced=this.native?this.readAdvancedSettings():{config:saved.config,outputSchema:saved.outputSchema};
+    return {...settings,...advanced};
   }
   selectedTools(){return [...this.$('[data-role="available-tools"]').querySelectorAll('input:checked')].map(input=>input.value);}
   syncCodexSettingChoices(){

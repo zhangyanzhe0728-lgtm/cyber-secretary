@@ -7,6 +7,13 @@ TERMINAL = {'completed','failed','stopped','interrupted'}
 
 def handle(config, secretary, args):
     box = config.mailbox
+    chats = getattr(secretary, 'conversations', None)
+
+    def status(ident):
+        session = chats.for_job(ident) if chats else secretary
+        with session.db() as db:
+            return db.execute('SELECT status FROM jobs WHERE id=?', (ident,)).fetchone()
+
     op = args.get('action')
     if op in ('list', 'counts'):
         return box.listing(op=='counts')
@@ -21,12 +28,12 @@ def handle(config, secretary, args):
     if op in ('view','open','acknowledge'):
         result = box.detail(args.get('id'), mark=op=='open', acknowledge=op=='acknowledge')
         if result['replies']:
-            with secretary.db() as db, config.journal.db() as journal:
+            with config.journal.db() as journal:
                 for entry in result['replies']:
                     trace = journal.execute('SELECT state FROM inbox WHERE id=?', (entry['eventId'],)).fetchone()
                     if trace:
                         entry['delivery'] = trace[0]
-                    job = db.execute('SELECT status FROM jobs WHERE id=?', (entry['eventId'],)).fetchone()
+                    job = status(entry['eventId'])
                     if job:
                         entry['processing'] = job[0]
                         entry['canRetry'] = job[0] in TERMINAL and result['state']=='submitted'
@@ -40,8 +47,7 @@ def handle(config, secretary, args):
         return box.submit(args['response'], secretary.enqueue)
     if op=='redeliver':
         def unhandled(ident):
-            with secretary.db() as db:
-                row = db.execute('SELECT status FROM jobs WHERE id=?', (ident,)).fetchone()
+            row = status(ident)
             return row and row[0] in TERMINAL
         return box.redeliver(args, secretary.enqueue, unhandled=unhandled)
     raise ValueError('未知站内信操作')

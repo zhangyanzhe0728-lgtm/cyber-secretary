@@ -1,8 +1,6 @@
 """共享 Codex 会话：持久化待办，串行提交事件，通过 app-server 继续上下文。"""
 
 from copy import deepcopy
-from contextlib import nullcontext
-from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 import os
@@ -17,7 +15,7 @@ import time
 
 from . import turn_control
 from .agent_cli import AgentCLI
-from .log import SessionLog
+from .work_session import WorkspaceSession
 from .first_use import FirstUse, account_mode, verify_mode, needs_confirmation
 from vendor import codex as distribution
 from .tools import EVENT_INSTRUCTIONS, default_mcp_servers, mcp_config, validate_mcp_servers
@@ -134,6 +132,8 @@ def _launch(command):
 
 
 class CodexCLI(AgentCLI):
+    primary_queue = True
+    native_threads = True
     key = 'codex'
     label = 'Codex'
     installer = distribution
@@ -307,7 +307,7 @@ class CodexConnection:
         self.active_settings = None
 
 
-class CodexSession(CodexConnection, SessionLog):
+class CodexSession(CodexConnection, WorkspaceSession):
     def __init__(self, config, directory):
         super().__init__(config)
         self.initialize_log(directory)
@@ -338,43 +338,6 @@ class CodexSession(CodexConnection, SessionLog):
             db.execute("DELETE FROM meta WHERE key='pendingConnection' AND value=?", (expected,))
             db.execute("DELETE FROM meta WHERE key='reviewConnection'")
 
-    def enqueue(self, event, *, condition=None):
-        value = asdict(event)
-        with self.lock, self.config.lock if condition is not None else nullcontext(), self.db() as db:
-            if condition is not None:
-                # 恢复与首次投递共用校验。任务已写入但路由回执丢失时，只补原回执。
-                if db.execute('SELECT 1 FROM jobs WHERE id=?', (event.id,)).fetchone():
-                    return
-                from configuration import ConfigurationConflict
-                from events.routing import DeliveryExpired
-                try:
-                    self.config.setup.check_question(self, condition)
-                except ConfigurationConflict as exc:
-                    raise DeliveryExpired('原问题已失效，回答未入队') from exc
-            db.execute('INSERT OR IGNORE INTO jobs (id,event,status,created_at) VALUES (?,?,?,?)',
-                       (event.id, json.dumps(value, ensure_ascii=False), 'pending', datetime.now(timezone.utc).isoformat()))
-        self.wakeup.set()
-
-    def enqueue_report(self, event, expected_thread_id):
-        """只响应显式回报调用；目标绑定与入队去重使用同一锁和事务。"""
-        value = asdict(event)
-        with self.lock, self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
-            existing = db.execute('SELECT event FROM jobs WHERE id=?', (event.id,)).fetchone()
-            if existing:
-                previous = json.loads(existing['event'])['data']
-                if any(previous.get(key) != value['data'].get(key) for key in ('taskId', 'targetThreadId', 'result')):
-                    raise ValueError('相同 requestKey 不能用于不同回报')
-                return False
-            if self.thread_id != expected_thread_id or self.rebuild_state['state'] in ('pending', 'running'):
-                raise ValueError('发起会话已变化或正在归档，回报未入队，不会发送到新会话')
-            if db.execute('SELECT 1 FROM archives WHERE thread_id=?', (expected_thread_id,)).fetchone():
-                raise ValueError('发起会话已归档，回报未入队')
-            db.execute('INSERT INTO jobs (id,event,status,created_at) VALUES (?,?,?,?)',
-                       (event.id, json.dumps(value, ensure_ascii=False), 'pending', datetime.now(timezone.utc).isoformat()))
-        self.wakeup.set()
-        return True
-
     def snapshot(self):
         with self.db() as db:
             # 出队可能发生在两条 SELECT 之间。一次刷新不能把同一任务同时算作排队和执行中。
@@ -384,12 +347,12 @@ class CodexSession(CodexConnection, SessionLog):
             pending_mode = db.execute("SELECT 1 FROM meta WHERE key='pendingConnection'").fetchone()
             start = int(boundary['value'] or 0) if boundary else 0
             counts = {row['status']: row['n'] for row in db.execute('SELECT status,count(*) n FROM jobs WHERE rowid>=? GROUP BY status', (start,))}
-            jobs = [dict(row) for row in db.execute('SELECT id,status,answer,error,turn_id,created_at FROM jobs WHERE rowid>=? ORDER BY rowid DESC LIMIT 20', (start,))]
+            jobs = [dict(row) for row in db.execute('SELECT id,status,answer,error,turn_id,created_at,queue_version FROM jobs WHERE rowid>=? ORDER BY rowid DESC LIMIT 20', (start,))]
             archives = [dict(row) for row in db.execute('SELECT * FROM archives ORDER BY archived_at DESC')]
             # 最新入队的任务可能还在排队。单独返回阻塞队列的原轮次，即使它已不在最近 20 条里。
             blocked = None
             if counts.get('uncertain') and self.identity_task_id!='secretary':
-                row = db.execute("SELECT id,status,answer,error FROM jobs WHERE status='uncertain' ORDER BY rowid LIMIT 1").fetchone()
+                row = db.execute("SELECT id,status,answer,error,turn_id,queue_version FROM jobs WHERE status='uncertain' ORDER BY rowid LIMIT 1").fetchone()
                 blocked = dict(row) if row else None
             active = turn_control.active_turn(db, self.turn_id) if self.identity_task_id=='secretary' else None
         with self.lock:
@@ -557,30 +520,6 @@ class CodexSession(CodexConnection, SessionLog):
 
         self.wakeup.set()
 
-    def settings(self):
-        document = self.config.read()
-        settings = deepcopy(document['secretary'])
-        if self.agent_bridge:
-            settings['_agentTools'] = [tool for tool in document.get('agentTools', [])
-                                       if tool['id'] in settings.get('availableTools', settings.get('_availableTools', []))]
-            events = settings['mcpServers']['events']
-            if self.identity_task_id == 'secretary':
-                from integrations.external import exposed
-                ext = [d for d,_ in exposed(document)]
-                if ext:
-                    events['_extensions'] = ext
-                if any(s.get('grants') and s['enabled'] for s in document.get('subscriptions', [])):
-                    events['_origin'] = True
-                if any(s.get('delivery') == 'group' and s['enabled'] for s in document.get('subscriptions', [])):
-                    events['_groupNotice'] = True
-                if any(s.get('delivery') == 'self' and s['enabled'] for s in document.get('subscriptions', [])):
-                    events['_selfNotice'] = True
-            events['tools'] = [tool for tool in events['tools'] if tool['name'] in settings.get('availableTools', settings.get('_availableTools', []))]
-        return settings
-
-    def prompt(self, job):
-        return json.dumps(json.loads(job['event']), ensure_ascii=False, separators=(',', ':'))
-
     def prepare_thread(self, settings):
         if self.active_settings and self.active_settings != settings:
             # 重新加载原 ID，使会话级指令与工具配置生效且保留上下文。
@@ -640,10 +579,6 @@ class CodexSession(CodexConnection, SessionLog):
 
     def identity_instructions(self):
         return identity_instructions(self.thread_id, self.identity_task_id)
-
-    def instruction_preview(self, settings=None):
-        return instruction_bundle(settings or self.settings(), self.thread_id, self.identity_task_id,
-                                  getattr(self, 'caller_context', None), bool(self.agent_bridge))
 
     def request_rebuild(self, expected_thread_id):
         with self.lock:

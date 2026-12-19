@@ -1,7 +1,7 @@
 'use strict';
 // 由 test_start.cjs --group-watch 调用。使用全新本机实例，不连接钉钉或模型。
 const assert=require('node:assert/strict');
-module.exports=async({url,page,snap,get,errors})=>{
+module.exports=async({url,page,snap,get,errors,buddy})=>{
   const groupButton=key=>page.locator('#setup-review [data-op="guideStep"][data-key="'+key+'"]');
   const member=key=>page.locator('[data-op="guideChoice"][data-key="'+key+'"]');
   const idle=()=>page.waitForFunction(()=>!setupBusy&&!sendingOwner);
@@ -18,7 +18,7 @@ module.exports=async({url,page,snap,get,errors})=>{
   try{
     page.setDefaultTimeout(10500);
     await page.goto(url);
-    await page.waitForFunction(()=>document.querySelector('#first-heading')?.textContent==='已连接 ChatGPT');
+    await page.waitForFunction(mode=>firstUse.mode()===mode,buddy?'ready':'chatgpt');
     page.once('dialog',d=>d.accept());
     await page.fill('#owner-text','帮我盯一下钉钉群的消息。');
     await page.click('#owner-send');
@@ -121,6 +121,7 @@ module.exports=async({url,page,snap,get,errors})=>{
     assert.equal(await page.evaluate(()=>setupReview.appliedRevision),3);
     const doc=await get('config');
     assert.equal(doc.revision,3);
+    assert.equal(doc.automationProvider,buddy?'codebuddy':'codex');
     assert.equal(doc.sources.length,4);
     assert.equal(doc.subscriptions.length,2);
     assert.deepEqual(doc.subscriptions[1].tools,['send_inbox_message']);

@@ -133,14 +133,16 @@ actions.task=async id=>{
   const references = linkedRecords(t);
   const rounds=t.rounds.map((r,i)=>{
     const j=activity.jobs[r.origin];
+    const control=r.status==='pending'?{queueVersion:r.queueVersion}:
+      r.status==='running'&&r.turnId?{turnId:r.turnId}:null;
     const reports=Object.entries(activity.jobs).filter(([,v])=>v.type==='agent.report'&&v.task===id&&v.job===r.id);
     return `<div class="box"><div class="line"><h3>第 ${i+1} 轮</h3>${r.status==='completed'?pill('本轮结束'):stateTag(r.status)}<small>${friendly(r.at)}</small></div>
     ${j?.conversation?'<small>'+esc(j.conversation)+'</small> ':''}${r.origin?cmd('原消息 · '+(j?.sender||j?.conversation||'查看'),'trace',r.origin):'旧记录未保存原消息'}
-    ${['running','pending'].includes(r.status)?cmd('停止本轮','stop',JSON.stringify([id,r.id]),'danger'):''}
+    ${control?cmd('停止本轮','stop',JSON.stringify([id,r.id,control]),'danger'):''}
     ${(t.reports||[]).filter(p=>p.job===r.id&&!activity.jobs[p.id]).map(p=>cmd('回报 · '+(stateNames[p.state]||p.state),'trace',p.id)).join('')}${reports.map(([key,x])=>`<div>${cmd('子任务回报','trace',key)}　秘书 ${stateTag(x.status)}${receiptList(x,key)}</div>`).join('')||'<small>暂无投递到秘书的回报</small>'}</div>`;
   }).join('');
   panel('事项详情',`<h2>${esc(t.title)}</h2><p>${esc(t.error||'')}</p><div class="line">${taskBadge(t)} ${pill(t.project||'独立工作目录')} ${pill(taskConnection(t))}
-  ${t.threadId?`<a href="codex://threads/${encodeURIComponent(t.threadId)}">在 Codex 中打开 ↗</a>`:''}
+  ${t.threadId&&nativeProvider(t.provider)?`<a href="codex://threads/${encodeURIComponent(t.threadId)}">在 Codex 中打开 ↗</a>`:''}
   ${cmd('刷新状态','task',id,'quiet')}</div>
   ${t.result?`<details class="latest-task-result"><summary>查看最新一轮结果</summary><pre>${esc(t.result)}</pre></details>`:''}
   <div class="box task-control">${management}</div>
@@ -184,7 +186,7 @@ actions.stop=async key=>{
   const [task,id,control]=JSON.parse(key),related=activity.tasks.filter(t=>t.rounds.some(r=>r.origin===id));
   const question=control?.queueVersion!=null?'取消这条排队中的消息？':'停止指定轮次？已完成的外部操作无法撤销。';
   if(!confirm(question+(related.length?'以下子任务需单独停止。\n'+related.map(t=>t.title).join('\n'):'')))return;
-  const res=await ws('stop',control?{id,...control}:{task,id});
+  const res=await ws('stop',task?{task,id,...control}:{id,...control});
   $('#panel').close();toast(stateNames[res.status]);await updateActivity();
 };
 

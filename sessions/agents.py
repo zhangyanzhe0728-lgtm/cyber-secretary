@@ -1,6 +1,6 @@
 """Agent 调用：保存调用关系，提供查询、继续对话和显式回报。"""
 from contextlib import contextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -54,6 +54,9 @@ class AgentTasks:
         self.checked_results = {}
         self.closed_rounds = {}  # 仅缓存已确认事项的不变轮次索引，不缓存正文或配置。
         self.secretary = None
+        self.messenger = None
+        self.bridge_lock = threading.Lock()
+        self.turn_bridges = {}
         with self.db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS report_receipts ('
                        'id TEXT PRIMARY KEY, message_hash TEXT NOT NULL, receipt TEXT NOT NULL)')
@@ -68,6 +71,23 @@ class AgentTasks:
                 if column not in columns:
                     db.execute(f'ALTER TABLE tasks ADD COLUMN {column} TEXT')
             task_lifecycle.initialize(db)
+
+    def for_secretary(self, secretary):
+        """同一事项库和锁。只在调用上下文中绑定原发起会话，永不改写其他线程的身份。"""
+        if secretary is self.secretary:
+            return self
+        view = copy(self)
+        view.secretary = secretary
+        return view
+
+    def for_task(self, task):
+        chats = getattr(self.secretary, 'conversations', None)
+        provider = json.loads(task['settings']).get('_provider')
+        if not chats:
+            if provider:
+                raise ValueError('原事项助手尚未连接')
+            return self
+        return self.for_secretary(chats.session(provider or chats.primary_key))
 
     def caller_for_token(self, token):
         with self.lock:
@@ -88,7 +108,7 @@ class AgentTasks:
 
     def owned_task(self, task_id, caller_id):
         task = self.task(task_id)
-        if task['caller_id'] != caller_id:
+        if task['caller_id'] != caller_id or self.for_task(task).secretary is not self.secretary:
             raise ValueError('只能查询或继续自己调用的 Agent 任务')
         return task
 
@@ -147,12 +167,16 @@ class AgentTasks:
         return dict(row)
 
     def session(self, task, *, inspect_only=False):
+        owner = self.for_task(task)
+        if owner is not self:
+            return owner.session(task, inspect_only=inspect_only)
         with self.lock:
             if task['id'] not in self.sessions:
                 task = self.task(task['id'])
                 if not inspect_only and (task['completion'] or self.stopping.is_set()):
                     raise ValueError('事项已完成或服务正在停止。如需继续，请在事项中重新接管原会话')
                 settings = json.loads(task['settings'])
+                provider = settings.pop('_provider', None)
                 if '_availableTools' in settings:
                     settings['availableTools'] = settings.pop('_availableTools')
                 def read_settings():
@@ -166,22 +190,35 @@ class AgentTasks:
                         current['mcpServers']['events']['_agentExtensions'] = definitions
                     return {'secretary': current, 'agentTools': self.available_tools(task['id'])}
                 config = SimpleNamespace(read=read_settings)
-                session = self.session_factory(config, self.directory / task['id'])
+                if provider:
+                    engine = self.secretary.conversations.providers[provider]
+                    if engine.text_only or engine.primary_queue:
+                        raise ValueError('此助手不能承接原委派任务')
+                    session = engine.open_session(config, self.directory / task['id'])
+                else:
+                    session = self.session_factory(config, self.directory / task['id'])
                 session.caller_context = {'taskId': task['id'], 'callerTaskId': task['caller_id'],
                                           'callerThreadId': task['caller_thread_id'], 'callerJobId': task['caller_job_id']}
                 session.identity_task_id = task['id']
                 session.task_cycle = task['cycle']
+                if provider:
+                    session.bind(self, self.messenger)
                 if inspect_only:
                     session.title = task['title']
                     return session
-                if self.bridge_url:
+                if self.bridge_url and not provider:
                     token = self.caller_tokens.setdefault(task['id'], secrets.token_urlsafe(32))
                     session.agent_bridge = {'url': self.bridge_url, 'token': token, 'canReport': bool(task['caller_thread_id'])}
                 session.title = task['title']
                 self.sessions[task['id']] = session
                 # 创建任务后即使服务退出，重启仍能补入尚未入队的首次请求。
-                self.enqueue(session, 'initial', task['message'], task)
-                session.start()
+                try:
+                    self.enqueue(session, 'initial', task['message'], task)
+                    session.start()
+                except Exception:
+                    self.sessions.pop(task['id'], None)
+                    self.caller_tokens.pop(task['id'], None)
+                    raise
             return self.sessions[task['id']]
 
     def dispatch_context(self, task, initial):
@@ -426,6 +463,10 @@ class AgentTasks:
                 and self.config.journal.policy(caller_job_id) == 'group'):
             # 每个原事件每个工具只委派一次，重试换键也不会多开会话。
             stored_key = 'group:' + caller_job_id
+        # 旧队列保留原键。其他助手的整条委派链继承秘书身份，切换偏好不迁移在途任务。
+        provider = getattr(self.secretary, 'provider', None) if getattr(self.secretary, 'target', 'secretary') != 'secretary' else None
+        if provider:
+            stored_key = key_hash(json.dumps([provider, caller_id, stored_key]))
         project = next((p for p in tool['projects'] if p['id'] == project_id), None)
         if project_id and project is None:
             raise ValueError('请选择工具已配置的项目')
@@ -448,6 +489,8 @@ class AgentTasks:
                     workdir = str((self.directory / task_id / 'workspace').resolve())
                     Path(workdir).mkdir(parents=True, exist_ok=True)
                 settings = defaults()
+                if provider:
+                    settings['_provider'] = provider
                 for key in session_defaults():
                     settings[key] = deepcopy(tool[key])
                 if tool.get('subscriptionOnly'):
@@ -563,7 +606,10 @@ class AgentTasks:
         subscriptions = (item for item in self.config.read()['subscriptions']
                          if item['match']['sourceId'] == event.sourceId)
         if hasattr(self.config, 'journal'):
-            ids, state = self.config.journal.route(self.config.read(), event, deliver, task['caller_id'])
+            target = task['caller_id']
+            if target == 'secretary':
+                target = getattr(self.secretary, 'target', 'secretary')
+            ids, state = self.config.journal.route(self.config.read(), event, deliver, target)
             results = dict.fromkeys(ids)
             if state == 'expired':
                 raise ValueError('回报已过保留期')
@@ -599,7 +645,8 @@ class AgentTasks:
         with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)) as db:
             db.row_factory = sqlite3.Row
             meta = dict(db.execute('SELECT key,value FROM meta'))
-            rows = db.execute("SELECT id,status,answer,error FROM jobs ORDER BY status IN ('uncertain','running') DESC,rowid DESC LIMIT 1").fetchall()
+            index = 'queue_version' if any(r[1]=='queue_version' for r in db.execute('PRAGMA table_info(jobs)')) else '0 AS queue_version'
+            rows = db.execute("SELECT id,status,answer,error,turn_id," + index + " FROM jobs ORDER BY status IN ('uncertain','running') DESC,rowid DESC LIMIT 1").fetchall()
             if not include_pending and (not rows or db.execute("SELECT 1 FROM jobs WHERE status IN ('running','pending')").fetchone()):
                 return None
             jobs = [dict(r) for r in rows]
@@ -625,16 +672,19 @@ class AgentTasks:
                                                       configuration={'state':'notCreated'})
             # 状态反映原生会话是否已连接，不能只因存在 threadId 就声称持有写锁。
             process = getattr(session,'process',None)
-            connected = bool(process and process.poll() is None and session.active_settings)
+            connected = bool(getattr(session, 'owns_lock', False) or
+                             (process and process.poll() is None and session.active_settings))
             connection = 'released' if receipt else 'connected' if connected else 'restoring' if state['threadId'] else 'pending'
         job = state.get('blockedJob') or (state['jobs'][0] if state['jobs'] else {})
         current = next((item for item in self.config.read().get('agentTools', []) if item['id'] == task['tool_id']), None)
-        return {'taskId': task['id'], 'tool': current['name'] if current else task['tool_name'], 'project': task['project'],
+        return {'taskId': task['id'], 'provider': getattr(self.for_task(task).secretary, 'provider', None),
+                'tool': current['name'] if current else task['tool_name'], 'project': task['project'],
                 'callerThreadId': task['caller_thread_id'],
                 'cycle': task['cycle'], 'completion': receipt, 'connection': connection,
                 'taskStatus': 'confirmed' if receipt else 'open',
                 'threadId': state['threadId'], 'status': 'waiting' if state['requests'] else job.get('status', 'pending'),
                 'result': job.get('answer', ''), 'error': job.get('error', '') or state['error'],
+                'turnId': job.get('turn_id'), 'queueVersion': job.get('queue_version'),
                 'requests': state['requests'], 'jobId': job.get('id'), 'title': task['title'],
                 'configuration': state['configuration'],
                 'templateDifferences': self.template_differences(task)}
@@ -698,7 +748,7 @@ class AgentTasks:
                 receipt = dict(reportId=ident,targetThreadId=task['caller_thread_id'],published=True,
                                status=row['state'],matchedSubscriptions=json.loads(row['matches']),deduplicated=True)
             elif row['state'] in ('pending','failed'):
-                receipt = self.publish_report(Event(**json.loads(row['payload'])),task)
+                receipt = self.for_task(task).publish_report(Event(**json.loads(row['payload'])), task)
             else:
                 raise ValueError('无法恢复此回报')
             db.execute('INSERT INTO report_receipts VALUES (?,?,?)',

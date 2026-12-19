@@ -73,12 +73,14 @@ class Local:
             raise ValueError('该服务不属于当前目录的默认工作台，请核对目录和端口')
 
     def request(self, route, document=None):
-        conn = HTTPConnection('127.0.0.1', self.port, timeout=8)
+        conn = HTTPConnection('127.0.0.1', self.port, timeout=45 if route == 'config' and document else 8)
         try:
             data = None if document is None else json.dumps(document, ensure_ascii=False, allow_nan=False).encode()
             conn.request('GET' if data is None else 'POST', '/api/' + route, body=data,
                          headers={'Content-Type': 'application/json', 'X-Event-Config': '1'})
             response = conn.getresponse()
+            if response.status == 409 and route == 'config':
+                raise ValueError('配置版本或助手连接状态已变化，请核对工作台中的当前版本和所选助手的登录状态')
             if response.status != 200:
                 raise ValueError(f'{route} HTTP {response.status}。请核对服务版本、目录与最新配置，勿盲目重试')
             return json.load(response)
@@ -91,6 +93,7 @@ class Local:
         tools = self.request('secretary/tools-status')
         status = self.request('status')
         return dict(revision=doc['revision'], appliedRevision=status['appliedRevision'],
+                    automationProvider=state.get('automationProvider', doc.get('automationProvider')),
                     enabled=doc['secretary']['enabled'], jobs=state['counts'], toolsStatus=tools['state'],
                     sources=[dict(id=s['id'], kind=s['kind'],
                                   state=status['sources'].get(s['id'], {}).get('state')) for s in doc['sources']],
@@ -256,13 +259,26 @@ def execute(args):
     if not base['secretary']['enabled']:
         if not args.start_secretary:
             raise ValueError('秘书尚未启用，确认登录、授权和在途任务后才能加 --start-secretary')
-        jobs = server.request('secretary/status')['counts']
+        state = server.request('secretary/status')
+        jobs = state['counts']
         if any(jobs.get(k) for k in ('pending', 'running', 'uncertain')) or has_active_automations(base):
             raise ValueError('已有启用订阅或积压任务，请从工作台核对并单独启用秘书')
         candidate['secretary']['enabled'] = True
-    from sessions.codex import codex_command
+    from sessions.agent_cli import registered
     from vendor.dingtalk import installed
-    codex_command()
+    requested = getattr(args, 'assistant', None)
+    if requested is not None:
+        if not args.start_secretary or base['secretary']['enabled']:
+            raise ValueError('只在首次启用时指定执行助手。切换已有执行助手请在秘书配置中确认')
+        if not state.get('initialProcessor') and requested != state.get('automationProvider'):
+            raise ValueError('工作台已使用过其他执行助手，请在秘书配置中核对并切换')
+        if base.get('automationProvider', requested) != requested:
+            raise ValueError('已指定其他执行助手，请在秘书配置中核对')
+        candidate['automationProvider'] = requested
+    provider = candidate.get('automationProvider')
+    engine = next((cli for cli in registered() if (cli.key == provider if provider else cli.primary_queue)), None)
+    if not engine or engine.text_only or not engine.installed():
+        raise ValueError('请先在秘书配置中选择并安装自动任务助手')
     dingtalk_ids = {s['id'] for s in candidate['sources'] if s['kind'] == 'dingtalk'}
     uses_dingtalk = (plan.get('accounts') or any(s['id'] in dingtalk_ids for s in plan.get('sources', []))
                      or any(s['match']['sourceId'] in dingtalk_ids or s.get('delivery') in ('self', 'group', 'origin')
@@ -288,6 +304,7 @@ def main():
         if name == 'apply':
             cmd.add_argument('--activate', action='store_true', required=True, help='已确认启用方案及所列权限')
             cmd.add_argument('--start-secretary', action='store_true', help='同时启用此前停用的秘书')
+            cmd.add_argument('--assistant', help='首次启用时指定已连接的自动任务助手，例如 codebuddy')
         if name == 'pause':
             cmd.add_argument('ids', nargs='+')
     try:

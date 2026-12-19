@@ -158,7 +158,7 @@ def authorize(config, event, subscriptions, *, task=None, report=None, sending=F
         raise PermissionError('只能在指定 Agent 真实回报后发送本次通知')
     with journal.db() as db:
         record = db.execute('SELECT * FROM inbox WHERE id=?', (event['id'],)).fetchone()
-        if (not record or record['state'] not in ('pending', 'queued') or record['target'] != 'secretary'
+        if (not record or record['state'] not in ('pending', 'queued') or record['target'] not in journal.secretary_targets
                 or record['type'] != event['type'] or record['source'] != event['sourceId']
                 or record['fingerprint'] != hashlib.sha256(dump(event['data']).encode()).hexdigest()):
             raise PermissionError('当前事件与原始收件不一致')

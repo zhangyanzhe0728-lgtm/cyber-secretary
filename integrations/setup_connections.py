@@ -80,7 +80,7 @@ class SetupConnections:
             if not first:
                 return dict(event=None, letter=None)
             letter = None
-            if 'send_inbox_message' in sub['tools']:
+            if 'send_inbox_message' in sub.get('tools', []):
                 db.execute('ATTACH DATABASE ? AS mail', (str(self.config.mailbox.path),))
                 letter = db.execute("""SELECT l.id,l.origin FROM mail.letters l JOIN inbox i ON i.id=l.origin
                                      WHERE l.subscription=? AND """+where+' ORDER BY l.rowid LIMIT 1',
@@ -88,6 +88,8 @@ class SetupConnections:
         result = dict(event=first['state'], letter=letter['id'] if letter else None)
         if letter and first['id']!=letter['origin']:
             result['later'] = True
+        if hasattr(secretary, 'conversations'):
+            secretary = secretary.conversations.for_job(first['id'])
         with secretary.db() as db:
             job = db.execute('SELECT status FROM jobs WHERE id=?', (first['id'],)).fetchone()
         if job:

@@ -198,7 +198,7 @@ async function load(d){
 function preview(r){
   const cases=r.cases.map(s=>`<li class="${s.hit?'guide-hit':''}"><strong>${s.hit?'✓ 命中':'– 忽略'}</strong>
       <span>${esc(s.label)} · ${esc(s.text)}${s.reason?'（'+esc(s.reason)+'）':''}</span></li>`).join('');
-  const body=`<p>${esc(r.scope.join(' / '))}</p><ul class="guide-cases" aria-label="示例试配结果">${cases}</ul>
+  const body=`<p>${esc(r.scope.join(' / '))}</p><p>${esc(processorText())}</p><ul class="guide-cases" aria-label="示例试配结果">${cases}</ul>
     <p>${esc(r.intake)}以上为虚构示例。启用后，接收的事件在本机留存，只有命中订阅的事件交给模型处理。${esc(r.delivery)}</p>
     ${r.overlaps.length?`<p class="guide-warning">同一来源还有「${esc(r.overlaps.join('、'))}」，可能同时命中，请核对已有订阅。</p>`:''}
     ${setupEvidence(r)}${r.blockers.map(x=>`<p class="guide-error">${esc(x)}</p>`).join('')}`;
@@ -217,7 +217,7 @@ function saved(r){
   const job={failed:'处理失败',uncertain:'结果待核实',skipped:'已跳过',stopped:'已停止'}[p?.job];
   const receipt=letter?(p.later?'后续消息的站内信已送达':'站内信已送达'):'尚未确认站内信送达';
   return `<div class="guide"><h3 tabindex="-1">${esc(r.title)} · ${applied?'已启用':'已保存'}</h3>
-    <p class="guide-summary">${esc(r.scope.join(' / '))}</p>
+    <p class="guide-summary">${esc(r.scope.join(' / '))} · ${esc(processorText())}</p>
     <ol class="guide-progress"><li>${applied?'配置已应用'+(synced?' · '+channel:''):'等待接收服务应用配置'}</li>
     <li>${delivery}${job?' · '+job:''}</li>${r.subscriptions[0].tools.includes('send_inbox_message')?`<li>${receipt}</li>`:''}</ol>
     <div class="setup-actions">${button('pause','暂停监听')}${cmd('查看订阅','setupSubs')}${letter?cmd('查看站内信','mailLink',letter,'primary'):''}</div></div>`;
@@ -305,7 +305,7 @@ async function replace(r,action,params={}){
   if(action==='preview'){d.busy=true;draw()}
   try{
     const changed=await request(r,action,params);
-    const data=await api('secretary/status');
+    const data=await api('secretary/status?scope=conversation');
     if(data.threadId!==secretaryThreadId||data.setupReview?.id!==changed.id)throw Error('会话已变化，请核对最新方案。');
     setupReview=data.setupReview;
     draw(true);

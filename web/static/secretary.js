@@ -5,7 +5,7 @@ let secretaryHistoryLoaded=false, secretaryHasOlder=false;
 const refreshQueued=[];
 let secretaryScrollToLatest=true;
 let secretaryThreadId=null,secretaryRebuildState='idle',secretaryRebuildTarget=null;
-const secretaryMessages=new Map();
+const secretaryMessages=new Map(),requestPanels=new Map();
 const secretaryStatusNames={pending:'待处理',running:'处理中',completed:'已完成',failed:'失败',uncertain:'结果待确认',skipped:'已跳过',stopped:'已停止'};
 let secretaryToolDefinitions=null;
 function conversationSteps(steps=[]){
@@ -17,6 +17,12 @@ function conversationSteps(steps=[]){
     return '<details data-detail-id="'+esc(step.id)+'"><summary>'+esc(name)+' <span>'+esc(states[step.status]||step.status)+'</span></summary><pre>'+esc(JSON.stringify(step,null,2))+'</pre></details>';
   }).join('')+'</div>';
 }
+function nativeProvider(key){
+  return !key||connections.entries().some(p=>p.id===key&&p.nativeThreads);
+}
+function providerLabel(key){
+  return connections.entries().find(p=>p.id===key)?.shortName||key||'助手';
+}
 function agentFeedback(job,agentName,time){
   const data=job.event.data;
   const text=data.result==null?'':typeof data.result==='string'?data.result:JSON.stringify(data.result);
@@ -24,7 +30,7 @@ function agentFeedback(job,agentName,time){
   const long=!!data.summary||text.length>320||text.split('\n').length>6;
   const preview=conclusion||parts.preview||text.trim();
   const excerpt=preview.length>260?preview.slice(0,260)+'…':preview;
-  const openThread=data.threadId?'<a href="codex://threads/'+encodeURIComponent(data.threadId)+'">在 Codex 中打开 <span aria-hidden="true">↗</span></a>':'';
+  const openThread=data.threadId&&nativeProvider(job.provider)?'<a href="codex://threads/'+encodeURIComponent(data.threadId)+'">在 Codex 中打开 <span aria-hidden="true">↗</span></a>':'';
   const follow=job.event.type==='agent.report'&&job.status==='completed'&&config.agentTools?.some(t=>t.enabled&&t.subscriptionOnly&&t.name===data.tool)
     ?'<button type="button" data-follow-report="'+esc(job.sequence)+'">继续处理</button>':'';
   const icon='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8M8 17h5"/></svg>';
@@ -66,9 +72,11 @@ function conversationRecord(job,stage){
   const resolve=(action,title)=>'<button data-secretary-job="'+esc(job.id)+'" data-job-action="'+action+
     '" data-job-turn="'+esc(job.turn_id||'')+'" data-job-status="'+esc(job.status)+
     '" data-job-version="'+esc(job.queue_version||0)+'">'+title+'</button>';
+  const retry=job.status!=='failed'?'':nativeProvider(job.provider)?resolve('retry','重试'):
+    firstUse.ready(connections.current())?resolve('retry','仅重试本次'):'<span class="muted">连接后可重试本次</span>';
   const actions=!needsReview?'':!here?
     '<button class="quiet" data-review-assistant="'+esc(job.provider)+'">切回 '+esc(job.assistantName)+' 处理</button>':
-    '<div class="card-actions">'+redraft+(job.status==='failed'?resolve('retry','重试'):'')+resolve('skip','已确认，跳过')+'</div>';
+    '<div class="card-actions">'+redraft+retry+resolve('skip','已确认，跳过')+'</div>';
   const internal=['agent.task.updated','agent.report'].includes(event.type);
   const agentName=config.agentTools?.find(tool=>tool.name===data.tool)?.displayName||data.tool||'Agent';
   const input=direct?
@@ -117,7 +125,8 @@ function renderConversation(prepend=false){
     let row=document.getElementById('secretary-turn-'+job.sequence);
     const stage=job.status==='completed'&&setupReview?.eventId===job.id&&setupReview.state==='ready'
       ?(setupReview.mode==='ask'?'待回答':'待核对'):'';
-    const signature=stage+String(job.provider===conversation.provider)+JSON.stringify(job);
+    const signature=stage+String(job.provider===conversation.provider)+
+      String(job.status==='failed'&&firstUse.ready(connections.current()))+JSON.stringify(job);
     if(!row){row=document.createElement('article');row.id='secretary-turn-'+job.sequence;row.className='chat-turn';}
     if(row.dataset.signature!==signature){
       row.classList.toggle('owner-turn',job.event.type==='owner.message');
@@ -166,7 +175,7 @@ async function loadConversation(older=false){
     function collect(page){
       for(const item of page.items){
         const localSequence=item.sequence;
-        const sequence=provider.textOnly?id+':'+localSequence:localSequence;
+        const sequence=provider.nativeThreads?localSequence:id+':'+localSequence;
         batch.push({...item,localSequence,sequence,provider:id,assistantName:provider.name,textOnly:provider.textOnly});
       }
     }
@@ -223,7 +232,7 @@ function updateComposer(){
   composerRevision=config.revision;
   const blocked=connecting||sendingOwner||checkingReceipt||setupBusy||questionNeedsSync(setupReview)||
     !secretaryHistoryLoaded||!ownerText.value.trim()||['pending','running'].includes(secretaryRebuildState);
-  ownerSteer.hidden=enable||!ownerTurn||waitingApproval||!!questionDraft;
+  ownerSteer.hidden=!conversation.nativeThreads||enable||!ownerTurn||waitingApproval||!!questionDraft;
   ownerPriority.hidden=enable||!ownerBacklog;
   ownerSteer.disabled=ownerPriority.disabled=ownerSend.disabled=blocked;
   $('#owner-receipt').hidden=sendingOwner||pendingSubmission(ownerText.value.trim())?.mode!=='queue';
@@ -233,7 +242,8 @@ function updateComposer(){
   if(limited)ownerSend.disabled=sendingOwner||checkingReceipt||firstUse.busy()||connections.busy();
   ownerSend.querySelector('span').textContent=limited?'切换助手':checkingReceipt?'核对中…':sendingOwner?'发送中…':enable?'启用并发送':busy?'排到队尾':'发送';
   ownerSend.title=limited?'选择可用的助手':enable?'确认启用后发送':busy?'作为新任务，排在所有等待中的消息后（Enter）':'发送（Enter）';
-  $('#owner-hint').textContent=enable?'发送前需确认启用 Codex':
+  $('#owner-hint').textContent=!conversation.nativeThreads&&(enable||reviewConnection)?'使用 '+providerLabel(conversation.provider)+' 和已授权工具，可能消耗额度':
+    enable?'发送前需确认启用 '+conversation.name:
     busy?(ownerBacklog?ownerBacklog+' 条等待 · 优先消息排在普通消息前，':'')+'Enter 排到队尾':'Enter 发送，Shift + Enter 换行';
 }
 function growComposer(){
@@ -259,6 +269,7 @@ $('#owner-receipt').onclick=()=>sendOwner('queue',false,true);
 function acceptActivation(sent,payload){
   if(payload.enable&&sent.enabled&&config.revision===payload.revision&&sent.revision===config.revision+1){
     config.secretary.enabled=true;config.revision=sent.revision;
+    if(sent.automationProvider)config.automationProvider=sent.automationProvider;
     secretarySettingsLoaded=false;renderConnection();
   }
 }
@@ -281,7 +292,7 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
     (old?.mode==='steer'&&old.payload.turnId!==ownerTurn.turnId));
   if(changed&&!confirm('原轮次已结束。要把补充说明另发给现在的任务“'+targetName(ownerTurn)+'”吗？'))return;
   // 按钮已明确标注「启用并发送」和费用。首次用 Enter 时仍需确认。
-  if(enable&&!explicit&&!receiptOnly&&!confirm('启用秘书并发送这条消息？消息将交给本机 Codex 所配置的模型处理，可能消耗额度。启用后可在「秘书配置」中停用。'))return;
+  if(enable&&!explicit&&!receiptOnly&&!confirm('启用秘书并发送这条消息？消息将交给本机 '+conversation.name+' 处理，可能消耗额度。启用后可在「秘书配置」中停用。'))return;
   if(old&&old.mode!==mode) {
     if(!confirm('上一条消息的结果尚未核实。更换发送方式可能重复执行，仍要另发一条吗？'))return;
   }
@@ -340,6 +351,15 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
     else if(priority)toast('新任务已加入优先队列');
     await refreshSecretary().catch(()=>toast('已提交，暂时无法刷新会话，请稍后查看。',true));
   }catch(err){
+    // 首次启用已落库但回包丢失时，其他助手也必须看到新的配置版本。保留原请求供独立核对。
+    if(err instanceof TypeError&&enable&&!dirty.size){
+      try{
+        const latest=await api('config');
+        if(!dirty.size&&latest.revision>config.revision){
+          config=latest;secretarySettingsLoaded=toolsSettingsLoaded=false;render();
+        }
+      }catch{}
+    }
     // 核对旧提交失败不代表原请求未入队。保留断线前使用的标识。
     if(!receiptOnly&&!retry&&err.status>=400&&err.status<500)pendingOwner=null;
     if(!receiptOnly&&payload.connection&&err.status)firstUse.retry();
@@ -359,6 +379,7 @@ async function fillSecretarySettings(){
   form.elements.cwd.value=config.secretary.cwd;
   form.elements.eventInstructions.value=config.secretary.eventInstructions;
   secretaryEditor.fill(config.secretary,[...builtinToolChoices,...(config.agentTools||[])]);
+  connections.paintProcessor(true);
   secretarySettingsLoaded=true;
 }
 function resumeSecretaryRefresh(){
@@ -382,7 +403,13 @@ async function refreshSecretary(showLoading=false){
     const state=await api('secretary/status?scope=conversation');
     if(state.conversation?.selection!==conversation.selection&&(sendingOwner||checkingReceipt||setupBusy))return;
     connections.adopt(state.conversation,state.runs);
-    $('#primary-waiting').hidden=!state.primaryWaiting;
+    for(const provider of state.disconnected||[])firstUse.update(provider);
+    const waiting=state.waitingProviders?.[0];
+    $('#primary-waiting').hidden=!waiting;
+    if(waiting){
+      $('#review-primary').dataset.provider=waiting;
+      $('#review-primary').textContent='切回 '+providerLabel(waiting)+' 处理';
+    }
     if(!setupBusy)setupReview=state.setupReview||null;
     if(secretaryThreadId&&state.threadId!==secretaryThreadId){
       secretaryMessages.clear();secretaryHistoryLoaded=false;secretaryHasOlder=false;secretaryScrollToLatest=true;
@@ -397,7 +424,7 @@ async function refreshSecretary(showLoading=false){
     const previousRebuild=secretaryRebuildState;
     secretaryRebuildState=state.rebuild?.state||'idle';
     const rebuilding=['pending','running'].includes(secretaryRebuildState);
-    $('#secretary-rebuild').hidden=conversation.textOnly||!state.threadId;
+    $('#secretary-rebuild').hidden=!conversation.nativeThreads||!state.threadId;
     $('#secretary-rebuild').disabled=!state.threadId||rebuilding||state.state==='working'||!!state.requests.length;
     $('#secretary-rebuild').textContent=rebuilding?'正在归档并重建…':'归档并重建';
     if(['pending','running'].includes(previousRebuild)&&secretaryRebuildState==='completed')toast('旧会话已归档，新秘书会话已创建');
@@ -409,19 +436,24 @@ async function refreshSecretary(showLoading=false){
     $('#secretary-state').textContent=state.requests.length?'等待确认':!conversation.textOnly&&!config.secretary?.enabled?'已停用':labels[state.state]||state.state;
     $('#thread-links').hidden=!state.threadId;
     $('#secretary-thread').textContent=state.threadId?'会话 ID：'+state.threadId:'';
-    $('#secretary-desktop').hidden=conversation.textOnly||!state.threadId;
-    if(state.threadId&&!conversation.textOnly)$('#secretary-desktop').href='codex://threads/'+encodeURIComponent(state.threadId);
+    $('#secretary-desktop').hidden=!conversation.nativeThreads||!state.threadId;
+    if(state.threadId&&conversation.nativeThreads)$('#secretary-desktop').href='codex://threads/'+encodeURIComponent(state.threadId);
     const statusError=state.rebuild?.error||state.error;
     showError('#secretary-status-error',statusError?new Error(statusError):null);
     $('#secretary-counts').textContent='待处理 '+(state.counts.pending||0)+' · 已完成 '+(state.counts.completed||0);
     await loadConversation();
     updateComposer();
-    const signature=JSON.stringify(state.requests);
-    // 文字助手拿不到原生提问。切回相同请求时恢复已有输入，不把答案发给其他助手。
+    const signature=JSON.stringify([conversation.provider,state.threadId,state.turnId,state.requests]);
+    // 审批与接收消息的助手绑定，切换后按原会话重新获取。
     if(!conversation.textOnly&&signature!==secretaryRequestSignature){
       secretaryRequestSignature=signature;
-      $('#secretary-requests').replaceChildren();
-      for(const request of state.requests)renderSecretaryRequest(request);
+      const panel=$('#secretary-requests'),previous=requestPanels.get(conversation.provider);
+      panel.replaceChildren();
+      // 同一助手的同一请求才恢复已有表单。切出前已清空敏感输入。
+      if(previous?.signature===signature)panel.append(...previous.nodes);
+      else for(const request of state.requests)renderSecretaryRequest(request);
+      if(state.requests.length)requestPanels.set(conversation.provider,{signature,nodes:[...panel.children]});
+      else requestPanels.delete(conversation.provider);
     }
     $('#secretary-requests').hidden=conversation.textOnly;
     await refreshAgentRequests();
@@ -440,13 +472,13 @@ async function refreshSecretary(showLoading=false){
 }
 function renderOperation(box,request,task=null){
   const p=request.params,meta=p?._meta,tool=meta?.tool_name;
-  const isTool=request.method==='mcpServer/elicitation/request'&&p.mode==='form'&&
+  const isTool=(request.method==='workspace/toolApproval'&&tool)||request.method==='mcpServer/elicitation/request'&&p.mode==='form'&&
     p.serverName==='secretary_events'&&meta?.codex_approval_kind==='mcp_tool_call'&&tool&&
     p.requestedSchema?.type==='object'&&!Object.keys(p.requestedSchema.properties||{}).length;
   if(isTool){
     const args=meta.tool_params||{};
     const title=tool==='send_inbox_message'?'写入本机站内信':setupLabels[tool]||tool;
-    box.innerHTML=`<h3>本次操作确认 · ${esc(title)}</h3>
+    box.innerHTML=`<h3>${esc(providerLabel(task?.provider||conversation.provider))} · 本次操作确认 · ${esc(title)}</h3>
       <p>${esc(meta.tool_description||p.message)}</p>${pretty(args)}
       <span class="muted">仅对这次调用有效</span> `;
   }else{
@@ -468,7 +500,7 @@ function renderOperation(box,request,task=null){
           await api('agent-tasks/respond',{taskId:task.taskId,requestId:String(request.id),...(isTool?{response}:{decision})});
           await refreshAgentRequests(true);
         }else{
-          await api('secretary/respond',{id:request.id,response});
+          await api('secretary/respond',{id:request.id,response,selection:conversation.selection});
           await refreshSecretary();
         }
       }finally{buttons.forEach(b=>b.disabled=false)}
@@ -482,7 +514,7 @@ function renderSecretaryRequest(request){
     box.innerHTML=requestDetails(request);
     box.append(userQuestionForm(request,async values=>{
       const answers=Object.fromEntries(Object.entries(values).map(([key,value])=>[key,{answers:[value]}]));
-      await api('secretary/respond',{id:request.id,response:{answers}});await refreshSecretary();
+      await api('secretary/respond',{id:request.id,response:{answers},selection:conversation.selection});await refreshSecretary();
     }));
   }else renderOperation(box,request);
   $('#secretary-requests').append(box);
@@ -498,7 +530,7 @@ async function refreshAgentRequests(force=false){
   if(!tasks.length)return;
   for(const task of tasks){
     const box=document.createElement('article');box.className='agent-task';
-    box.innerHTML='<div class="card-head"><strong>'+esc(task.title)+'</strong><span class="badge">'+esc(({waiting:'等待确认',pending:'等待执行',running:'执行中',completed:'本轮完成',failed:'失败',uncertain:'结果待确认',skipped:'已跳过',stopped:'已停止'})[task.status]||task.status)+'</span></div><div class="card-id">'+esc(task.taskId)+'</div>'+(task.threadId?'<a href="codex://threads/'+encodeURIComponent(task.threadId)+'">在 Codex 中打开</a>':'')+(task.error?'<p class="form-error">'+esc(task.error)+'</p>':'')+'<details><summary>会话输出</summary><pre>'+esc(task.result||'暂无输出')+'</pre></details>';
+    box.innerHTML='<div class="card-head"><strong>'+esc(task.title)+'</strong><span class="badge">'+esc(({waiting:'等待确认',pending:'等待执行',running:'执行中',completed:'本轮完成',failed:'失败',uncertain:'结果待确认',skipped:'已跳过',stopped:'已停止'})[task.status]||task.status)+'</span></div><div class="card-id">'+esc(task.taskId)+'</div>'+(task.threadId&&nativeProvider(task.provider)?'<a href="codex://threads/'+encodeURIComponent(task.threadId)+'">在 Codex 中打开</a>':'')+(task.error?'<p class="form-error">'+esc(task.error)+'</p>':'')+'<details><summary>会话输出</summary><pre>'+esc(task.result||'暂无输出')+'</pre></details>';
     const detailsButton=document.createElement('button');detailsButton.type='button';detailsButton.className='quiet';detailsButton.dataset.runtime='';detailsButton.dataset.taskId=task.taskId;detailsButton.textContent='查看运行配置';
     const runtimeStatus=document.createElement('p');runtimeStatus.className='muted';runtimeStatus.textContent=configurationLabel(task.configuration);
     box.append(runtimeStatus,detailsButton);
@@ -517,7 +549,8 @@ async function refreshAgentRequests(force=false){
       const actions=document.createElement('div');actions.className='card-actions';
       for(const [label,actionName] of task.status==='failed'?[['重试','retry'],['跳过','skip']]:[['已核对原会话，跳过本轮','skip']]){
         const button=document.createElement('button');button.textContent=label;button.type='button';
-        button.onclick=()=>action(async()=>{await api('agent-tasks/resolve',{taskId:task.taskId,jobId:task.jobId,action:actionName});await refreshAgentRequests(true);});actions.append(button);
+        button.onclick=()=>action(async()=>{await api('agent-tasks/resolve',{taskId:task.taskId,jobId:task.jobId,action:actionName,
+          status:task.status,turnId:task.turnId,queueVersion:task.queueVersion});await refreshAgentRequests(true);});actions.append(button);
       }
       box.append(actions);
     }
@@ -540,18 +573,43 @@ $('#secretary-rebuild-form').onsubmit=event=>{
     await refreshSecretary();
   });
 };
+let secretaryEdits=0;
+$('#secretary-form').addEventListener('input',()=>secretaryEdits++);
 $('#secretary-form').onsubmit=event=>{
-  event.preventDefault();submit(event.target,'#secretary-error',async()=>{
+  event.preventDefault();
+  if(event.target.querySelector('[type=submit]').disabled)return;
+  const submitted=secretaryEdits;
+  submit(event.target,'#secretary-error',async()=>{
     if(!secretarySettingsLoaded)throw new Error('配置仍在加载，请稍后保存');
     const next=structuredClone(config),form=event.target;
-    const settings={...secretaryEditor.read(),enabled:form.elements.enabled.checked,cwd:form.elements.cwd.value,
+    const settings={...secretaryEditor.read(config.secretary),enabled:form.elements.enabled.checked,
+      cwd:form.elements.cwd.disabled?config.secretary.cwd:form.elements.cwd.value,
       eventInstructions:form.elements.eventInstructions.value,mcpServers:structuredClone(config.secretary.mcpServers)};
-    next.secretary=settings;await save(next);clearDirty('secretary');
+    const processor=connections.entries().find(p=>p.id===form.elements.automationProvider?.value);
+    if(conversation.providers.length&&!processor)throw Error('请先选择自动任务的执行助手。');
+    if(processor){
+      const previous=config.automationProvider||conversation.automationProvider;
+      if(processor.id!==previous||settings.enabled&&!config.secretary.enabled){
+        if(!firstUse.ready(processor))throw Error('请先在上方连接 '+processor.shortName+'，再保存配置。');
+        if(processor.id!==previous&&!confirm('将新触发的自动任务交给 '+processor.shortName+'？\n事件内容会发送给该助手配置的模型，可能消耗额度。已接收的任务、回报和审批继续由原助手处理。'))return;
+      }
+      if(config.automationProvider||processor.id!==previous||settings.enabled||connections.processorEdited())
+        next.automationProvider=processor.id;
+    }
+    next.secretary=settings;
+    await save(next);
+    // 保存的是提交时的值。回包前新增的编辑仍是草稿。
+    if(secretaryEdits!==submitted)return;
+    clearDirty('secretary');
+    secretarySettingsLoaded=false;
+    await fillSecretarySettings();
   });
 };
 document.querySelector('[data-view="secretary"]').addEventListener('click',()=>action(async()=>{
   connections.load();
-  await fillSecretarySettings();await loadCodexOptions();
+  await fillSecretarySettings();
+  connections.paintProcessor();
+  await loadCodexOptions();
 }));
 document.querySelector('[data-view="secretary-chat"]').addEventListener('click',()=>{
   secretaryScrollToLatest=true;
@@ -588,7 +646,7 @@ function jobAction(control,id,run){
 $('#secretary-jobs').addEventListener('click',event=>{
   const follow=event.target.closest('[data-follow-report]');
   if(follow){
-    const job=secretaryMessages.get(Number(follow.dataset.followReport));
+    const job=recordFor(follow.dataset.followReport);
     if(!job)return;
     const data=job.event.data;
     panel('继续处理 · '+(data.project||data.tool),`<form id="follow-report">
@@ -609,7 +667,7 @@ $('#secretary-jobs').addEventListener('click',event=>{
   }
   const copy=event.target.closest('[data-copy-report]');
   if(copy){
-    const result=secretaryMessages.get(Number(copy.dataset.copyReport))?.event.data.result;
+    const result=recordFor(copy.dataset.copyReport)?.event.data.result;
     action(async()=>{
       if(!navigator.clipboard||result==null)throw new Error('无法复制，请手动选择报告原文');
       await navigator.clipboard.writeText(typeof result==='string'?result:JSON.stringify(result));
@@ -665,7 +723,7 @@ $('#secretary-jobs').addEventListener('click',event=>{
   jobAction(button,button.dataset.secretaryJob,async()=>{
     await api('secretary/resolve',{id:button.dataset.secretaryJob,action:button.dataset.jobAction,
       selection:conversation.selection,status:button.dataset.jobStatus,
-      ...(conversation.textOnly?{turnId:button.dataset.jobTurn}:{queueVersion:Number(button.dataset.jobVersion)})});
+      ...(!conversation.nativeThreads?{turnId:button.dataset.jobTurn}:{queueVersion:Number(button.dataset.jobVersion)})});
     await refreshSecretary();
   });
 });

@@ -90,16 +90,17 @@ def lookup_event_definition(arguments, overrides=None):
     return event_definition(arguments['type'], overrides)
 
 
-def execute_tool(name, arguments, definitions):
+def execute_tool(name, arguments, definitions, env=None):
     if name not in {item['name'] for item in definitions}:
         raise ValueError('工具未启用：' + str(name))
-    bridge = os.environ.get('CYBER_SECRETARY_AGENT_URL')
+    env = os.environ if env is None else env
+    bridge = env.get('CYBER_SECRETARY_AGENT_URL')
     if name == 'get_event_definition' and not bridge:
         return lookup_event_definition(arguments)
     if bridge:
         request = Request(bridge, data=json.dumps({'name': name, 'arguments': arguments}).encode('utf-8'),
                           headers={'Content-Type': 'application/json', 'X-Event-Config': '1',
-                                   'Authorization': 'Bearer ' + os.environ.get('CYBER_SECRETARY_AGENT_TOKEN', '')})
+                                   'Authorization': 'Bearer ' + env.get('CYBER_SECRETARY_AGENT_TOKEN', '')})
         try:
             with urlopen(request, timeout=BRIDGE_SECONDS) as response:
                 return json.load(response)
@@ -175,7 +176,7 @@ def mcp_config(servers, agent_tools=(), bridge=None, *, secretary=False):
     }}
 
 
-def handle_mcp(message, definitions):
+def handle_mcp(message, definitions, env=None):
     method, params = message.get('method'), message.get('params', {})
     if method == 'initialize':
         version = params.get('protocolVersion')
@@ -196,7 +197,7 @@ def handle_mcp(message, definitions):
                          for tool in definitions]}
     if method == 'tools/call':
         try:
-            result = execute_tool(params.get('name'), params.get('arguments', {}), definitions)
+            result = execute_tool(params.get('name'), params.get('arguments', {}), definitions, env)
             if params['name'] == 'download_dingtalk_image':
                 return {'content': [result], 'isError': False}
             return {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}], 'isError': False}
@@ -206,8 +207,14 @@ def handle_mcp(message, definitions):
 
 
 def serve():
-    definitions = json.loads(os.environ.get('CYBER_SECRETARY_TOOLS', '[]'))
-    agents = json.loads(os.environ.get('CYBER_SECRETARY_AGENT_TOOLS', '[]'))
+    env = os.environ
+    if sys.argv[1:2] == ['--turn']:
+        # 工具较多时读取单轮交接文件，避免 Windows 环境变量长度限制。
+        path = Path(sys.argv[2])
+        env = json.loads(path.read_text('utf-8'))
+        path.unlink()
+    definitions = json.loads(env.get('CYBER_SECRETARY_TOOLS', '[]'))
+    agents = json.loads(env.get('CYBER_SECRETARY_AGENT_TOOLS', '[]'))
     validate_agent_tools(agents, check_references=False)
     agent_defs = {item['name']: agent_definition(item) for item in agents if item['enabled']}
     agent_defs.update({item['name']: item for item in AGENT_CONTROL_DEFINITIONS})
@@ -227,7 +234,7 @@ def serve():
                 raise ValueError('请求必须是对象')
             if 'id' not in message:
                 continue
-            response = {'jsonrpc': '2.0', 'id': message['id'], 'result': handle_mcp(message, definitions)}
+            response = {'jsonrpc': '2.0', 'id': message['id'], 'result': handle_mcp(message, definitions, env)}
         except (ValueError, TypeError, KeyError) as exc:
             response = {'jsonrpc': '2.0', 'id': message.get('id') if isinstance(message, dict) else None,
                         'error': {'code': -32602, 'message': str(exc)}}

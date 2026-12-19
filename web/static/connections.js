@@ -1,6 +1,6 @@
 'use strict';
 // 助手选择只决定下一次投递。消息、审批和中断由其原始的会话处理。
-let conversation={selection:'codex',provider:'codex',name:'Codex',textOnly:false,providers:[]};
+let conversation={selection:'codex',provider:'codex',name:'Codex',textOnly:false,nativeThreads:true,providers:[]};
 const connections=(()=>{
   const choices=$('#conversation-choices'),select=$('#conversation-select'),check=$('#conversation-check');
   const picker=$('#assistant-picker'),flag=$('#first-flag'),menu=$('#assistant-menu');
@@ -15,7 +15,7 @@ const connections=(()=>{
     const action=firstUse.labelAction(p);
     const summary=where==='start'&&firstUse.simpleAction(p)?capability(p):[status,capability(p)].join(' · ');
     const next=where==='settings'?'':ready?selected?'✓':'›':action;
-    const icon=p.textOnly?'<path d="M7 7 2 12l5 5M17 7l5 5-5 5M15 3 9 21"/>':
+    const icon=!p.nativeThreads?'<path d="M7 7 2 12l5 5M17 7l5 5-5 5M15 3 9 21"/>':
       '<rect x="2" y="3" width="20" height="18" rx="4"/><path d="m7 9 3 3-3 3m6 0h4"/>';
     return '<button type="button" data-assistant="'+esc(p.id)+'"'+
       (where==='settings'?' aria-pressed="'+selected+'"':ready&&selected?' aria-current="true"':'')+
@@ -45,7 +45,10 @@ const connections=(()=>{
     flag.setAttribute('aria-label',[name,plan.textContent,'切换助手'].filter(Boolean).join('，'));
     paintList($('#assistant-list'),'menu');
     $('#assistant-refresh').disabled=waiting||switching||firstUse.detecting();
-    $('#assistant-hint').textContent=savedRuns.length?'切换只影响新消息，原任务继续处理。':'保留本机聊天记录，不会自动转发给其他助手。';
+    const processor=entries().find(p=>p.id===conversation.automationProvider);
+    $('#assistant-hint').textContent=(config.secretary?.enabled&&processor?'自动任务由 '+processor.shortName+' 处理。':'')+
+      (savedRuns.length?'切换只影响新消息，原任务继续处理。':'不会自动转发其他助手的对话。');
+    if(!$('#view-secretary').hidden)paintProcessor();
     if(!$('#assistant-start').hidden)paintList($('#assistant-start'),'start');
     if(!entries().some(p=>p.id===picked))picked=active?.id||entries()[0]?.id;
     const entry=entries().find(p=>p.id===picked);
@@ -63,6 +66,31 @@ const connections=(()=>{
     if(entry.installUrl&&!ready)html+='<a href="'+esc(entry.installUrl)+'" target="_blank" rel="noopener noreferrer">官方安装说明 ↗</a>';
     if(note.dataset.render!==html){note.innerHTML=html;note.dataset.render=html}
   }
+  let processorEdited=false;
+  function paintProcessor(reset=false){
+    if(reset)processorEdited=false;
+    const all=entries().filter(p=>!p.textOnly),box=$('#automation-choices');
+    if(!all.length)return;
+    const configured=!!config.automationProvider||config.secretary?.enabled||!conversation.initialProcessor;
+    const saved=config.automationProvider||conversation.automationProvider;
+    const original=all.find(p=>p.id===saved);
+    const selected=(processorEdited&&box.querySelector(':checked')?.value)||(!configured&&firstUse.ready(current())&&!current().textOnly?current().id:saved);
+    const choice=all.find(p=>p.id===selected)||original;
+    if(!choice)return;
+    const html=all.map(p=>'<label class="processor-choice"><input type="radio" name="automationProvider" value="'+esc(p.id)+'" '+
+      (choice===p?'checked':'')+'><span>'+esc(p.shortName)+'</span><small>'+esc(firstUse.label(p,true))+'</small></label>').join('');
+    if(box.dataset.render!==html){
+      const focused=box.contains(document.activeElement);box.innerHTML=html;box.dataset.render=html;
+      if(focused)box.querySelector(':checked')?.focus();
+    }
+    $('#automation-current').textContent=configured&&original?'当前使用 '+original.shortName:'首次启用时确定';
+    $('#automation-note').textContent=(configured&&selected!==saved?'保存后，新触发的事件会交给 '+choice.shortName+' 处理，可能消耗该账号额度。':'右上角切换对话不会更改这里。')+
+      '已接收的任务、审批和回报仍归原助手。';
+    $('#session-scope').textContent=choice.nativeThreads?'指令、超时和工作台工具由助手共用。下方原生参数仅适用于 '+choice.shortName+'。':
+      choice.shortName+' 使用本机 CLI 的账号和模型，只接收工作台授权的工具。';
+    secretaryEditor.setProvider(choice);
+  }
+  $('#automation-choices').addEventListener('change',()=>{processorEdited=true;paintProcessor()});
   function openMenu(open){
     menu.hidden=!open;
     flag.setAttribute('aria-expanded',String(open));
@@ -89,7 +117,7 @@ const connections=(()=>{
     // 检测结果可能已由另一页使用。只主动复查一次，等待期间仍可选回原助手。
     for(let n=0;n<2;n++){
       let proof={};
-      if(!automatic&&!review&&entry.textOnly){
+      if(!automatic&&!review&&!entry.nativeThreads){
         // 连接较慢时允许随时选回原助手，不让等待中的检测替用户保存偏好。
         const intent=preparing={entry};
         const status=await firstUse.verify(entry);
@@ -210,7 +238,7 @@ const connections=(()=>{
       row.append(title,state,button);box.append(row);
     }
   }
-  $('#review-primary').onclick=()=>choose(entries().find(p=>!p.textOnly),false,true);
+  $('#review-primary').onclick=()=>choose(entries().find(p=>p.id===$('#review-primary').dataset.provider),false,true);
   flag.onclick=()=>openMenu(menu.hidden);
   document.addEventListener('click',e=>{if(!picker.contains(e.target))openMenu(false)});
   document.addEventListener('keydown',e=>{
@@ -238,7 +266,7 @@ const connections=(()=>{
     externalDraft=false;return true;
   }
   ownerText.addEventListener('input',()=>{if(!ownerText.value)externalDraft=false});
-  return {adopt,paint,choose,current,entries,openMenu,verifyDraft,
+  return {adopt,paint,paintProcessor,processorEdited:()=>processorEdited,choose,current,entries,openMenu,verifyDraft,
     review:id=>choose(entries().find(p=>p.id===id),false,true),
     busy:()=>switching||!!preparing||!!expected,running:()=>savedRuns.some(r=>r.provider===conversation.provider),
     load:()=>{picked=conversation.provider;paint()}};

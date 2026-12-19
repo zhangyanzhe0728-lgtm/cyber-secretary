@@ -78,11 +78,13 @@ def task_rounds(agents, task):
         return []
     rounds = []
     with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
-        for job_id,raw,status,stamp in db.execute('SELECT id,event,status,created_at FROM jobs ORDER BY rowid'):
+        version = 'queue_version' if any(r[1]=='queue_version' for r in db.execute('PRAGMA table_info(jobs)')) else '0'
+        for job_id,raw,status,stamp,turn,index in db.execute(
+                'SELECT id,event,status,created_at,turn_id,' + version + ' FROM jobs ORDER BY rowid'):
             event = json.loads(raw)
             if event['type']=='agent.message':
                 origin = event['data'].get('callerJobId', task['caller_job_id'] if not rounds else None)
-                rounds.append(dict(id=job_id,status=status,origin=origin,at=stamp))
+                rounds.append(dict(id=job_id,status=status,origin=origin,at=stamp,turnId=turn,queueVersion=index))
     if task['confirmed']:
         agents.closed_rounds[ident] = (task['cycle'],rounds)
     return rounds
@@ -97,35 +99,31 @@ def activity(config, secretary, agents, closed_limit=100):
         for row in db.execute('SELECT r.id,r.task,r.job,i.state FROM reports r JOIN inbox i ON i.id=r.id ORDER BY i.rowid DESC LIMIT 500'):
             reports.setdefault(row['task'], []).append(dict(row))
     jobs = {}
-    with secretary.db() as db:
-        for row in db.execute('SELECT id,status,event,created_at FROM jobs ORDER BY rowid DESC LIMIT 500'):
-            event = json.loads(row['event'])
-            info = event['data']
-            jobs[row['id']] = dict(status=row['status'], type=event['type'], source=event['sourceId'],
-                sender=(info.get('operator') or info.get('sender') or {}).get('name'), conversation=(info.get('conversation') or {}).get('name'),
-                project=info.get('project'), task=info.get('taskId'), job=info.get('jobId'),
-                origin=info.get('callerJobId') or info.get('originEventId'), at=row['created_at'], receipts=[])
-    # 回执与当前展示的秘书轮次同范围。历史事项不唤醒会话，也不反复加载旧配置与回答。
-    if jobs:
-        marks=','.join('?' for _ in jobs)
-        with journal.db() as db:
-            for ident,part,detail in db.execute(f'SELECT * FROM receipts WHERE id IN ({marks}) ORDER BY part',tuple(jobs)):
-                info=json.loads(detail)
-                if info.get('error'):
-                    info['error']=mask(info['error'])
-                jobs[ident]['receipts'].append(dict(part=part, **info))
-    # 纯对话没有外发回执，每个会话单独读取，避免把多份记录合并进一次 SQL 参数列表。
-    if hasattr(secretary, 'conversations'):
-        for session in secretary.conversations.text.values():
-            with session.db() as db:
-                for row in db.execute('SELECT id,status,created_at FROM jobs ORDER BY rowid DESC LIMIT 500'):
-                    jobs[row['id']] = dict(status=row['status'], type=OWNER_MESSAGE, source=CHAT_SOURCE['id'],
-                        sender=session.engine.label, at=row['created_at'], task=None, provider=session.engine.key,
-                        receipts=[])
+    chats = getattr(secretary, 'conversations', None)
+    for session in chats.sessions.values() if chats else [secretary]:
+        batch = {}
+        with session.db() as db:
+            for row in db.execute('SELECT id,status,event,created_at FROM jobs ORDER BY rowid DESC LIMIT 500'):
+                event = json.loads(row['event'])
+                info = event['data']
+                batch[row['id']] = dict(provider=getattr(session, 'provider', None), status=row['status'], type=event['type'], source=event['sourceId'],
+                    sender=(info.get('operator') or info.get('sender') or {}).get('name'), conversation=(info.get('conversation') or {}).get('name'),
+                    project=info.get('project'), task=info.get('taskId'), job=info.get('jobId'),
+                    origin=info.get('callerJobId') or info.get('originEventId'), at=row['created_at'], receipts=[])
+        # 回执与当前展示的秘书轮次同范围。历史事项不唤醒会话，也不反复加载旧配置与回答。
+        if batch:
+            marks=','.join('?' for _ in batch)
+            with journal.db() as db:
+                for ident,part,detail in db.execute(f'SELECT * FROM receipts WHERE id IN ({marks}) ORDER BY part',tuple(batch)):
+                    info=json.loads(detail)
+                    if info.get('error'):
+                        info['error']=mask(info['error'])
+                    batch[ident]['receipts'].append(dict(part=part, **info))
+        jobs.update(batch)
     if type(closed_limit) is not int or not 1<=closed_limit<=2**31-1:
         raise ValueError('请指定有效的已完成事项数量')
     with agents.db() as db:
-        rows_by_id = db.execute("""SELECT t.id,t.cycle,t.project,t.title,t.caller_job_id,c.receipt IS NOT NULL AS confirmed
+        rows_by_id = db.execute("""SELECT t.id,t.cycle,t.project,t.title,t.caller_job_id,json_extract(t.settings,'$._provider') AS provider,c.receipt IS NOT NULL AS confirmed
              FROM tasks t LEFT JOIN task_completions c ON c.task_id=t.id AND c.cycle=t.cycle
              ORDER BY t.rowid DESC""").fetchall()
     tasks, closed, more = [], 0, False
@@ -144,7 +142,7 @@ def activity(config, secretary, agents, closed_limit=100):
         else:
             detail = agents.snapshot(agents.task(ident), read_only=True)
             status, state, connection = detail['status'], detail['taskStatus'], detail['connection']
-        tasks.append(dict(taskId=ident,project=row['project'],title=row['title'],status=status,
+        tasks.append(dict(taskId=ident,provider=row['provider'] or getattr(secretary,'provider',None),project=row['project'],title=row['title'],status=status,
                           taskStatus=state,connection=connection,reports=reports.get(ident,[]),rounds=rounds))
         for item in rounds:
             if item['origin'] in jobs and jobs[item['origin']]['type']!='agent.report':
@@ -206,7 +204,7 @@ def owner_message(data, config, secretary):
           or 'answerTo' in data and (not isinstance(data['answerTo'],str)
                                       or not re.fullmatch('[a-f0-9]{64}', data['answerTo']) or data.get('enable'))
           or type(data.get('priority',False)) is not bool
-          or 'connection' in data and data['connection'] not in READY):
+          or 'connection' in data and data['connection'] not in (*READY, 'ready')):
         raise ValueError('对话请求字段无效，请重新加载页面')
     key, text = data['requestKey'], data['text']
     if not isinstance(key, str) or not re.fullmatch('[a-zA-Z0-9_-]{8,80}', key):
@@ -221,6 +219,9 @@ def owner_message(data, config, secretary):
         content['priority']=True
     event = adapters.make_event(CHAT_SOURCE, OWNER_MESSAGE, key, now.isoformat(), now, content)
     if steering:
+        chats = getattr(secretary, 'conversations', None)
+        if chats and chats.current(data.get('selection', chats.primary_key)) is not secretary:
+            raise ValueError('当前助手仅支持独立排队消息')
         return turn_control.steer(secretary, config, event.id, dict(data,text=content['text']))
     receipt = _enqueue_owner(data, config, secretary, event, checked=False)
     if receipt is not None:
@@ -235,91 +236,115 @@ def _enqueue_owner(data, config, secretary, event, *, checked):
     condition = (dict(answerTo=data['answerTo'], threadId=data['threadId'])
                  if 'answerTo' in data else None)
     # 与正常投递保持相同加锁顺序。在核对目标与入队之间，禁止归档或切换配置。
-    with journal.lock, secretary.lock, config.lock:
+    with journal.lock:
         chats = getattr(secretary, 'conversations', None)
         session = chats.current(data.get('selection', chats.primary_key)) if chats else secretary
-        target = 'secretary' if session is secretary else 'chat/' + session.engine.key
-        with journal.db() as db:
-            prior = db.execute('SELECT state,payload,target FROM inbox WHERE id=?', (event.id,)).fetchone()
-        if prior and prior['target'] != target:
-            raise ValueError('同一事件标识不能更换目标或提交内容')
-        with secretary.db() as db:
-            if db.execute('SELECT 1 FROM turn_guidance WHERE id=?',(event.id,)).fetchone():
-                raise ValueError('消息已作为本轮引导提交，不能再次入队')
-        with session.db() as db:
-            delivered = db.execute('SELECT 1 FROM jobs WHERE id=?', (event.id,)).fetchone()
-        doc = config.read()
-        if session is not secretary:
-            if data['enable'] or 'answerTo' in data or 'connection' in data:
-                raise ValueError('纯对话不能启用其他助手或回答其他会话的问题')
-            if prior and (delivered or prior['state'] not in ('pending', 'failed')):
-                # 原投递已落库时仅核对不可变的目标及正文，配置更新或撤权不能使回执丢失。
-                matches, state = journal.route(doc, event, session.enqueue, target)
-                return dict(id=event.id, state=state, matches=matches, revision=doc['revision'],
-                            enabled=doc['secretary']['enabled'])
-            if data['revision'] != doc['revision'] or data['threadId'] != session.thread_id:
-                raise ConfigurationConflict('当前配置或会话已变化，请核对后再发')
-            require_lookup(doc)
-            phase = session.first_use.handle({'action': 'status'})['phase']
-            if phase not in ('idle', 'ready', 'checking'):
-                raise ValueError('原助手尚未连接，请先完成登录并重新检测')
-            with session.lock, session.db() as db:
-                if session.error or session.stopping.is_set():
-                    raise ValueError('会话暂不可用，请检查连接设置')
-                if (db.execute("SELECT 1 FROM jobs WHERE status='uncertain' LIMIT 1").fetchone()
-                        and not db.execute('SELECT 1 FROM jobs WHERE id=?', (event.id,)).fetchone()):
-                    raise ValueError('请先核对上一条消息的结果，再发送')
-                chats.remember()
-                matches, state = journal.route(doc, event, session.enqueue, target)
+        with session.lock, config.lock:
+            return _admit(data, config, secretary, session, event, condition, checked)
+
+
+def _admit(data, config, primary, session, event, condition, checked):
+    journal = config.journal
+    chats = getattr(primary, 'conversations', None)
+    native = session is primary
+    target = getattr(session, 'target', 'secretary')
+    with journal.db() as db:
+        prior = db.execute('SELECT state,payload,target FROM inbox WHERE id=?', (event.id,)).fetchone()
+    if prior and prior['target'] != target:
+        raise ValueError('同一事件标识不能更换目标或提交内容')
+    with primary.db() as db:
+        if db.execute('SELECT 1 FROM turn_guidance WHERE id=?',(event.id,)).fetchone():
+            raise ValueError('消息已作为本轮引导提交，不能再次入队')
+    with session.db() as db:
+        delivered = db.execute('SELECT 1 FROM jobs WHERE id=?', (event.id,)).fetchone()
+    doc = config.read()
+    if not native and session.engine.text_only:
+        if data['enable'] or 'answerTo' in data or 'connection' in data:
+            raise ValueError('纯对话不能启用其他助手或回答其他会话的问题')
+        if prior and (delivered or prior['state'] not in ('pending', 'failed')):
+            # 原投递已落库时仅核对不可变的目标及正文，配置更新或撤权不能使回执丢失。
+            matches, state = journal.route(doc, event, session.enqueue, target)
             return dict(id=event.id, state=state, matches=matches, revision=doc['revision'],
                         enabled=doc['secretary']['enabled'])
-        # 响应丢失后即使已建会或用户已停用，也只返回原凭据，绝不重新启用。
-        if not prior or (prior['state'] in ('pending', 'failed') and not delivered):
-            if prior:
-                payload = json.loads(prior['payload'])
-                if payload['data'] != event.data or payload.get('_condition') != condition:
-                    raise ValueError('同一事件标识不能更换目标或提交内容')
-                original = secretary.meta('connection:' + event.id)
-                if original and original != data.get('connection', original):
-                    raise ValueError('重试原消息不能更换连接方式，请先核对原消息')
-            if data['revision'] != doc['revision']:
-                raise ConfigurationConflict('配置已更新，请保留草稿并重新加载页面核对')
-            if (secretary.rebuild_state['state'] in ('pending', 'running')
-                    or data['threadId'] != secretary.thread_id):
-                raise ConfigurationConflict('当前秘书会话已变化，请核对会话后再发')
-            if 'answerTo' in data:
-                config.setup.check_question(secretary, data)
-            settings = doc['secretary']
-            require_lookup(doc)
-            with secretary.db() as db:
-                waiting = {r[0] for r in db.execute(
-                    "SELECT DISTINCT status FROM jobs WHERE status IN ('pending','running','uncertain')")}
-            if 'uncertain' in waiting:
-                raise ValueError('请先在待确认中核实上一条消息的结果，再发送')
-            if not settings['enabled']:
-                if not data['enable']:
-                    raise ValueError('秘书已停用，请先确认启用')
-                if waiting or has_active_automations(doc):
-                    raise ValueError('还有已启用的订阅或积压任务，请先在秘书配置中核对并启用秘书')
-            if not checked:
-                confirm = not settings['enabled'] or needs_confirmation(
-                    secretary.thread_id, waiting, secretary.meta('reviewConnection'), secretary.meta('pendingConnection'))
-                if confirm and not data.get('connection'):
-                    raise ValueError('请重新检测并确认 Codex 连接方式，再发送')
-                codex.codex_command()
-                if data.get('connection'):
-                    return None
-            if not settings['enabled']:
-                settings['enabled'] = True
-                doc = config.save(doc)
-            if not prior:
-                # 建会期间的追加消息可能优先出队。投递前逐条绑定，失败重投不得覆盖原确认。
-                secretary.bind_connection(event.id, data.get('connection'))
-        if chats:
+        if data['revision'] != doc['revision'] or data['threadId'] != session.thread_id:
+            raise ConfigurationConflict('当前配置或会话已变化，请核对后再发')
+        require_lookup(doc)
+        phase = session.first_use.handle({'action': 'status'})['phase']
+        if phase not in ('idle', 'ready', 'checking'):
+            raise ValueError('原助手尚未连接，请先完成登录并重新检测')
+        with session.lock, session.db() as db:
+            if session.error or session.stopping.is_set():
+                raise ValueError('会话暂不可用，请检查连接设置')
+            if (db.execute("SELECT 1 FROM jobs WHERE status='uncertain' LIMIT 1").fetchone()
+                    and not db.execute('SELECT 1 FROM jobs WHERE id=?', (event.id,)).fetchone()):
+                raise ValueError('请先核对上一条消息的结果，再发送')
             chats.remember()
-        matches, state = journal.route(doc, event, secretary.enqueue, condition=condition)
+            matches, state = journal.route(doc, event, session.enqueue, target)
         return dict(id=event.id, state=state, matches=matches, revision=doc['revision'],
                     enabled=doc['secretary']['enabled'])
+    # 响应丢失后即使已建会或用户已停用，也只返回原凭据，绝不重新启用。
+    if not prior or (prior['state'] in ('pending', 'failed') and not delivered):
+        if prior:
+            payload = json.loads(prior['payload'])
+            if payload['data'] != event.data or payload.get('_condition') != condition:
+                raise ValueError('同一事件标识不能更换目标或提交内容')
+            original = session.meta('connection:' + event.id)
+            if original and original != data.get('connection', original):
+                raise ValueError('重试原消息不能更换连接方式，请先核对原消息')
+        if data['revision'] != doc['revision']:
+            raise ConfigurationConflict('配置已更新，请保留草稿并重新加载页面核对')
+        if (session.rebuild_state['state'] in ('pending', 'running')
+                or data['threadId'] != session.thread_id):
+            raise ConfigurationConflict('当前秘书会话已变化，请核对会话后再发')
+        if 'answerTo' in data:
+            config.setup.check_question(session, data)
+        settings = doc['secretary']
+        require_lookup(doc)
+        with session.db() as db:
+            waiting = {r[0] for r in db.execute(
+                "SELECT DISTINCT status FROM jobs WHERE status IN ('pending','running','uncertain')")}
+        if 'uncertain' in waiting:
+            raise ValueError('请先在待确认中核实上一条消息的结果，再发送')
+        if not settings['enabled']:
+            if not data['enable']:
+                raise ValueError('秘书已停用，请先确认启用')
+            backlog = chats.backlog() if chats else {}
+            if waiting or has_active_automations(doc) or any(backlog.get(k) for k in ('pending', 'running', 'uncertain')):
+                raise ValueError('还有已启用的订阅或积压任务，请先在秘书配置中核对并启用秘书')
+        if not native:
+            phase = session.first_use.handle({'action': 'status'})['phase']
+            if phase != 'ready' or not session.engine.installed() or session.error or session.stopping.is_set():
+                raise ValueError('原助手尚未连接，请先登录并重新检测')
+            if 'connection' in data and data['connection'] != 'ready':
+                raise ValueError('请核对原助手的连接方式')
+            if (not settings['enabled'] or not session.meta('toolsConfirmed')) and not data.get('connection'):
+                raise ValueError('请先确认在本助手中启用工作台工具')
+        elif data.get('connection') == 'ready':
+            raise ValueError('请重新检测并确认 Codex 连接方式')
+        elif not checked:
+            confirm = not settings['enabled'] or needs_confirmation(
+                session.thread_id, waiting, session.meta('reviewConnection'), session.meta('pendingConnection'))
+            if confirm and not data.get('connection'):
+                raise ValueError('请重新检测并确认 Codex 连接方式，再发送')
+            codex.codex_command()
+            if data.get('connection'):
+                return None
+        if not settings['enabled']:
+            if chats and 'automationProvider' not in doc:
+                doc['automationProvider'] = session.provider if chats.initial_processor(doc) else chats.primary_key
+            settings['enabled'] = True
+            doc = config.save(doc)
+        if not native:
+            session.meta('toolsConfirmed', '1')
+        elif not prior:
+            # 建会期间的追加消息可能优先出队。投递前逐条绑定，失败重投不得覆盖原确认。
+            session.bind_connection(event.id, data.get('connection'))
+    if chats:
+        chats.remember()
+    matches, state = journal.route(doc, event, session.enqueue, target, condition=condition)
+    return dict(id=event.id, state=state, matches=matches, revision=doc['revision'],
+                enabled=doc['secretary']['enabled'], **({'automationProvider': doc['automationProvider']}
+                if 'automationProvider' in doc else {}))
 
 
 def workspace(data, config, secretary, agents, messenger):
@@ -335,10 +360,16 @@ def workspace(data, config, secretary, agents, messenger):
     if method in ('confirmTask','reopenTask'):
         from sessions import task_lifecycle
         fn=task_lifecycle.confirm if method=='confirmTask' else task_lifecycle.reopen
+        if hasattr(agents, 'for_task'):
+            agents = agents.for_task(agents.task(data['taskId']))
         return fn(agents,{k:v for k,v in data.items() if k!='op'})
     journal = config.journal
     if method == 'inbox':
         return inbox_api.handle(config, secretary, data)
+    if chats and method in ('setupDecision', 'setupConnection'):
+        secretary = chats.for_thread(data.get('threadId'))
+    if chats and method in ('continueReport', 'retryDelivery'):
+        agents = agents.for_secretary(chats.for_job(data['id']))
     if method == 'setupDecision':
         return config.setup.decide(secretary, data)
     if method == 'setupConnection':
@@ -358,7 +389,8 @@ def workspace(data, config, secretary, agents, messenger):
                 job = jobs.execute('SELECT status FROM jobs WHERE id=?',(event.id,)).fetchone()
             doc = config.read()
         return dict(id=event.id, state=row['state'] if row else 'unknown', revision=doc['revision'],
-                    enabled=doc['secretary']['enabled'], jobStatus=job['status'] if job else None)
+                    enabled=doc['secretary']['enabled'], jobStatus=job['status'] if job else None,
+                    **({'automationProvider': doc['automationProvider']} if 'automationProvider' in doc else {}))
     if method in ('ownerMessage','steerTurn'):
         return owner_message(data, config, secretary)
     if method == 'manualRequest':
@@ -395,7 +427,8 @@ def workspace(data, config, secretary, agents, messenger):
     if method == 'trace':
         return dict(detail(journal,data['id']), letters=config.mailbox.links(data['id']))
     if method in ('image','sample'):
-        with secretary.db() as db:
+        session = chats.for_job(data['id']) if chats else secretary
+        with session.db() as db:
             row = db.execute('SELECT event FROM jobs WHERE id=?',(data['id'],)).fetchone()
         if not row:
             raise ValueError('未找到原始事件')
@@ -424,6 +457,16 @@ def workspace(data, config, secretary, agents, messenger):
     if method == 'retryDelivery':
         return messenger.reply_origin({'reportId':data['id']}, agents, retry=True)
     if method in ('stop','resume'):
+        if method == 'stop' and data.get('task'):
+            target = agents.session(agents.task(data['task']))
+            if set(data) == {'op','id','task','queueVersion'}:
+                if not target.cancel_queued(data['id'], data['queueVersion']):
+                    raise ConfigurationConflict('这次排队已结束，请刷新后核对当前任务')
+                return dict(status='stopped')
+            if (set(data) != {'op','id','task','turnId'} or
+                    not isinstance(data['turnId'], str) or not data['turnId']):
+                raise ValueError('请指定要中断的事项轮次')
+            return dict(status=target.interrupt(data['id'], data['turnId']))
         if method == 'stop' and ('provider' in data or 'turnId' in data):
             if (not chats or set(data) != {'op','id','provider','turnId'}
                     or not all(isinstance(data[k], str) and data[k] for k in ('provider', 'turnId', 'id'))):
@@ -443,6 +486,8 @@ def workspace(data, config, secretary, agents, messenger):
             return dict(status=target.interrupt(data['id']))
         if target.turn_id or target.requests:
             raise ValueError('会话仍在执行或等待确认')
+        if not hasattr(target, 'maintain_thread'):
+            raise ValueError('此助手由工作台在收到任务时连接，请核对原消息后重试')
         target.maintain_thread(target.settings())
         return {'ok':True}
     raise ValueError('不支持的操作')

@@ -107,7 +107,7 @@
 <button type="submit" class="primary" id="owner-send" disabled><span>发送</span><svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 17V3m-6 6 6-6 6 6"/></svg></button>
 </div>
 </div>
-<progress id="first-progress" max="100" hidden aria-label="Codex 下载进度"></progress>
+<progress id="first-progress" max="100" hidden aria-label="助手下载进度"></progress>
 <p id="chat-scope" class="muted" hidden>可以整理文字、总结纪要和起草回复。当前仅支持对话，不执行工具或自动任务。</p>
 </form>
 <div id="first-foot" hidden><span id="first-help"></span><button class="quiet" type="button" id="first-later">稍后设置</button></div>
@@ -132,10 +132,17 @@
 </div>
 <p id="conversation-error" class="form-error" role="alert" hidden></p>
 </section>
-<h2>Codex 会话与自动任务</h2>
+<h2>自动任务</h2>
 <form id="secretary-form" class="source-card">
-<label class="check"><input name="enabled" type="checkbox">启用 Codex 处理对话和自动任务</label>
-<p class="muted">停用时可离线编辑。启用后将处理已入队事件，可重新打开此页读取模型列表。暂停接收请另行停用对应订阅。</p>
+<section id="automation-settings" aria-labelledby="automation-label">
+<div class="card-head"><strong id="automation-label">执行助手</strong><span class="muted" id="automation-current"></span></div>
+<div id="automation-choices" role="radiogroup" aria-label="自动任务执行助手"></div>
+<p id="automation-note" class="muted"></p>
+</section>
+<label class="check"><input name="enabled" type="checkbox">启用秘书，处理对话和自动任务</label>
+<p class="muted">启用后会继续处理已入队事件。停用后如需暂停接收，请同时暂停对应订阅。</p>
+<h3>会话与工具</h3>
+<p id="session-scope" class="muted"></p>
 <div id="secretary-session-settings"></div>
 <p id="secretary-error" class="form-error" role="alert" hidden></p>
 <div class="dialog-actions"><button type="submit" class="primary">保存秘书配置</button></div>
@@ -177,7 +184,7 @@
 <div id="agent-tool-common"><label>工具类型<select name="kind"><option value="agent">Agent</option></select></label>
 <div class="form-grid"><label>显示名称<input name="displayName" required></label><label>调用名称<input name="name" required pattern="[a-zA-Z][a-zA-Z0-9_-]{0,63}" placeholder="例如 summarize"></label></div>
 <label>工具说明<textarea name="description" rows="3" required></textarea></label></div>
-<div id="agent-session-settings"></div>
+<p id="agent-scope" class="muted"></p><div id="agent-session-settings"></div>
 <p class="form-error" id="agent-tool-error" role="alert" hidden></p>
 <div class="dialog-actions"><button type="button" data-close="agent-tool-dialog">取消</button><button type="submit" class="primary">确定</button></div>
 </form></dialog>
@@ -256,7 +263,7 @@
 <details class="instruction-preview"><summary>配置生效与固定运行规则</summary><div data-role="runtime-rules"></div><button type="button" class="quiet" data-runtime>查看已创建会话的运行配置</button></details>
 <details class="secretary-advanced"><summary>高级配置</summary>
 <div class="advanced-body">
-<details data-role="base-instructions-panel" class="advanced-item"><summary class="advanced-title">基础指令</summary><textarea data-session-field name="baseInstructions" aria-label="基础指令" rows="4" placeholder="留空使用 Codex 基础指令"></textarea></details>
+<details data-role="base-instructions-panel" class="advanced-item"><summary class="advanced-title">基础指令</summary><textarea data-session-field name="baseInstructions" aria-label="基础指令" rows="4" placeholder="留空使用助手默认指令"></textarea></details>
 <div class="advanced-item">
 <div class="advanced-heading"><h3 class="advanced-title">可选参数</h3><button type="button" data-role="add-codex-setting" class="quiet">＋ 添加参数</button></div>
 <div data-role="codex-settings"></div>

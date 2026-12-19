@@ -195,6 +195,9 @@ actions.restore=async id=>{
   }else prev.subscriptions=prev.subscriptions.map(s=>s.match.type==='owner.message'?structuredClone(builtIn):s);
   prev.revision=config.revision;prev.subscriptions.forEach(s=>{delete s.autoTools;delete s.grants;s.rules??=[];if(s.groupTarget||s.selfTarget)revokeNotice(s)});
   delete prev.extensions;
+  // 历史业务配置不改变本人当前选择的处理助手。
+  if(config.automationProvider)prev.automationProvider=config.automationProvider;
+  else delete prev.automationProvider;
   await save(prev);toolsSettingsLoaded=secretarySettingsLoaded=false;$('#panel').close();navigate('subscriptions');
 };
 $('#history-link').onclick=()=>action(async()=>{

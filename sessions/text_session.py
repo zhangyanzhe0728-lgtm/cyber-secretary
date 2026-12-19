@@ -1,4 +1,4 @@
-"""不向模型暴露工具的会话。运行层在每轮代查当前规则，只接受本人消息。"""
+"""按轮调用本地 CLI 的持久队列。纯对话模式由运行层代查规则。"""
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
@@ -9,7 +9,7 @@ import threading
 from events.catalog import event_definition
 from events.impl.chat import CHAT_SOURCE, OWNER_MESSAGE
 from . import turn_control
-from .agent_cli import Cancelled, ConnectionIssue, TextCLI
+from .agent_cli import Cancelled, ConnectionIssue, LocalCLI
 from .access import TextSetup
 from .log import SessionLog
 
@@ -22,8 +22,8 @@ def require_lookup(document):
         raise ValueError('请在工具与授权和秘书配置中启用事件定义查询，再发送')
 
 
-class TextSession(SessionLog):
-    def __init__(self, config, directory, engine: TextCLI):
+class LocalSession(SessionLog):
+    def __init__(self, config, directory, engine: LocalCLI):
         self.config, self.engine = config, engine
         self.initialize_log(directory)
         with self.db() as db:
@@ -56,7 +56,7 @@ class TextSession(SessionLog):
         if self.worker.is_alive():
             self.worker.join(timeout=10)
 
-    def enqueue(self, event):
+    def enqueue_text(self, event):
         if event.type != OWNER_MESSAGE or event.sourceId != CHAT_SOURCE['id']:
             raise ValueError('该会话仅接收本人对话')
         with self.lock, self.db() as db:
@@ -101,7 +101,7 @@ class TextSession(SessionLog):
                 raise ValueError('消息轮次或结果已变化，请刷新核对')
         self.wakeup.set()
 
-    def prompt(self, job):
+    def text_prompt(self, job):
         doc = self.config.read()
         require_lookup(doc)
         event = json.loads(job['event'])
@@ -113,7 +113,7 @@ class TextSession(SessionLog):
         history, remaining = [], 16000
         with self.db() as db:
             for row in db.execute("""SELECT event,answer FROM jobs WHERE status='completed'
-                                     ORDER BY turn_id DESC LIMIT 8"""):
+                                     AND json_extract(event,'$.type')='owner.message' ORDER BY turn_id DESC LIMIT 8"""):
                 text = json.loads(row['event'])['data']['text']
                 remaining -= len(text) + len(row['answer'])
                 if remaining < 0:
@@ -122,12 +122,15 @@ class TextSession(SessionLog):
         return json.dumps(dict(handlingRules=rules['handlingRules'], history=history[::-1],
                                event=dict(type=event['type'], data=event['data'])), ensure_ascii=False)
 
+    def enabled(self, job):
+        return True
+
     def _claim(self):
         with self.lock, self.db() as db:
             if self.stopping.is_set() or db.execute("SELECT 1 FROM jobs WHERE status='uncertain' LIMIT 1").fetchone():
                 return None
             job = turn_control.next_job(db)
-            if not job:
+            if not job or not self.enabled(job):
                 return None
             sequence = int(self.meta('lastTurn') or 0) + 1
             if not db.execute("""UPDATE jobs SET status='running',turn_id=?
@@ -136,7 +139,15 @@ class TextSession(SessionLog):
             db.execute("INSERT OR REPLACE INTO meta VALUES ('lastTurn',?)", (str(sequence),))
             db.execute("INSERT OR REPLACE INTO meta VALUES ('preparingJob',?)", (job['id'],))
             self.active = job['id'], threading.Event()
+            self.turn_id = f'{sequence:020d}'
+            self.state = 'working'
             return job
+
+    def execute_text(self, job, before_send, cancel):
+        return self.engine.complete(self.text_prompt(job), before_send, cancel)
+
+    def check_send(self, job):
+        require_lookup(self.config.read())
 
     def _process(self, job):
         ident, cancel = self.active
@@ -146,7 +157,7 @@ class TextSession(SessionLog):
             nonlocal sent
             if sent:
                 raise ConnectionIssue('protocol')
-            require_lookup(self.config.read())
+            self.check_send(job)
             with self.lock, self.db() as db:
                 if cancel.is_set():
                     raise Cancelled()
@@ -155,9 +166,11 @@ class TextSession(SessionLog):
                     raise ConnectionIssue('protocol')
             sent = True
 
+        access = getattr(self, 'account_access', self.first_use)
+        generation = access.generation
         status, answer, error = 'completed', '', ''
         try:
-            answer = self.engine.complete(self.prompt(job), before_send, cancel)
+            answer = self.execute(job, before_send, cancel)
             if not sent or not isinstance(answer, str) or not answer.strip():
                 raise ConnectionIssue('incomplete')
             answer.encode('utf-8')  # 所有文字适配器的结果都须能安全写入本机记录。
@@ -165,6 +178,8 @@ class TextSession(SessionLog):
             status = 'stopped'
         except Exception as exc:
             answer = ''
+            if isinstance(exc, ConnectionIssue):
+                access.connection_lost(generation, exc.phase)
             status = 'uncertain' if sent else 'failed'
             error = str(exc) if isinstance(exc, ConnectionIssue) else '会话处理失败，请检查助手连接和事件定义查询权限。'
             if sent:
@@ -173,7 +188,8 @@ class TextSession(SessionLog):
             db.execute("""UPDATE jobs SET status=?,answer=?,error=? WHERE id=? AND status='running'""",
                        (status, answer, error, ident))
             db.execute("DELETE FROM meta WHERE key='preparingJob' AND value=?", (ident,))
-            self.active = None
+            self.active = self.turn_id = None
+            self.state = 'idle'
 
     def run(self):
         while not self.stopping.is_set():
@@ -188,4 +204,10 @@ class TextSession(SessionLog):
                     self.active = None
                     self.error = '本机会话记录读写失败，已暂停。请检查磁盘后重启工作台。'
                 return
-            self.wakeup.wait()
+            self.wakeup.wait(getattr(self, 'check_interval', None))
+
+
+class TextSession(LocalSession):
+    """不向模型暴露工作台工具，只接收本人消息。"""
+    enqueue = LocalSession.enqueue_text
+    execute = LocalSession.execute_text

@@ -52,6 +52,7 @@ def serve(args, server):
     server.RequestHandlerClass = workspace_handler(config, runtime, secretary, agents, token, messenger)
     secretary.agent_bridge = {'url': f'http://127.0.0.1:{server.server_port}/api/agent-tools/call', 'token': token}
     agents.bridge_url = secretary.agent_bridge['url']
+    conversations.bind(agents, messenger)
     sender = notification_sender(sys.platform)
     if sender:
         config.mailbox.notifications = DesktopNotifications(config.mailbox, server.server_port, sender)

@@ -80,10 +80,40 @@ class ChatFixture(CodeBuddy):
             raise InterruptedError()
         self.logged = True
 
-    def complete(self, prompt, before_send, cancel):
+    def run_turn(self, prompt, before_send, cancel, timeout, tools):
         doc = json.loads(prompt)
         assert 'Codex 专用草稿' not in prompt
+        if doc['event']['data'].get('text') == '模拟发送前登录过期':
+            if not getattr(self, 'expired', False):
+                self.expired, self.logged = True, False
+            self.check()
+            before_send()
+            bridge_call(tools.session, 'get_event_definition', type='owner.message')
+            return '已收到重试。'
         before_send()
+        if doc['event']['data'].get('text') == '模拟提交后连接中断':
+            raise ConnectionIssue('protocol')
+        if os.environ.get('SECRETARY_UI_TOOL_TASKS') == '1':
+            event = doc['event']
+            if event['type']=='owner.message':
+                simulate = simulate_guidance if os.environ.get('SECRETARY_UI_GUIDANCE') == '1' else simulate_setup
+                return simulate(tools.session, event['data']['text'])
+            bridge_call(tools.session, 'get_event_definition', type=event['type'])
+            if event['type']=='dingtalk.message.received':
+                assert event['data']['messageId']=='mock-message'
+                options = dict(caseKey=event['id'], purpose='group-watch', title='项目协作群 · 上线时间',
+                               body='程诺请你确认上线时间。')
+            else:
+                assert event['type'] == 'timer.tick'
+                options = dict(caseKey=event['data']['slot'], purpose='weekly', title='周报提醒',
+                               body='请整理本周工作并写周报。')
+            receipt = bridge_call(tools.session, 'send_inbox_message', kind='notice',
+                                  requestKey=event['id'], **options)
+            assert receipt['status']=='sent'
+            return '已将提醒发到站内信。'
+        args = {'type': doc['event']['type']}
+        assert tools.confirm('get_event_definition', args)
+        tools.invoke('get_event_definition', args)
         if doc['event']['data']['text'] == '停止测试':
             if cancel.wait(25):
                 raise Cancelled()
@@ -128,6 +158,11 @@ def prepare(session, settings):
 
 def bridge_call(session,name,**arguments):
     bridge = session.agent_bridge
+    turn = getattr(session, 'active_turn', None)
+    if turn:
+        if not turn.confirm(name, arguments):
+            raise Cancelled()
+        bridge = dict(bridge, token=turn.token)
     request = Request(bridge['url'], data=json.dumps(dict(name=name,arguments=arguments)).encode(),
                       headers={'Content-Type':'application/json','X-Event-Config':'1',
                                'Authorization':'Bearer '+bridge['token']})
@@ -241,7 +276,7 @@ def respond(session, method, params, timeout=None):
         return {}
     if method == 'thread/loaded/list':
         return dict(data=[session.thread_id])
-    if method == 'mcpServerStatus/list':
+    if method in ('model/list', 'mcpServerStatus/list'):
         return dict(data=[])
     assert method == 'turn/start' and params['threadId'] == session.thread_id
     event = json.loads(params['input'][0]['text'])
@@ -323,11 +358,20 @@ if __name__ == '__main__':
         folder = Path(sys.argv[sys.argv.index('--config') + 1]).parent / 'guides'
         folder.mkdir(parents=True, exist_ok=True)
         (folder / 'digest.json').write_text(json.dumps(alternative_guide()), encoding='utf-8')
-        local_login.installed = local_login.logged_in = True
+        if os.environ.get('SECRETARY_UI_FIRST') != 'codebuddy':
+            local_login.installed = local_login.logged_in = True
         demo = BrowserDirectory()
         demo.installed = demo.logged_in = False
         directory = demo.mocks()
         directory.enter_context(patch('integrations.dingtalk.DingTalkStream.start', stream_start))
+    if os.environ.get('SECRETARY_UI_TOOL_TASKS') == '1':
+        from datetime import datetime
+        class TestClock:
+            @staticmethod
+            def now(tz):
+                return datetime(2030, 1, 4, 8, 30, 15, tzinfo=tz)
+        import events.adapters
+        events.adapters.datetime = TestClock
     connections = os.environ.get('SECRETARY_UI_CONNECTIONS') == '1'
     first = os.environ.get('SECRETARY_UI_FIRST')
     if connections or first in ('both','slow','codexOnly','limited'):

@@ -17,6 +17,8 @@ class AgentCLI(ABC):
     key: str
     label: str
     text_only: bool
+    primary_queue = False  # 保留旧安装的目录与投递标识，和新事件由谁处理相互独立。
+    native_threads = False
     installer = None
     short_label = ''
     install_url = ''
@@ -34,15 +36,10 @@ class AgentCLI(ABC):
         return 'installed' if self.installed() else 'missing'
 
 
-class TextCLI(AgentCLI):
-    """纯对话适配器。复用相同的规则、队列和回执，永不取得工作台的工具桥。"""
-    text_only = True
+class LocalCLI(AgentCLI):
+    """按轮启动的本机 CLI，登录检测与是否可执行工具分开声明。"""
     install_url: str
     login_hint: str
-
-    def open_session(self, config, directory):
-        from .text_session import TextSession
-        return TextSession(config, directory, self)
 
     def check_access(self, cancel):
         self.check()
@@ -53,6 +50,28 @@ class TextCLI(AgentCLI):
     @abstractmethod
     def check(self) -> None:
         """仅握手，不提交用户正文。失败抛出 ConnectionIssue。"""
+
+
+class ToolCLI(LocalCLI):
+    """只连接工作台提供的工具，调用校验、持久队列和事项归属由工作台维护。"""
+    text_only = False
+
+    def open_session(self, config, directory):
+        from .tool_session import ToolSession
+        return ToolSession(config, directory, self)
+
+    @abstractmethod
+    def run_turn(self, prompt, before_send, cancel, timeout, tools):
+        """工具授权仅当轮有效。提交前调用 before_send，收到明确结束后返回。"""
+
+
+class TextCLI(LocalCLI):
+    """纯对话适配器。复用相同的规则、队列和回执，永不取得工作台的工具桥。"""
+    text_only = True
+
+    def open_session(self, config, directory):
+        from .text_session import TextSession
+        return TextSession(config, directory, self)
 
     @abstractmethod
     def complete(self, prompt: str, before_send: Callable[[], None], cancel: threading.Event) -> str:
@@ -73,5 +92,7 @@ class ConnectionIssue(RuntimeError):
             'protocol': '会话连接中断或版本不兼容，请核对连接设置。',
             'timeout': '等待会话回复超时。',
             'incomplete': '未收到完整的文字回复。',
-            'restricted': '仅允许文字对话，已拒绝其他操作。',
+            'restricted': '本轮未授权该操作，已拒绝。',
+            'tools': '未完成本轮规则查询或工具请求，请核对工具记录和连接。',
+            'disabled': '秘书已停用，未发送。',
         }[phase])

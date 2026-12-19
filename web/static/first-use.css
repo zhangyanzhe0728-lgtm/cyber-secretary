@@ -2,6 +2,14 @@
 #chat-settings,#chat-capabilities{font-size:13px;color:var(--leaf);padding:6px;background:transparent;border:0}
 #chat-capabilities::before{content:"ⓘ";margin-right:5px}
 #chat-scope{margin:10px 0 0;font-size:13px}
+#automation-settings{padding-bottom:16px;border-bottom:1px solid var(--edge)}
+#automation-settings .card-head{gap:8px;flex-wrap:wrap}
+#automation-choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:10px;margin:12px 0}
+#automation-choices .processor-choice{display:flex;align-items:center;gap:10px;padding:14px;border:1px solid var(--edge);border-radius:12px;cursor:pointer;flex-wrap:wrap}
+#automation-choices .processor-choice:has(:checked){border-color:var(--leaf);background:color-mix(in srgb,var(--leaf) 8%,transparent)}
+.processor-choice input[type=radio]{width:17px;height:17px;margin:0;accent-color:var(--leaf)}
+.processor-choice small{margin-left:auto;font-weight:400}
+#automation-note,#session-scope{line-height:1.65;margin:0;font-size:13px}
 #conversation-settings{margin:0 0 32px;padding-bottom:22px;border-bottom:1px solid var(--edge)}
 #conversation-choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(235px,100%),1fr));gap:12px;margin:16px 0}
 #conversation-choices button{display:flex;text-align:left;align-items:center;gap:12px;padding:15px 17px;border:1px solid var(--edge);border-radius:13px;background:white;color:var(--ink);white-space:normal}

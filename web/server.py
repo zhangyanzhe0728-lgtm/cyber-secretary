@@ -11,11 +11,12 @@ from urllib.parse import parse_qs, urlparse
 
 from configuration import ConfigurationConflict
 from sessions.codex import CONFIG_FIELDS
+from sessions.text_session import LocalSession
 from sessions.config import session_defaults
 from sessions.instructions import instruction_bundle
 from sessions.tools import TOOL_DEFINITIONS
 from sessions.tool_config import AGENT_CONTROL_DEFINITIONS, REPORT_TOOL_DEFINITION, agent_definition, validate_agent_tools
-from sessions.transparency import RUNTIME_RULES
+from sessions.transparency import RUNTIME_RULES, LOCAL_RULES
 from events.catalog import event_types
 from web.workspace import workspace
 from sessions.dispatch import invoke
@@ -23,6 +24,18 @@ from events.impl.dingtalk import DingTalkAccount
 from integrations.dingtalk import account_nicknames, list_conversations, list_members
 
 STATIC = Path(__file__).parent / 'static'
+
+
+def check_retry(session, action):
+    """失败前可能已失去登录。握手不持有投递锁，更新队列仍须匹配原轮次。"""
+    if action != 'retry' or not isinstance(session, LocalSession):
+        return
+    access = getattr(session, 'account_access', session.first_use)
+    state = access.handle({'action': 'status'})
+    if state['phase'] != 'ready':
+        state = access.check_now()
+    if state['phase'] != 'ready' or state.get('quota') == 'limited':
+        raise ValueError('请先连接原助手，再重试')
 
 
 class WorkspaceServer(ThreadingHTTPServer):
@@ -90,32 +103,44 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 if path == '/api/secretary/config-fields':
                     return self.reply(CONFIG_FIELDS)
                 if path == '/api/session-settings':
-                    return self.reply({'defaults': session_defaults(), 'fields': CONFIG_FIELDS, 'rules': RUNTIME_RULES})
+                    return self.reply({'defaults': session_defaults(), 'fields': CONFIG_FIELDS, 'rules': RUNTIME_RULES, 'localRules': LOCAL_RULES})
                 if path == '/api/session-runtime' and secretary:
                     query = parse_qs(urlparse(self.path).query)
                     task_id, job_id = query.get('taskId', [None])[0], query.get('jobId', [None])[0]
-                    return self.reply(agents.runtime_details(task_id, job_id) if task_id and agents else secretary.runtime_details(job_id))
+                    if task_id and agents:
+                        return self.reply(agents.runtime_details(task_id, job_id))
+                    chats = getattr(secretary, 'conversations', None)
+                    session = secretary
+                    if chats:
+                        session = chats.for_job(job_id) if job_id else chats.session(query.get('provider', [chats.key])[0])
+                    return self.reply(session.runtime_details(job_id))
                 if path == '/api/secretary/tools':
                     return self.reply(TOOL_DEFINITIONS + AGENT_CONTROL_DEFINITIONS + [REPORT_TOOL_DEFINITION])
                 if path == '/api/agent-tasks' and agents:
                     query = parse_qs(urlparse(self.path).query)
                     return self.reply(agents.list(open_only=query.get('open')==['1']))
                 if path == '/api/secretary/tools-status' and secretary:
-                    return self.reply(secretary.tool_status())
+                    chats = getattr(secretary, 'conversations', None)
+                    return self.reply((chats.processor() if chats else secretary).tool_status())
                 if path == '/api/secretary/status' and secretary:
-                    # 原接口固定代表执行自动任务的主助手。命令行向导据此核对启用前的积压。
+                    # 向导应核对所有具备执行能力的队列，不因切换而忽略积压。
                     if (hasattr(secretary, 'conversations') and
                             parse_qs(urlparse(self.path).query).get('scope') == ['conversation']):
                         return self.reply(secretary.conversations.snapshot())
-                    state = secretary.snapshot()
+                    chats = getattr(secretary, 'conversations', None)
+                    processor = chats.processor() if chats else secretary
+                    state = processor.snapshot()
+                    if chats:
+                        state.update(counts=chats.backlog(), automationProvider=processor.provider,
+                                     initialProcessor=chats.initial_processor())
                     if hasattr(config, 'setup'):
-                        state['setupReview'] = config.setup.visible(secretary)
+                        state['setupReview'] = config.setup.visible(processor)
                     return self.reply(state)
                 if path == '/api/secretary/history' and secretary:
                     query = parse_qs(urlparse(self.path).query)
                     before = int(query['before'][0]) if 'before' in query else None
                     after = int(query['after'][0]) if 'after' in query else None
-                    session = secretary
+                    session = secretary.conversations.processor() if hasattr(secretary, 'conversations') else secretary
                     if hasattr(secretary, 'conversations'):
                         with config.journal.lock:
                             chats = secretary.conversations
@@ -130,6 +155,9 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                         return self.reply(session.history(before, after, watch))
                     return self.reply(session.history(before, after))
                 if path == '/api/secretary/options' and secretary:
+                    chats = getattr(secretary, 'conversations', None)
+                    if chats and not chats.providers[chats.primary_key].installed():
+                        return self.reply(dict(account=None, models=[]))
                     return self.reply(secretary.options())
                 if path == '/api/dingtalk/account-nicknames':
                     if not config.read()['dingtalk']['accounts']:
@@ -191,7 +219,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 document = json.loads(body)
                 if not isinstance(document, dict):
                     raise ValueError('请求正文必须为对象')
-                if (path in ('/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond') or (path == '/api/workspace'
+                if (path in ('/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond','/api/agent-tasks/resolve') or (path == '/api/workspace'
                         and document.get('op') in ('inbox', 'connections', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask', 'stop'))):
                     if (self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')
                             or self.headers.get('Sec-Fetch-Site') != 'same-origin'):
@@ -218,7 +246,10 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     if any(not isinstance(value, str) or len(value) > 100000 for value in fields.values()):
                         raise ValueError('指令需为不超过 100000 字符的文本')
                     context = None
-                    thread_id = secretary.thread_id if kind == 'secretary' and secretary else None
+                    chats = getattr(secretary, 'conversations', None)
+                    owner = (chats.session(document['provider']) if chats and document.get('provider')
+                             else chats.processor() if chats else secretary)
+                    thread_id = owner.thread_id if kind == 'secretary' and owner else None
                     task_id = 'secretary' if kind == 'secretary' else '{{taskId}}'
                     if kind == 'agent':
                         context = {'taskId': task_id, 'callerTaskId': '{{callerTaskId}}',
@@ -240,7 +271,13 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     if agent_token and secrets.compare_digest(authorization, 'Bearer ' + agent_token):
                         caller_id = 'secretary'
                     else:
-                        caller_id = agents.caller_for_token(authorization.removeprefix('Bearer '))
+                        token = authorization.removeprefix('Bearer ')
+                        if token and authorization.startswith('Bearer ') and hasattr(agents, 'turn_bridges'):
+                            with agents.bridge_lock:
+                                turn = agents.turn_bridges.get(token)
+                            if turn:
+                                return self.reply(turn.invoke(document['name'], document['arguments']))
+                        caller_id = agents.caller_for_token(token)
                     return self.reply(invoke(config, agents, secretary, messenger, caller_id,
                                              document['name'], document['arguments']))
                 if path == '/api/agent-tasks/respond' and agents:
@@ -250,7 +287,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                         raise ValueError('该请求已结束')
                     if request['method'] == 'item/tool/requestUserInput':
                         agents.answer_question(session, document['requestId'], document.get('answers'))
-                    elif request['method']=='mcpServer/elicitation/request':
+                    elif request['method'] in ('mcpServer/elicitation/request', 'workspace/toolApproval'):
                         session.respond(document['requestId'],document.get('response'))
                     elif request['method'] in ('item/commandExecution/requestApproval', 'item/fileChange/requestApproval'):
                         if document.get('decision') not in ('accept', 'decline'):
@@ -266,10 +303,28 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     return self.reply({'ok': True})
                 if path == '/api/agent-tasks/resolve' and agents:
                     session = agents.session(agents.task(document['taskId']))
-                    session.resolve_job(document['jobId'], document['action'])
+                    action, status = document['action'], document['status']
+                    if status not in ('failed', 'uncertain'):
+                        raise ValueError('请核对要处理的事项结果')
+                    if isinstance(session, LocalSession):
+                        turn = document.get('turnId')
+                        if not isinstance(turn, str) or not turn:
+                            raise ValueError('缺少原轮次，请刷新事项')
+                        check_retry(session, action)
+                        session.resolve_job(document['jobId'], action, turn, status)
+                    else:
+                        if type(document.get('queueVersion')) is not int:
+                            raise ValueError('缺少排队版本，请刷新事项')
+                        session.resolve_job(document['jobId'], action, expected=(status, document['queueVersion']))
                     return self.reply({'ok': True})
                 if path == '/api/secretary/respond' and secretary:
-                    secretary.respond(document['id'], document['response'])
+                    chats = getattr(secretary, 'conversations', None)
+                    if chats:
+                        with chats.lock:
+                            session = chats.current(document.get('selection', chats.primary_key))
+                            session.respond(document['id'], document['response'])
+                    else:
+                        secretary.respond(document['id'], document['response'])
                     return self.reply({'ok': True})
                 if path == '/api/secretary/resolve' and secretary:
                     chats = getattr(secretary, 'conversations', None)
@@ -285,9 +340,9 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                                     or document['status'] not in ('failed','uncertain')
                                     or not isinstance(document['turnId'], str) or not document['turnId']):
                                 raise ValueError('请核对要处理的轮次和当前结果')
-                            if (document['action'] == 'retry' and
-                                    target.first_use.handle({'action':'status'})['phase'] not in ('idle','ready')):
-                                raise ValueError('请先连接原助手，再重试')
+                        check_retry(target, document['action'])
+                        with chats.lock:
+                            chats.check_selection(document['selection'])
                             target.resolve_job(document['id'], document['action'], document['turnId'], document['status'])
                     elif chats:
                         with chats.lock:
@@ -302,6 +357,21 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     else:
                         target.resolve_job(document['id'], document['action'])
                     return self.reply({'ok': True})
+                if hasattr(secretary, 'conversations'):
+                    chats = secretary.conversations
+                    current = config.read()
+                    if current.get('automationProvider') != document.get('automationProvider'):
+                        if 'automationProvider' not in document:
+                            raise ConfigurationConflict('请保留已选择的自动任务助手')
+                        processor = chats.processor(document)
+                        if current.get('automationProvider') or processor is not chats.primary:
+                            state = processor.first_use.handle({'action': 'status'})
+                            # 命令行可在从未打开页面的实例中启用已登录的工具助手。
+                            if state['phase'] == 'idle' and isinstance(processor, LocalSession):
+                                state = processor.first_use.check_now()
+                            if (state['phase'] not in ('chatgpt', 'apiKey', 'provider', 'ready')
+                                    or state.get('quota') == 'limited'):
+                                raise ConfigurationConflict('请先连接所选的自动任务助手')
                 return self.reply(config.save(document))
             except ConfigurationConflict as exc:
                 self.reply({'error': str(exc)}, 409)

@@ -59,14 +59,14 @@
 
 从「秘书会话」右上角选择 **CodeBuddy Code**，或按[腾讯官方安装说明](https://www.workbuddy.cn/docs/cli/installation)手动安装。先查看[软件许可和服务条款](THIRD_PARTY.md#命令行工具)。默认接入使用官方 CLI 提供的国内微信登录。使用其他登录方式时，可先在终端运行 `codebuddy` 完成官方授权，再回工作台重新检测。工作台需要能启动支持 [ACP](https://www.workbuddy.cn/docs/cli/acp) 的命令行版本。只安装 WorkBuddy 桌面端时请单独核实 CLI。
 
-工作台先查系统命令、常用安装位置，再查 `.local/codebuddy/`。项目内安装不修改 PATH。更新[固定版本](vendor/codebuddy.py)时核实每个平台的归档名称、大小、SHA-256、文件布局和登录方式，运行[原生探针](tests/probe_codebuddy.py)。只支持文字对话，不开放工具、文件或任务执行。
+工作台先查系统命令、常用安装位置，再查 `.local/codebuddy/`。项目内安装不修改 PATH。更新[固定版本](vendor/codebuddy.py)时核实每个平台的归档名称、大小、SHA-256、文件布局和登录方式，运行[原生探针](tests/probe_codebuddy.py)。每轮通过独立的 MCP 进程使用工作台工具，支持配置、自动任务与委派回报。不会将工作目录交给 CLI，也不开放 CLI 内置的文件、终端工具或其他 MCP。登录检测不会发起业务轮次。对话和自动任务使用本机 CLI 的账号和模型。
 
-### 新增文字助手
+### 新增本机助手
 
-1. 继承 [TextCLI](sessions/agent_cli.py)，提供稳定的标识、显示名、检查、发送和取消能力。在 `registered()` 中注册一次。只支持手动安装的适配器提供官方说明链接和登录提示即可。
+1. 只做文字对话时继承 [TextCLI](sessions/agent_cli.py)，需要工具与自动任务时继承同文件的 `ToolCLI`。提供稳定的标识、显示名、检查、发送和取消能力。在 `registered()` 中注册一次。只支持手动安装的适配器提供官方说明链接和登录提示即可。
 2. 可选安装器提供 `current_package` 和 `install`，使用[共用安装流程](vendor/native.py)，不要接受用户输入的下载命令。授权由官方程序完成，返回后重新核验。
 3. 发送前调用一次 `before_send()`。只有确认取消才抛出 `Cancelled`，否则保留结果未知供本人核对。不要把命令行参数、工具凭据、另一助手的会话或错误原文交给模型。
-4. 运行[多助手测试](tests/test_conversations.py)和自己的隔离探针。已在运行的目标和持久队列需要保留旧标识。需要工具或自动任务的适配器必须另行实现对应的授权、交付和锁语义。
+4. 运行[多助手测试](tests/test_conversations.py)和自己的隔离探针。已在运行的目标和持久队列需要保留旧标识。工具助手复用 [ToolSession](sessions/tool_session.py) 与 [ToolTurn](sessions/tool_turn.py)。适配器只翻译协议并传递本轮 MCP 配置，在逐次许可请求中核对原生会话、调用标识、工具名与原始参数，调用 `tools.confirm`。不能限定工具来源或单次批准时请保留文字模式。再按[工具助手测试](tests/test_codebuddy_tasks.py)核对订阅撤权、失败恢复、旧消息权限和事项锁。
 
 ### GitLab 与钉钉
 

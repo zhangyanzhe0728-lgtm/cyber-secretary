@@ -41,7 +41,7 @@ FIELDS = {
     'data.project': ('项目', '执行任务的项目，未选择时为空字符串。'),
     'data.threadId': ('子任务会话 ID', '发布回报的 Agent 会话 ID。'),
     'data.jobId': ('子任务处理 ID', '发布回报时子任务正在处理的消息 ID。'),
-    'data.turnId': ('子任务轮次 ID', '发布回报的 Codex 轮次 ID。'),
+    'data.turnId': ('子任务轮次 ID', '发布回报的助手轮次 ID。'),
     'data.callerJobId': ('发起方处理 ID', '发起方当时处理的事件或任务 ID，可为空。'),
     'data.ownerReplyTo': ('本人继续处理的原回报 ID', '工作台继续处理时所针对的回报 ID。按已核实的各轮回报追溯交付限制，不额外授权。'),
     'data.targetThreadId': ('调用方会话 ID', '接收回报的调用方会话 ID。'),

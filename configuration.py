@@ -24,8 +24,12 @@ class ConfigurationConflict(ValueError):
 
 
 def validate_config(document: dict) -> dict:
-    if not isinstance(document, dict) or set(document) - {'eventHandlingRules','extensions'} != {'revision', 'dingtalk', 'sources', 'subscriptions', 'secretary', 'agentTools'}:
+    if not isinstance(document, dict) or set(document) - {'eventHandlingRules','extensions','automationProvider'} != {'revision', 'dingtalk', 'sources', 'subscriptions', 'secretary', 'agentTools'}:
         raise ValueError('配置需要 revision、dingtalk、sources、subscriptions、secretary、agentTools，请刷新页面后重试')
+    if 'automationProvider' in document:
+        from sessions.agent_cli import registered
+        if document['automationProvider'] not in [cli.key for cli in registered() if not cli.text_only]:
+            raise ValueError('请选择支持自动任务的助手')
     validate_settings(document['secretary'])
     validate_event_handling(document.get('eventHandlingRules', {}))
     validate_agent_tools(document['agentTools'])

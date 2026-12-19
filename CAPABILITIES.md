@@ -14,7 +14,7 @@
 ## 需要时再接入
 
 - [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) 用于对话和自动任务。周报提醒和会议待办无需额外接入。
-- [CodeBuddy Code](https://www.workbuddy.cn/docs/cli/installation) 可在右上角选择，用于文字对话。两边的聊天内容不会自动互传。
+- [CodeBuddy Code](https://www.workbuddy.cn/docs/cli/installation) 可单独用于对话、配置、工作台工具、自动任务和委派。右上角切换对话助手，在「秘书配置」选择自动任务助手。两边的聊天内容不会自动互传。
 - [钉钉 CLI](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71) 用于接收消息。取得企业授权后在会话里按需安装并登录。手动接入见[扩展手册](EXTENDING.md#gitlab-与钉钉)。
 - [GitLab 访问令牌](https://docs.gitlab.com/user/profile/personal_access_tokens/) 用于内置 GitLab 事件源。按项目授予必要的读取权限，无需另装 CLI。
 - [Context7 MCP](https://context7.com/docs/installation) 可查公开开发文档。服务地址为 `https://mcp.context7.com/mcp`。例如“建一个文档查询入口，我提交库名和问题时，帮我找一个最小用法示例”。

@@ -27,6 +27,7 @@ class SetupAttempt:
         self.lock = threading.Lock()
         self.worker = None
         self.fresh_until = 0
+        self.generation = 0
         self.offered = self.deferred = None
         self.cancel = threading.Event()
         self.reopen = threading.Event()
@@ -66,6 +67,16 @@ class SetupAttempt:
             self._start(action)
             return dict(self.state, started=True) if action != 'check' else self.state.copy()
 
+    def connection_lost(self, generation, phase):
+        """自动轮次也会发现登录失效。并发检测或重新登录已经开始时，旧轮次不能覆盖新状态。"""
+        with self.lock:
+            if self.worker or generation != self.generation or phase not in ('login', 'missing'):
+                return
+            if phase == 'missing' and (not self.installer or not self.installer.current_package()):
+                phase = 'unsupported'
+            self.fresh_until = 0
+            self.state = {'phase': phase, 'attempt': secrets.token_hex(12), 'disconnected': True}
+
     def consume_check(self, attempt):
         """仅复用一次刚完成的握手。过期时由工作台发起可撤回的复查。"""
         with self.lock:
@@ -89,6 +100,7 @@ class SetupAttempt:
         return self.handle({'action': 'status'})
 
     def _start(self, action, reserved=False):
+        self.generation += 1
         self.fresh_until = 0
         self.cancel.clear()
         self.reopen.clear()

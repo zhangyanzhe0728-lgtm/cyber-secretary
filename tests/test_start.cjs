@@ -13,13 +13,15 @@ async function start(){
   const scratch=fs.mkdtempSync(path.join(tmpRoot,'starter-ui-'));
   const python=process.env.PYTHON||'python';
   const groups=process.argv.includes('--group-watch'),guidance=process.argv.includes('--guidance');
+  const buddy=process.argv.includes('--codebuddy');
   const unsent=process.argv.includes('--unsent');
   const recovery=unsent||process.argv.includes('--recovery');
   const connections=recovery||process.argv.includes('--connections');
   const first=process.argv.find(arg=>arg.startsWith('--first='))?.slice(8)||'';
   const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
     {cwd:root,stdio:['ignore','pipe','inherit'],windowsHide:true,env:{...process.env,
-      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:first,
+      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:buddy?'codebuddy':first,
+      SECRETARY_UI_TOOL_TASKS:buddy?'1':'0',
       SECRETARY_UI_GROUP_WATCH:groups||guidance?'1':'0',SECRETARY_UI_GUIDANCE:guidance?'1':'0'}});
   let browser;
   try{
@@ -48,7 +50,7 @@ async function start(){
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
     if(first){
       const cx='当前使用 Codex',cb='当前使用 CodeBuddy';
-      const states={empty:['codex','选择一个助手，安装并登录。'],both:['codex',cx+'，右上角可切换'],
+      const states={empty:['codex','选择一个助手，安装并登录。'],both:['codex',cx],
         codebuddy:['codebuddy',cb],login:['codebuddy','选择一个助手，完成连接。'],codexOnly:['codex',cx],
         buddyOnly:['codebuddy',cb],limited:['codebuddy',cb]};
       if(first==='slow'){
@@ -77,7 +79,7 @@ async function start(){
         await page.reload();
         await page.waitForFunction(()=>conversation.provider==='codex'&&!conversation.textOnly&&
           !firstUse.detecting()&&!connections.busy()&&firstUse.mode()==='chatgpt'&&
-          document.querySelector('#start-caption').textContent.includes('右上角可切换'),null,{timeout:12000});
+          document.querySelector('#start-caption').textContent==='当前使用 Codex',null,{timeout:12000});
         assert.equal(await page.evaluate(()=>window.recommendations),2);
         assert.deepEqual(errors,[]);
         console.log('慢连接的推荐与编辑保护通过');
@@ -106,7 +108,7 @@ async function start(){
       if(first==='empty'||first==='login'){
         const before=await get('config');
         const pick=page.locator('#assistant-start [data-assistant=codebuddy]');
-        assert.match(await pick.innerText(),first==='empty'?/安装并登录/:/仅对话.*\n登录/);
+        assert.match(await pick.innerText(),first==='empty'?/安装并登录/:/对话与自动任务.*\n登录/);
         assert.match(await page.innerText('#assistant-start [data-assistant=codex]'),/安装并登录/);
         if(first==='login'){
           await page.click('#first-flag');
@@ -172,8 +174,32 @@ async function start(){
       }
       await page.click('#chat-settings');await page.waitForSelector('#conversation-select:enabled');
       await snap('settings-'+first);
+      if(first==='both'){
+        // 未启用时也能固定执行助手，第一次从另一家发消息不得覆盖显式选择。
+        await page.setViewportSize({width:1366,height:900});
+        await page.click('#conversation-choices [data-assistant=codebuddy]');
+        await page.click('#conversation-select');
+        await page.waitForFunction(()=>conversation.provider==='codebuddy'&&!connections.busy()&&firstUse.mode()==='ready');
+        await page.click('nav [data-view=secretary]');
+        await page.waitForSelector('#automation-choices input[value=codebuddy]:checked');
+        await page.check('#automation-choices input[value=codex]');
+        await page.click('#secretary-form [type=submit]');
+        await page.waitForFunction(()=>config.automationProvider==='codex'&&!config.secretary.enabled);
+        assert.equal((await get('config')).automationProvider,'codex');
+        await page.click('nav [data-view=secretary-chat]');
+        await page.fill('#owner-text','核对本次对话的助手');
+        await page.click('#owner-send:enabled');
+        await page.waitForFunction(()=>config.secretary.enabled);
+        assert.equal((await get('config')).automationProvider,'codex');
+        assert.equal((await get('secretary/history?provider=codebuddy')).items.length,1);
+      }
       assert.deepEqual(errors,[]);
       console.log('新工作台首屏通过',first);
+      return;
+    }
+    if(buddy&&!groups&&!guidance){
+      await require('./test_codebuddy.cjs')({url,page,snap,get,errors});
+      assert.deepEqual(errors,[]);
       return;
     }
     if(connections){
@@ -183,12 +209,12 @@ async function start(){
       return;
     }
     if(guidance){
-      await require('./test_guidance.cjs')({url,page,snap,get,errors});
+      await require('./test_guidance.cjs')({url,page,snap,get,errors,buddy});
       assert.deepEqual(errors,[]);
       return;
     }
     if(groups){
-      await require('./test_group_watch.cjs')({url,page,snap,get,errors});
+      await require('./test_group_watch.cjs')({url,page,snap,get,errors,buddy});
       assert.deepEqual(errors,[]);
       return;
     }
