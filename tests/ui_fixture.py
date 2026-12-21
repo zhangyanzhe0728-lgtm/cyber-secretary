@@ -93,8 +93,8 @@ class ChatFixture(CodeBuddy):
         before_send()
         if doc['event']['data'].get('text') == '模拟提交后连接中断':
             raise ConnectionIssue('protocol')
-        if reminders:
-            return simulate_reminder(tools.session, doc['event'])
+        if scenario:
+            return simulate_scenario(tools.session, doc['event'])
         if os.environ.get('SECRETARY_UI_TOOL_TASKS') == '1':
             event = doc['event']
             if event['type']=='owner.message':
@@ -215,18 +215,51 @@ def reminder_step(event, count, last):
                                  schedule=dict(schedule, zone='Asia/Shanghai'))
 
 
-def simulate_reminder(session, event):
+def workflow_step(event, count, last):
+    """仅替代模型的决策。流程卡、接收范围、试配与原信更新走工作台服务。"""
+    if not count:
+        return 'get_event_definition', dict(type=event['type'])
+    if event['type'] == 'owner.message':
+        if count == 1:
+            return 'inspect_setup', {}
+        if count == 2:
+            text = event['data']['text']
+            params = dict(baseRevision=last['baseRevision'], mode='workflow')
+            if text == '请帮我改通知':
+                params.update(workflow='writing', answers=dict(name='例会通知'))
+            elif text == '请优先评审交互':
+                params.update(workflow='review', answers=dict(focus='interaction'))
+            return 'propose_setup', params
+        return '可以先体验示例，再按需要配置。'
+    assert event['type'] in ('manual.request', 'inbox.responded')
+    if count == 1:
+        return 'ext_local_read_case', {}
+    if count == 2:
+        if last['canComplete']:
+            state, body = 'done', '你已确认这份通知。'
+        elif not last['case']:
+            state, body = 'attention', '各位同事，例会安排在周三上午。'
+        elif event['data']['text'] == '改到下午':
+            state, body = 'working', '请补充具体时间。'
+        else:
+            state, body = 'attention', '各位同事，例会改到周三下午三点。'
+        return 'ext_local_update_case', dict(receipt=last['receipt'], title='例会通知', body=body, state=state)
+    assert last['messageId'] and last['version']
+    return '已更新原信。'
+
+
+def simulate_scenario(session, event):
     value = None
     for count in range(4):
-        step = reminder_step(event, count, value)
+        step = scenario(event, count, value)
         if isinstance(step, str):
             return step
         name, arguments = step
         value = bridge_call(session, name, **arguments)
 
 
-def model_reminder(prompt, count, messages):
-    step = reminder_step(prompt['event'], count, json.loads(messages[-1]['content']) if count else None)
+def model_scenario(prompt, count, messages):
+    step = scenario(prompt['event'], count, json.loads(messages[-1]['content']) if count else None)
     return None if isinstance(step, str) else step
 
 
@@ -341,8 +374,8 @@ def respond(session, method, params, timeout=None):
     assert method == 'turn/start' and params['threadId'] == session.thread_id
     event = json.loads(params['input'][0]['text'])
     turn = event['id']
-    if reminders:
-        finish(session,turn,simulate_reminder(session,event))
+    if scenario:
+        finish(session,turn,simulate_scenario(session,event))
         return dict(turn=dict(id=turn))
     if event['type']=='dingtalk.message.received':
         assert event['data']['messageId']=='mock-message'
@@ -415,6 +448,8 @@ def finish(session,turn,text):
 
 if __name__ == '__main__':
     reminders = os.environ.get('SECRETARY_UI_REMINDERS') == '1'
+    workflows = os.environ.get('SECRETARY_UI_WORKFLOWS') == '1'
+    scenario = workflow_step if workflows else reminder_step if reminders else None
     if '--config' not in sys.argv or Path(sys.argv[sys.argv.index('--config') + 1]).exists():
         raise SystemExit('仅允许使用全新的测试配置')
     if os.environ.get('SECRETARY_UI_CONTROL') == 'stdin':
@@ -435,13 +470,24 @@ if __name__ == '__main__':
         demo.installed = demo.logged_in = False
         directory = demo.mocks()
         directory.enter_context(patch('integrations.dingtalk.DingTalkStream.start', stream_start))
+    if workflows:
+        from dataclasses import replace
+        from events import adapters
+        demo = BrowserDirectory()
+        demo.installed = demo.logged_in = False
+        directory = demo.mocks()
+        # 浏览器只核对来源、试配结果与确认后的授权，不连接任何项目或消息流。
+        directory.enter_context(patch.dict(os.environ, SECRETARY_UI_PROJECT='offline-fixture-only'))
+        directory.enter_context(patch.dict(adapters.sources, gitlab=replace(adapters.sources['gitlab'], poll=lambda *_: ())))
+        directory.enter_context(patch('integrations.gitlab_reader._client', side_effect=AssertionError('仅试配，不访问项目')))
     if os.environ.get('SECRETARY_UI_MODEL') == '1':
         from probe_model import serve_model, MemoryVault
-        directory = ExitStack()
+        if not isinstance(directory, ExitStack):
+            directory = ExitStack()
         directory.enter_context(patch('sessions.model_store.SystemVault', return_value=MemoryVault()))
         model = serve_model(directory)
-        if reminders:
-            model.next_call = model_reminder
+        if scenario:
+            model.next_call = model_scenario
         model.secret = 'browser-fixture-only'
         print('MODEL_PORT=' + str(model.server_port), flush=True)
     if reminders or os.environ.get('SECRETARY_UI_TOOL_TASKS') == '1':

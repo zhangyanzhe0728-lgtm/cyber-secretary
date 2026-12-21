@@ -158,9 +158,12 @@ def mcp_config(servers, agent_tools=(), bridge=None, *, secretary=False):
     approvals = {'reply_to_origin': {'approval_mode': 'approve'}} if origin else {}
     if secretary and bridge:
         for t in definitions:
-            if (t.get('local') and t.get('subscriptionOnly') and t.get('allowSubscriptionApproval')
-                    and t['name'] in events.get('_autoApproved', [])):
-                approvals[t['name']] = {'approval_mode':'approve'}
+            if t.get('local') and t.get('subscriptionOnly') and t.get('allowSubscriptionApproval'):
+                if t['name'] in events.get('_autoApproved', []):
+                    approvals[t['name']] = {'approval_mode':'approve'}
+                elif t.get('readOnlyHint'):
+                    # 只读仍可能把项目内容交给模型。显式订阅审批优先于客户端只读默认值。
+                    approvals[t['name']] = {'approval_mode':'prompt'}
     if (secretary and bridge and events.get('_groupNotice')
             and any(t['name'] == 'ext_local_group_notice' and t.get('local') and t.get('subscriptionOnly')
                     for t in definitions)):

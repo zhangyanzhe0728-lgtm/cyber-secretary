@@ -10,11 +10,11 @@ from events.routing import evaluate
 from guide import prepare, inspect_plan
 from vendor.dingtalk import installed
 from . import dingtalk_notices as notices
-from . import setup_schedule
+from . import case_tools, setup_schedule
 
 CONNECTORS = ('gitlab', 'dingtalk', 'mcp', 'tools', 'subscriptions')
 LOCAL = {'send_inbox_message': 'send_inbox_message', notices.SELF_PUBLIC: notices.SELF_NAME,
-         notices.PUBLIC: notices.NAME}
+         notices.PUBLIC: notices.NAME, **dict(zip(case_tools.NAMES, case_tools.LOCAL))}
 PROTECTED = CHAT_SUBSCRIPTION['id']
 
 
@@ -34,7 +34,7 @@ def safe_source(source):
 
 
 def safe_subscription(sub):
-    item = {k: deepcopy(sub[k]) for k in ('id','name','match','tools','rules','delivery','enabled','autoTools','noticePerEvent') if k in sub}
+    item = {k: deepcopy(sub[k]) for k in ('id','name','match','tools','rules','delivery','enabled','autoTools','noticePerEvent','caseBinding') if k in sub}
     for key in ('groupTarget','selfTarget'):
         if key in sub:
             item[key] = {k:v for k,v in sub[key].items() if k != 'profile'}
@@ -87,7 +87,7 @@ def _pause(base, ids):
                            sources=[], samples=[], additions=[], external=[], blockers=[])
 
 
-def _build(base, raw, mode):
+def _build(base, raw, mode, *, bindings=False):
     if not isinstance(raw,dict) or set(raw) - {'subscriptions','sources','local','samples'}:
         raise ValueError('只提交 sources、subscriptions、samples 和需要的 local。登录、MCP 服务和新增执行权限由主人单独接入')
     plan = deepcopy(raw)
@@ -103,8 +103,11 @@ def _build(base, raw, mode):
     selected_tools = set()
     if PROTECTED in changed or any(not isinstance(key,str) or not key.strip() for key in changed):
         raise ValueError('只能配置有明确标识的业务订阅')
+    fields = {'id','name','match','tools','rules','delivery','selfTarget','groupTarget','autoTools','noticePerEvent'}
+    if bindings:
+        fields.update(('caseBinding','workflowDefaults'))
     for sub in plan['subscriptions']:
-        if (set(sub) - {'id','name','match','tools','rules','delivery','selfTarget','groupTarget','autoTools','noticePerEvent'}
+        if (set(sub) - fields
                 or not isinstance(sub.get('match'), dict) or not sub.get('name')
                 or not isinstance(sub.get('tools', []), list)
                 or not all(isinstance(t, str) for t in sub.get('tools', []))):
@@ -115,6 +118,8 @@ def _build(base, raw, mode):
         referenced.add(match['sourceId'])
         _bind_targets(sub, base)
         old = existing.get(sub['id'])
+        if not bindings and ((old and old.get('caseBinding')) or set(sub.get('tools', ())).intersection(case_tools.NAMES)):
+            raise ValueError('关联事项请使用流程模板试配，已有规则请在事件订阅中调整')
         if sub.get('delivery') == 'internal' and 'send_inbox_message' in sub.get('tools', []):
             if not old or 'send_inbox_message' not in old.get('tools', []):
                 sub.setdefault('autoTools', ['send_inbox_message'])
@@ -176,20 +181,45 @@ def _review(base, candidate, plan, tools, mode):
     subs = [s for s in candidate['subscriptions'] if s['id'] in event_ids]
     sources = {s['id']:s for s in candidate['sources']}
     source_ids = {s['match']['sourceId'] for s in subs}
+    projects = {s['caseBinding']['sourceId'] for s in subs if s.get('caseBinding', {}).get('kind') == 'gitlab'}
+    source_ids.update(projects)
     items = [safe_source(s) for s in candidate['sources'] if s['id'] in source_ids]
     blockers, external = [], []
     for item in items:
         if item['kind'] == 'timer':
             item['nextTick'] = next_tick(item['config'], datetime.now(timezone.utc))
         if item['kind'] == 'gitlab':
-            external.append('读取已绑定的 GitLab 项目 ' + item['project'])
+            if item['id'] not in projects:
+                external.append('读取已绑定的 GitLab 项目 ' + item['project'])
             if not item['credentialPresent']:
                 blockers.append('工作台未读到已绑定的 GitLab 令牌环境变量。请在本机配置后重启，勿把值发到会话')
         if item['kind'] == 'dingtalk':
-            external.append('接收钉钉事件，范围以已接入的会话和发送人为准')
+            if projects:
+                for chat in sources[item['id']]['config']['conversations']:
+                    members = '、'.join((m.get('name') or m['id']) + ' (' + m['id'] + ')' for m in chat.get('senders', []))
+                    channel = '仅 @我' if chat.get('onlyAtMe') else '包括未 @我'
+                    external.append(f"接收钉钉群 {chat.get('name','')} ({chat['id']}) · {channel} · {members or '全部成员（含新成员）'}")
+            else:
+                external.append('接收钉钉事件，范围以已接入的会话和发送人为准')
     uses_ding = any(i['kind']=='dingtalk' for i in items)
     for sub in subs:
         delivery = sub['delivery']
+        binding = sub.get('caseBinding')
+        if binding:
+            read, write = case_tools.NAMES
+            auto = sub.get('autoTools', [])
+            check = '自动核对事项' if read in auto else '每次核对事项需确认'
+            deliver = '自动更新本人站内信' if write in auto else '每次更新本人站内信需确认'
+            external.append('「' + (sub.get('name') or sub['id']) + '」' + check + '，' + deliver + '。处理可能消耗模型用量。')
+            if binding['kind'] == 'gitlab':
+                project = sources[binding['sourceId']]['config']
+                resource = ('合并请求的代码差异' if project['feed'] == 'merge_requests' else
+                            '失败任务及脱敏日志片段' if binding.get('includeLogs') else '流水线和任务状态，不读取日志')
+                external.append(f"允许将 {project['url'].rstrip('/')}/{project['project']} 的{resource}交给执行助手。")
+                if binding.get('includeLogs'):
+                    external.append('自动脱敏无法识别所有敏感信息，请核实日志可交给所选模型。')
+            elif binding['kind'] == 'event':
+                external.append('手动提交的正文和对应的本人反馈将交给执行助手。')
         if delivery in ('self','group'):
             uses_ding = True
             target = sub['selfTarget'] if delivery=='self' else sub['groupTarget']

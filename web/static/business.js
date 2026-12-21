@@ -3,6 +3,13 @@ let draft=null,subFilter={source:'',type:''},subBack=null;
 const policies={ask:'按次确认',origin:'引用回复原群',internal:'仅内部处理',group:'预授权指定群通知',self:'仅通知钉钉本人'};
 const noticeTool='ext_local_group_notice';
 const selfNoticeTool='ext_local_self_notice';
+const caseTools={ext_local_read_case:'核对当前事项',ext_local_update_case:'更新本人站内信'};
+function caseApproval(sub,name){
+  return sub.autoTools?.includes(name)?'自动':'按次确认';
+}
+function caseAuthorizations(sub){
+  return sub.tools.map(name=>caseTools[name]+' · '+caseApproval(sub,name)).join('，');
+}
 function selfLabel(t){
   const account=config.dingtalk.accounts.find(a=>a.id===t?.accountId&&a.profile===t.profile);
   return account?account.name+' → 我（本人单聊）':'未绑定有效本人账号';
@@ -45,7 +52,8 @@ function renderSubscriptions(){
     <div class="line">${cmd('编辑','editSub',s.id)}${cmd('试配','testSub',s.id)}${cmd('复制','copySub',s.id)}</div></header>
     <div class="columns"><div><small>匹配条件</small>${groups.length?groups.map(g=>esc(g.rows.map(r=>{const val=r.value;return (eventType(m.type).fields.find(f=>f.path===r.path)?.name||r.path)+' '+(val?.keywords?.join('、')||val?.pattern||(val?.op==='between'?val.min+' 至 '+val.max:JSON.stringify(val)))}).join(g.mode==='all'?' 且 ':' 或 '))).join('<br>且 '):'接收该来源的全部此类事件'}</div>
     <div><small>业务规则 · ${s.rules?.length||0} 组</small>${esc(s.rules?.map(g=>g.title).join(' · ')||'遵循事件通用规则')}</div>
-    <div><small>工具与交付</small>${esc(s.tools?.join('、')||'会话可用工具')} · ${esc(policies[s.delivery||'ask'])}
+    <div><small>工具与交付</small>${esc(s.caseBinding?caseAuthorizations(s):s.tools?.join('、')||'会话可用工具')} · ${esc(policies[s.delivery||'ask'])}
+    ${s.caseBinding?caseLogs(s.caseBinding)+caseScope(s.caseBinding):''}
     ${s.autoTools?.includes('send_inbox_message')?'<br>'+pill('站内信可自动发送'):''}
     ${s.groupTarget?'<br>'+pill(noticeLabel(s.groupTarget)):''}
     ${s.selfTarget?'<br>'+pill(selfLabel(s.selfTarget)):''}
@@ -162,11 +170,13 @@ function begin(id,source,copy=false,step=0){
   if(s)Object.assign(draft.current,{groups:asGroups(s.match),rules:s.rules||[],tools:s.tools||[],grants:copy?[]:s.grants||[],delivery:eventType(s.match.type)?.restricted?'internal':copy?'ask':s.delivery||'ask',replyMode:s.replyMode||(s.delivery==='origin'||s.grants?.length?'parts':'single')});
   if(!copy&&s?.autoTools?.includes('send_inbox_message'))draft.current.autoInbox=true;
   if(!copy&&s?.noticePerEvent)draft.noticePerEvent=true;
-  if(copy)draft.current.tools=draft.current.tools.filter(t=>t!==selfNoticeTool&&t!==noticeTool);
+  if(!copy&&s?.caseBinding)Object.assign(draft.current,{caseBinding:s.caseBinding,autoTools:s.autoTools||[],revokeLogs:false});
+  if(copy)draft.current.tools=draft.current.tools.filter(t=>t!==selfNoticeTool&&t!==noticeTool&&!Object.hasOwn(caseTools,t));
   if(draft.existing)draft.initialInputs=subscriptionInputs();
   markDirty('subscriptions');openWizard();
 }
 actions.editSub=id=>begin(id);actions.copySub=id=>begin(id,null,true);actions.testSub=id=>begin(id,null,false,3);
+actions.caseAccess=id=>{if(subBy(id)?.caseBinding)begin(id,null,false,2)};
 actions.newSub=id=>begin(null,id);
 actions.toggleSub=async id=>{
   if(!subBy(id).enabled){begin(id,null,false,3);return}
@@ -176,9 +186,9 @@ actions.toggleSub=async id=>{
 $('#add-subscription').onclick=()=>draft?openWizard():begin();
 function stepOne(d,source){
   return `<label>订阅名称<input id="subname" value="${esc(draft.name)}" required placeholder="例如 研发群会议纪要"></label>
-  <div class="form-grid"><label>事件源<select id="origin">${config.sources.filter(s=>s.kind!=='owner-chat').map(s=>option(s.id,s.name+' · '+s.id,d.match.sourceId)).join('')}</select></label>
-  <label>事件类型<select id="etype">${eventTypes.filter(t=>supportsEvent(source,t)||t.type===d.match.type).map(t=>option(t.type,t.name,d.match.type)).join('')}</select></label></div>
-  <div class="line">${cmd('＋ 添加来源','supplement','sources')}<small>${esc(draft.id)}</small></div>
+  <div class="form-grid"><label>事件源<select id="origin" ${d.caseBinding?'disabled':''}>${config.sources.filter(s=>s.kind!=='owner-chat').map(s=>option(s.id,s.name+' · '+s.id,d.match.sourceId)).join('')}</select></label>
+  <label>事件类型<select id="etype" ${d.caseBinding?'disabled':''}>${eventTypes.filter(t=>supportsEvent(source,t)||t.type===d.match.type).map(t=>option(t.type,t.name,d.match.type)).join('')}</select></label></div>
+  <div class="line">${d.caseBinding?'如需更换来源或事件，请回到秘书会话重新核对授权。':cmd('＋ 添加来源','supplement','sources')}<small>${esc(draft.id)}</small></div>
   ${scopeNotice(d,source)}`;
 }
 function scopeNotice(d,s){
@@ -215,18 +225,46 @@ function rowEditor(d,row,i,j){
   return `<div class="clause" data-i="${i}" data-j="${j}"><select aria-label="条件字段" data-bind="field">${fields.map(f=>option(f.path,f.name,path)).join('')}</select>${editor}${cmd('移除','removeRow',i+','+j,'quiet')}</div>`;
 }
 function stepTwo(d){
-  return `<div class="line"><h3>匹配条件</h3>${cmd('＋ 添加条件组','group')}</div>
-  ${d.groups.map((g,i)=>`${i?'<small>且</small>':''}<div class="box"><div class="line"><select aria-label="组内条件" data-mode="${i}">${option('all','全部满足',g.mode)}${option('any','满足任一',g.mode)}</select>${cmd('＋ 添加条件','row',i)}</div>${g.rows.map((row,j)=>rowEditor(d,row,i,j)).join('')}</div>`).join('')||scopeNotice(d,sourceBy(d.match.sourceId))}
+  const filters=d.caseBinding?.originSubscriptionId?`<h3>匹配条件</h3>
+    <p>仅处理原事项的本人反馈。${esc(setupConditions(JSON.parse(draft.original).match))}</p>`:
+    `<div class="line"><h3>匹配条件</h3>${cmd('＋ 添加条件组','group')}</div>
+    ${d.groups.map((g,i)=>`${i?'<small>且</small>':''}<div class="box"><div class="line"><select aria-label="组内条件" data-mode="${i}">${option('all','全部满足',g.mode)}${option('any','满足任一',g.mode)}</select>${cmd('＋ 添加条件','row',i)}</div>${g.rows.map((row,j)=>rowEditor(d,row,i,j)).join('')}</div>`).join('')||scopeNotice(d,sourceBy(d.match.sourceId))}`;
+  return `${filters}
   <div class="line"><h3>业务规则</h3>${cmd('＋ 添加规则组','rule')}</div>
   ${d.rules.map((g,i)=>`<div class="box"><div class="line"><input required aria-label="规则标题" data-title="${i}" placeholder="规则标题" value="${esc(g.title)}">${cmd('上移','up',i)}${cmd('复制','clone',i)}${cmd('删除','delRule',i)}</div>
   <textarea required aria-label="规则正文" data-lines="${i}" rows="5" placeholder="每行一条，写明受托人、执行要求与回报方式">${esc(g.rules.join('\n'))}</textarea></div>`).join('')}
   <details><summary>查看通用规则</summary>${pretty(currentEventRules(eventType(d.match.type)))}</details>`;
 }
+function caseLogs(binding){
+  if(typeof binding?.includeLogs!=='boolean')return '';
+  return `<div data-log-scope>${binding.includeLogs?'可读取失败任务的脱敏日志摘要':'不读取任务日志'}</div>`;
+}
+function editedBinding(d,binding=d.caseBinding){
+  // 范围以原订阅为上限。只在用户明确撤销时生成一份更窄的授权。
+  return binding?.includeLogs===true&&d.revokeLogs?{...binding,includeLogs:false}:binding;
+}
+function caseScope(binding){
+  const origin=subBy(binding.originSubscriptionId),source=sourceBy(binding.sourceId);
+  const labels=[source&&source.name+' · '+source.config.project,origin&&'仅限原订阅「'+origin.name+'」的回复',
+    binding.includeLogs?'包含日志片段':'',binding.confirmLabel?'本人确认「'+binding.confirmLabel+'」':'',
+    binding.startStates?.length?'开始状态 '+binding.startStates.join('、'):'',
+    binding.finishStates?.length?'结束状态 '+binding.finishStates.join('、'):''].filter(Boolean);
+  return `<details><summary>事项授权范围</summary>${esc(labels.join(' · '))}${pretty(binding)}</details>`;
+}
 function stepThree(d,source){
+  if(d.caseBinding)return `<h3>${esc(draft.name)} · 自动授权</h3>
+    <p>仅在本订阅范围内自动调用勾选的工具。取消勾选后改为按次确认。</p>
+    ${d.tools.map(name=>`<label class="check"><input type="checkbox" data-case-auto="${esc(name)}"
+      ${d.autoTools.includes(name)?'checked':''}>${esc(caseTools[name])}</label>`).join('')}
+    ${d.caseBinding.includeLogs===true?`<h3>读取范围</h3>
+      <label class="check"><input type="checkbox" data-case-logs ${d.revokeLogs?'':'checked'}>允许读取失败任务的脱敏日志摘要</label>
+      <p class="muted">取消勾选并保存即可撤销日志权限，自动授权设置保持不变。</p>`:caseLogs(d.caseBinding)}
+    ${caseScope(editedBinding(d))}
+    <p class="muted">${esc(policies[d.delivery])}。若要更换来源或扩大读取范围，请在秘书会话重新试配。</p>`;
   const labels=Object.fromEntries([...builtinToolChoices,...config.agentTools].map(t=>[t.name||t.id,t.displayName]));
   for(const tool of registry.tools)labels[localName(tool.name)]=tool.displayName||tool.name;
   const limited=eventType(d.match.type)?.restricted;
-  const tools=d.delivery==='self'?[selfNoticeTool]:(limited?registry.tools.map(t=>localName(t.name)):[...builtinToolChoices.map(t=>t.id),...config.agentTools.map(t=>t.name),...extensionNames(),...d.tools]).filter(t=>t!==selfNoticeTool);
+  const tools=d.delivery==='self'?[selfNoticeTool]:(limited?registry.tools.map(t=>localName(t.name)):[...builtinToolChoices.map(t=>t.id),...config.agentTools.map(t=>t.name),...extensionNames(),...d.tools]).filter(t=>t!==selfNoticeTool&&!Object.hasOwn(caseTools,t));
   const account=config.dingtalk.accounts.find(a=>a.id===source.config.accountId);
   const grantable=source.kind==='dingtalk'&&!eventType(d.match.type)?.conversationScope;
   const canNotify=!limited&&!eventType(d.match.type)?.conversationScope&&d.match.type!=='agent.report';
@@ -273,7 +311,7 @@ function stepThree(d,source){
 }
 function stepFour(d,source){
   draft.sample??=JSON.stringify(subscriptionExample(d),null,2);
-  return scopeNotice(d,source)+`<div class="line">${cmd('示例','sample','yes')}${cmd('其他来源反例','sample','no')}${cmd('最近同类事件','sample','last')}${cmd('运行试配','simulate','','primary')}</div>
+  return scopeNotice(d,source)+caseLogs(editedBinding(d))+`<div class="line">${cmd('示例','sample','yes')}${cmd('其他来源反例','sample','no')}${cmd('最近同类事件','sample','last')}${cmd('运行试配','simulate','','primary')}</div>
   <textarea id="sample" aria-label="试配样本" rows="8">${esc(draft.sample)}</textarea>
   <small>仅本地匹配，不调用模型、创建任务或发送消息。反例只检验来源隔离。要核对筛选条件，请在示例中改一个字段再试配。</small>
   <div id="test-result"></div><details><summary>查看本次生效规则</summary>${pretty([...currentEventRules(eventType(d.match.type)),...d.rules])}</details>`;
@@ -359,6 +397,11 @@ $('#wizard').onchange=e=>{
     d.tools=[...$('#wizard').querySelectorAll('[data-needed]:checked')].map(c=>c.dataset.needed);
     d.grants=d.grants.filter(g=>d.tools.includes(g.tool));
     if(!d.tools.includes('send_inbox_message'))d.autoInbox=false;
+  }else if(k.caseLogs!==undefined&&d.caseBinding?.includeLogs===true){
+    d.revokeLogs=!el.checked;
+  }else if(d.caseBinding&&k.caseAuto){
+    d.autoTools=[...$('#wizard').querySelectorAll('[data-case-auto]:checked')].map(c=>c.dataset.caseAuto);
+    return;
   }else if(el.id==='auto-inbox'){
     d.autoInbox=el.checked;
   }else if(el.id==='delivery'){
@@ -403,6 +446,10 @@ actions.step=async n=>{
   draft.step=+n;openWizard();
 };
 actions.keep=()=>{$('#wizard').close();renderSubscriptions()};
+actions.saveOff=(_,button)=>{
+  if(draft?.step===3&&$('#wizard').open&&button.form===$('#wizard form')&&button.form.reportValidity())
+    return finish(false);
+};
 actions.abandon=()=>{if(confirm('确认放弃本次订阅修改？')){draft=null;clearDirty('subscriptions');actions.keep()}};
 actions.supplement=view=>{actions.keep();$('button[data-view="'+view+'"]').click()};
 actions.group=()=>{current().groups.push({mode:'all',rows:[firstRow()]});openWizard()};
@@ -456,6 +503,13 @@ function assemble(enabled){
   if(groups.length)match.$groups=groups;
   if(draft.existing){
     const old=JSON.parse(draft.original);
+    if(old.caseBinding){
+      if(match.sourceId!==old.match.sourceId||match.type!==old.match.type)throw Error('来源或事件变化，请在秘书会话重新试配。');
+      const result={...old,name:sub.name,enabled,rules,caseBinding:editedBinding(current(),old.caseBinding),
+        match:JSON.stringify(groups)===JSON.stringify(asGroups(old.match))?old.match:match};
+      if(current().autoTools.length||old.autoTools)result.autoTools=[...current().autoTools];
+      return result;
+    }
     if(JSON.stringify(groups)===JSON.stringify(asGroups(old.match))&&match.sourceId===old.match.sourceId&&match.type===old.match.type)
       sub.match=old.match;
   }
@@ -486,8 +540,10 @@ async function finish(enabled){
     if(sub.delivery==='origin'&&!grantCount)throw Error('请明确原群授权');
     if(sub.selfTarget&&!confirm('确认授权每个命中事件仅通知 '+selfLabel(sub.selfTarget)+'？'))return;
     if(sub.groupTarget&&!confirm('确认授权每个命中事件自动发送一条通知到 '+noticeLabel(sub.groupTarget)+'？'))return;
-    if((!current().groups.length||!result.hit||result.conflict||grantCount)&&!confirm(
-       [!current().groups.length?'将接收「'+sourceBy(sub.match.sourceId).name+'」范围内的全部同类事件':'',!result.hit?'样本未命中':'',result.conflict?'多订阅交付冲突将挂起':'',grantCount?'原群预授权 '+grantCount+' 项':'','确认启用？'].filter(Boolean).join('\n')))return;
+    const restored=sub.caseBinding?(sub.autoTools||[]).filter(t=>!subBy(sub.id)?.autoTools?.includes(t)||(subBy(sub.id)?.enabled===false)):[];
+    if((!current().groups.length||!result.hit||result.conflict||grantCount||restored.length)&&!confirm(
+       [!current().groups.length?'将接收「'+sourceBy(sub.match.sourceId).name+'」范围内的全部同类事件':'',!result.hit?'样本未命中':'',result.conflict?'多订阅交付冲突将挂起':'',grantCount?'原群预授权 '+grantCount+' 项':'',
+         restored.length?'允许本订阅自动调用「'+restored.map(t=>caseTools[t]).join('、')+'」':'','确认启用？'].filter(Boolean).join('\n')))return;
   }
   const next=structuredClone(config);
   if(draft.existing){

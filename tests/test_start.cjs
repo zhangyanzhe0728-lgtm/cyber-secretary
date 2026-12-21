@@ -16,6 +16,7 @@ async function start(){
   const buddy=process.argv.includes('--codebuddy');
   const direct=process.argv.includes('--model-api');
   const reminders=process.argv.includes('--reminders');
+  const workflows=process.argv.includes('--workflows');
   let modelPort;
   const unsent=process.argv.includes('--unsent');
   const recovery=unsent||process.argv.includes('--recovery');
@@ -24,8 +25,9 @@ async function start(){
   const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
     {cwd:root,stdio:['pipe','pipe','inherit'],windowsHide:true,env:{...process.env,
       SECRETARY_UI_CONTROL:'stdin',
-      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:direct?'empty':buddy?'codebuddy':reminders?'both':first,
+      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:direct?'empty':buddy?'codebuddy':reminders||workflows?'both':first,
       SECRETARY_UI_REMINDERS:reminders?'1':'0',
+      SECRETARY_UI_WORKFLOWS:workflows?'1':'0',
       SECRETARY_UI_TOOL_TASKS:buddy||direct?'1':'0',SECRETARY_UI_MODEL:direct?'1':'0',
       SECRETARY_UI_GROUP_WATCH:groups||guidance?'1':'0',SECRETARY_UI_GUIDANCE:guidance?'1':'0'}});
   let browser;
@@ -56,6 +58,10 @@ async function start(){
       if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false,animations:'disabled'});
     };
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    if(workflows){
+      await require('./test_workflows.cjs')({url,page,snap,get,errors,buddy,scratch,modelPort});
+      return;
+    }
     if(reminders){
       await require('./test_reminders.cjs')({url,page,snap,get,errors,buddy,scratch,modelPort});
       return;

@@ -7,6 +7,7 @@ import time
 
 import httpx
 
+from events.registry import ToolRefused
 from .agent_cli import Cancelled, ConnectionIssue, RejectedRequest
 from .tool_turn import encoded
 
@@ -216,6 +217,7 @@ def converse(client, prompt, turn=None, authorize=lambda: None):
             system += '\n首先调用 get_event_definition，type 必须等于 event.type。收到规则后再处理本轮事件。'
     messages = [dict(role='system', content=system), dict(role='user', content=encoded(data))]
     seen = set()
+    refused = {}
     while True:
         offered = []
         if turn is not None:
@@ -237,13 +239,20 @@ def converse(client, prompt, turn=None, authorize=lambda: None):
             client.guard()
             turn.guard()
             authorize()
-            if not turn.confirm(name, args):
+            key = (name, encoded(args))
+            if key in refused:
+                result = refused[key]
+            elif not turn.confirm(name, args):
                 turn.guard()
                 result = {'error': '该操作未获允许，不能重试或声称已执行。'}
             else:
                 authorize()
                 try:
                     result = turn.invoke(name, args)
+                except ToolRefused as exc:
+                    # 调度器已记录失败。只阻止本轮重复执行原请求，其他调用仍需各自核权。
+                    result = refused[key] = dict(error=str(exc), retryable=False,
+                                                 note='本次请求已拒绝，不要重试或声称成功。')
                 except Exception:
                     # 失败可能发生在真实操作之后，不给模型自动重试的机会。
                     raise ConnectionIssue('tools') from None

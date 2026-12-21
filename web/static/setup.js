@@ -6,7 +6,8 @@ const setupCard=document.createElement('section');
 setupCard.id='setup-review';
 setupCard.setAttribute('aria-label','会话配置方案');
 const setupLabels={complete_agent_task:'确认事项完成并释放会话',send_inbox_message:'发送站内信',ext_local_group_notice:'钉钉群通知',ext_local_self_notice:'钉钉本人通知',
-  self_notice:'钉钉本人通知',group_notice:'钉钉群通知',get_event_definition:'查询事件规则'};
+  self_notice:'钉钉本人通知',group_notice:'钉钉群通知',get_event_definition:'查询事件规则',
+  ...caseTools};
 function setupSource(source){
   if(!source)return '已接入来源';
   const cfg=source.config;
@@ -39,7 +40,7 @@ function setupEntry(s,review){
   const conditions=setupConditions(s.match);
   const inbox=s.tools?.includes('send_inbox_message')
     ?(s.autoTools?.includes('send_inbox_message')?'本订阅可自动写入，无需逐次确认':(nativeProvider(conversation.automationProvider)?'写入时沿用会话审批设置':'每次写入先征得你的同意')):'';
-  const grant=inbox&&review.additions.includes('send_inbox_message')?'启用站内信工具，'+inbox:inbox;
+  const grant=s.caseBinding?caseAuthorizations(s):inbox&&review.additions.includes('send_inbox_message')?'启用站内信工具，'+inbox:inbox;
   const canAdjust=inbox&&s.delivery==='internal'&&!review.blockers.length;
   const adjust=canAdjust?(s.autoTools?.includes('send_inbox_message')?
     cmd(nativeProvider(conversation.automationProvider)?'使用会话审批':'改为每次确认','setupAskInbox',review.id,'quiet'):
@@ -55,7 +56,7 @@ function setupEntry(s,review){
 function setupEvidence(review){
   const specs=review.subscriptions.map(s=>`<h4>${esc(s.name||s.id)}</h4>
     ${s.rules.map(section=>`<b>${esc(section.title)}</b><ul>${section.rules.map(r=>`<li>${esc(r)}</li>`).join('')}</ul>`).join('')}
-    <details><summary>事件、条件和目标</summary>${pretty({match:s.match,tools:s.tools,autoTools:s.autoTools||[],delivery:s.delivery,selfTarget:s.selfTarget,groupTarget:s.groupTarget})}</details>`).join('');
+    <details><summary>事件、条件和目标</summary>${pretty({match:s.match,tools:s.tools,autoTools:s.autoTools||[],delivery:s.delivery,selfTarget:s.selfTarget,groupTarget:s.groupTarget,caseBinding:s.caseBinding})}</details>`).join('');
   const tests=review.samples.map((sample,i)=>{
     const outcome=sample.matched?'命中':'忽略';
     const why=sample.unmatchedFields.length?'不满足 '+sample.unmatchedFields.join('、'):
@@ -81,7 +82,7 @@ function setupBody(r){
     return `<div class="question-options"><div class="setup-head">${r.multiple?'可多选':'单选'} · 也可以直接输入回答</div>
       <h3>${esc(r.question)}</h3></div>`;
   }
-  const renderer=setupRenderers.get(r.schedule?'schedule':r.guide?'guide':r.connector);
+  const renderer=setupRenderers.get(r.schedule?'schedule':r.guide?'guide':r.workflows?.length?'workflow':r.connector);
   if(renderer&&['ready','saved'].includes(r.state))return renderer(r);
   const names=r.subscriptions?.map(s=>s.name||s.id).join('、');
   const pause=r.mode==='pause';
@@ -101,7 +102,11 @@ function setupBody(r){
   }
   if(r.state==='stale'||r.state==='recheck'){
     const reload=config.revision<r.currentRevision;
-    return `<div class="setup-end">原方案需要重新核对，${reload?'请先同步，再告诉秘书继续试配。':'请在这里告诉秘书继续核对并试配。'}
+    if(r.canRefreshSources===true&&!reload)return `<div class="setup-end">
+      来源或配置有变化，请重新选择范围。${cmd('重新加载来源','workflowRefresh',r.id)}</div>`;
+    if(r.mode==='workflow'&&r.canRefreshSources!==true)return '<div class="setup-end">原方案已失效，请在会话中重新说明需求。</div>';
+    if(r.workflows?.length&&r.savedRevision)return `<div class="setup-end">配置有更新，请核对当前订阅。${cmd('查看订阅','setupSubs')}</div>`;
+    return `<div class="setup-end">原方案需要重新核对。${reload?'请先同步，再告诉秘书继续试配。':'请在这里告诉秘书继续核对并试配。'}
       ${reload?cmd('同步配置','setupReload'):''}</div>`;
   }
   const dismiss=cmd('放弃','setupCancel',r.id,'quiet');
@@ -140,12 +145,12 @@ function renderSetupReview(){
   const channel=r.mode==='guided'?status.sources?.[r.subscriptions[0].match.sourceId]?.state:null;
   const signature=JSON.stringify([r.id,r.state,r.savedRevision,r.currentRevision,config.revision,r.appliedRevision,
     r.state==='saved'&&status.appliedRevision,r.access,r.progress,channel,r.schedule,
-    r.schedule&&conversation.automationProvider]);
+    r.stopped,r.canRefreshSources,(r.schedule||r.workflows?.length)&&conversation.automationProvider]);
   if(setupCard.dataset.signature!==signature){
     setupCard.innerHTML=setupBody(r);
     if(r.mode==='ask')showQuestion(r);
     setupCard.dataset.signature=signature;
-    setupCard.className=r.state==='ready'||(r.mode==='guided'||r.schedule)&&r.state==='saved'?'setup-open':'setup-closed';
+    setupCard.className=r.state==='ready'||(r.mode==='guided'||r.schedule||r.workflows?.length)&&r.state==='saved'?'setup-open':'setup-closed';
   }
   if(setupCard.parentNode!==row)row.insertBefore(setupCard,row.querySelector('.turn-info'));
 }
@@ -180,31 +185,39 @@ actions.setupSubs=async()=>{
 };
 actions.setupConnect=async key=>{
   if(setupReview?.state!=='ready'||key!==setupReview.connector)return;
+  return openSetupConnection(key);
+};
+async function openSetupConnection(key,defaults={}){
   if(key==='mcp')return actions.provider('');
   if(key==='tools'||key==='subscriptions')return navigate(key);
   if(key==='dingtalk'&&!config.dingtalk.accounts.length)return document.querySelector('[data-open-accounts]').click();
+  const r=setupReview?.id;
   await registryReady;
-  openSource(null,key);
-};
-async function decideSetup(id,action,subscriptionId,scheduleConfig){
+  if(r===setupReview?.id&&setupReview?.state==='ready')openSource(null,key,defaults);
+}
+async function decideSetup(id,action,subscriptionId,scheduleConfig,workflow){
   if(setupBusy||sendingOwner||checkingReceipt||setupReview?.id!==id)return;
-  const savedAction=action==='reschedule'||action==='stopSchedule';
-  if(setupReview.state!=='ready'&&!(savedAction&&setupReview.state==='saved'&&setupReview.schedule?.editable))return;
-  const saving=action==='apply'||action==='stopSchedule';
+  const stopping=action==='stopWorkflow';
+  const savedAction=stopping||action==='reschedule'||action==='stopSchedule';
+  const editable=stopping?setupReview.workflows?.length&&!setupReview.stopped:setupReview.schedule?.editable;
+  if(setupReview.state!=='ready'&&!(savedAction&&setupReview.state==='saved'&&editable))return;
+  if(stopping&&setupReview.state!=='saved')return;
+  const saving=action==='apply'||action==='stopSchedule'||stopping;
   if(saving&&ownerText.value.trim())throw Error('你还有未发送的消息，请先发送修改意见，或清空输入后再确认。');
   if(saving&&dirty.size)throw Error('请先处理页面上未保存的配置草稿，再核对方案。');
   if(action==='apply'&&setupReview.mode!=='guided'&&setupReview.external?.length&&
     !confirm('请核对以下访问与交付范围。确认保存并启用？\n\n'+setupReview.external.join('\n')))return;
   const threadId=secretaryThreadId,selection=conversation.selection;
   const active=()=>setupReview?.id===id&&threadId===secretaryThreadId&&selection===conversation.selection;
-  const fields=setupCard.querySelector('fieldset.schedule-fields');
+  const fields=setupCard.querySelector('fieldset.schedule-fields,fieldset.workflow-fields');
   if(fields)fields.disabled=true;
   setupMutation++;setupBusy=true;updateComposer();
   try{
-    const result=await ws('setupDecision',{id,action,threadId,subscriptionId,config:scheduleConfig});
+    const result=await ws('setupDecision',{id,action,threadId,subscriptionId,config:scheduleConfig,
+      workflow:workflow?.id,answers:workflow?.answers});
     if(active()){
-      // 变更时间或取消后必须重读后端保存的时间、应用版本和送达凭据。
-      if(setupReview.schedule||result.id&&result.id!==id){
+      // 变更方案后重读后端核对的范围、应用版本和送达凭据。
+      if(setupReview.schedule||setupReview.workflows?.length||result.id&&result.id!==id){
         const latest=await api('secretary/status?scope=conversation');
         if(active()&&latest.threadId===threadId&&latest.conversation?.selection===selection)
           setupReview=latest.setupReview||null;

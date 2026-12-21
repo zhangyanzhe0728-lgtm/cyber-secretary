@@ -123,13 +123,24 @@ class SetupConnections:
         return dict(id=ident, state='saved', savedRevision=previous['saved'])
 
     def handle(self, secretary, args):
+        from . import workflow_sources, workflows
         fields = {k: v for k,v in args.items() if k not in ('op','action','id','threadId')}
         action, owner = args.get('action'), args.get('id')
         reviews = self.reviews
         with secretary.lock, self.config.lock:
             item = reviews._current(secretary, args)
-            base = reviews._active(secretary, item, state='saved' if action=='pause' else 'ready')
             review = json.loads(item['preview'])
+            if action == 'refreshSources' and not fields and review['mode'] == 'workflow':
+                base = self.config.read()
+                if (item['state'] != 'ready' or item['revision'] == base['revision'] or not base['secretary']['enabled']
+                        or reviews._owner_version(secretary, item['event'], 'completed') is None):
+                    raise ValueError('只能刷新尚未试配且来源已变化的流程卡')
+                request = dict(mode='workflow', baseRevision=base['revision'], workflow=review['workflow'])
+                _, updated = workflows.open_card(self.config, base, request)
+                return dict(id=reviews.replace(item, base, request, None, updated))
+            base = reviews._active(secretary, item, state='saved' if action=='pause' else 'ready')
+            if action == 'selectSource':
+                return workflow_sources.select(self, item, base, review, fields)
             if not review.get('guide'):
                 raise ValueError('当前卡片没有可用的接入引导。')
             if review['mode']=='guided' and not fields and action in ('edit','pause'):
@@ -146,7 +157,7 @@ class SetupConnections:
                 return adapter.query(owner, action, fields, active=lambda: self._valid(secretary, args, guide))
             if action=='preview' and set(fields)=={'selection'}:
                 selection = fields['selection']
-                parents = guide.collect(selection)['directory']
+                parents = guide.collect(selection, directory_only=review.get('sourceOnly', False))['directory']
                 request = dict(mode='guided', connector=guide.connector, guide=guide.id, stamp=guide.stamp,
                                baseRevision=base['revision'], selection=selection)
             elif action=='lookup' and set(fields)=={'directory','parents'}:
@@ -162,8 +173,12 @@ class SetupConnections:
 
         if action=='preview':
             verified = adapter.verify(parents)
-            candidate, updated = guide.compile(base, selection, verified)
-            updated['stamp'] = guide.stamp
+            if review.get('sourceOnly'):
+                request, updated = workflow_sources.draft(self, base, item, selection, verified)
+                candidate = None
+            else:
+                candidate, updated = guide.compile(base, selection, verified)
+                updated['stamp'] = guide.stamp
         else:
             response = adapter.lookup(owner, role, parents)
 
@@ -177,5 +192,8 @@ class SetupConnections:
                 return response
             self.library.load(guide.id, guide.stamp)
             ident = reviews.replace(current, base, request, candidate, updated)
-            adapter.transfer(owner, ident)
+            if review.get('sourceOnly'):
+                adapter.cancel(owner)
+            else:
+                adapter.transfer(owner, ident)
             return dict(id=ident)

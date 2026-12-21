@@ -1,8 +1,13 @@
 """本机工作台读写信件。只接受主人页面的操作，不对工具桥开放。"""
-from .storage import field, one
+from .storage import field, letter, one
 
 
 TERMINAL = {'completed','failed','stopped','interrupted'}
+
+
+def _retryable(status, kind):
+    # 结果未知时必须先在原助手核实。版本信的确认仍绑定原稿，跳过该轮后可显式重投。
+    return status in TERMINAL or (kind == 'thread' and status == 'skipped')
 
 
 def handle(config, secretary, args):
@@ -36,7 +41,8 @@ def handle(config, secretary, args):
                     job = status(entry['eventId'])
                     if job:
                         entry['processing'] = job[0]
-                        entry['canRetry'] = job[0] in TERMINAL and result['state']=='submitted'
+                        entry['canRetry'] = (entry is result['replies'][-1] and result['state'] == 'submitted'
+                                             and entry['delivery'] == 'queued' and _retryable(job[0], result['kind']))
         return result
     if op=='attachment':
         with box.db() as db:
@@ -46,8 +52,10 @@ def handle(config, secretary, args):
     if op=='respond':
         return box.submit(args['response'], secretary.enqueue)
     if op=='redeliver':
+        with box.db() as db:
+            kind = letter(db, args.get('id'))['kind']
         def unhandled(ident):
             row = status(ident)
-            return row and row[0] in TERMINAL
+            return row and _retryable(row[0], kind)
         return box.redeliver(args, secretary.enqueue, unhandled=unhandled)
     raise ValueError('未知站内信操作')

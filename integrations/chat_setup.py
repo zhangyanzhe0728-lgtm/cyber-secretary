@@ -14,7 +14,7 @@ from guide import doctor
 from .setup_plan import (CONNECTORS, LOCAL, PROTECTED, compile_request, public_tools,
                          safe_source, safe_subscription)
 from .setup_connections import SetupConnections
-from . import setup_knowledge, setup_schedule
+from . import setup_knowledge, setup_schedule, workflow_sources, workflows
 
 EXAMPLES = ('guide','weekly','minutes','pipeline')
 INSPECT, PROPOSE = SETUP_TOOLS
@@ -34,10 +34,12 @@ def register():
             topic=dict(type='string', description='knowledge 返回的条目标识，单独传入')))
     add(PROPOSE, '提问或展示方案', '仅供 owner.message。使用 inspect_setup 返回的版本。create 新增或 update 修改，传完整增量 plan。'
         '仅给本人发定时站内信时，优先用 mode=schedule 和 schedule，参考 topic=reminder。单次必须填 date，不能改成每周。'
+        'mode=workflow 展示可试用的内置流程目录，或用 workflow 指定 inspect_setup 返回的标识并按需用 answers 预填普通选项。'
         'pause 传业务订阅 ids。connect 可以传 guide 引用现有引导，或只传 connector 打开手动接入。'
         'prefill 接受选项标识和显示名。ask 传 question、options 和可选的 multiple，只展示可编辑的回答建议。'
         '一次只展示一张卡。所有模式均不保存配置或执行样本。', dict(
-            baseRevision=dict(type='integer'), mode=dict(type='string',enum=['create','update','pause','connect','ask','schedule']),
+            baseRevision=dict(type='integer'), mode=dict(type='string',enum=['create','update','pause','connect','ask','schedule','workflow']),
+            workflow=dict(type='string'), answers=dict(type='object'),
             schedule=setup_schedule.SCHEDULE_SCHEMA,
             question=dict(type='string',description='一个简短问题，最多 160 字，不收集凭据'),
             options=dict(type='array',items=dict(type='string'),description='2–6 个简短且不同的纯文本回答，每项最多 60 字'),
@@ -90,6 +92,7 @@ def inspect_setup(context, args):
             raise ValueError('能力说明和单条订阅请分别查询')
         # 简介仅给本人会话按需读取。无配置正文、账号标识、地址变量值或最近一次试配内容。
         return dict(guide=(Path(__file__).resolve().parents[1]/'CAPABILITIES.md').read_text('utf-8'),
+                    baseRevision=doc['revision'], workflows=workflows.catalog(context.config),
                     sourceKinds=sorted({s['kind'] for s in doc['sources'] if s['kind'] not in ('owner-chat','agent-tools')}),
                     dingtalkInstalled=state['dingtalkFound'], dingtalkAccountConfigured=bool(doc['dingtalk']['accounts']),
                     mcpToolCount=sum(len(p['tools']) for p in doc.get('extensions',{}).get('mcp',[]) if p['enabled']),
@@ -115,8 +118,10 @@ def inspect_setup(context, args):
         enabledTools=sorted(public_tools(doc)), optionalScopedTools=list(LOCAL),
         recent=context.config.setup.recent(context.thread_id, context.owner_session),
         connectionGuides=context.config.setup.connections.library.catalog(),
+        workflows=workflows.catalog(context.config),
         knowledge=setup_knowledge.catalog(context.config),
         format={
+            'workflow': 'mode=workflow 展示可用流程。指定 workflow=标识，answers 可预填已明确的普通文本和选项值。接入和授权留给本人。',
             'examples': list(EXAMPLES),
             'plan': 'create/update 接受增量 plan。subscriptions 和 samples 必填，sources 可省略。已有来源引用 sourceId。每个样本含 event={sourceId,type,data} 和 hits=[预期命中的所有订阅 ID]。',
             'sources': '可新增 manual（config 为空对象）、timer（config 示例如下）。已有项目或接入通过 sourceId 引用。',
@@ -190,6 +195,23 @@ class SetupReviews:
         if not row:
             return None
         item = dict(row)
+        if item['state']=='stopping':
+            # 暂停前的原卡仍指向已保存版本。只有完整写入目标版本才显示已暂停。
+            current = self.config.read()
+            version = item['saved'] + 1
+            if current['revision'] == item['saved']:
+                self._state(item, 'saved', item['saved'])
+            elif digest(self.config.journal.revision(version)) == item['expected']:
+                preview = json.loads(item['preview'])
+                preview['stopped'] = True
+                for sub in preview['subscriptions']:
+                    sub['enabled'] = False
+                item.update(state='saved', saved=version, preview=canonical(preview))
+                with self.config.journal.db() as db:
+                    db.execute("UPDATE setup_reviews SET state='saved', saved=?, preview=? WHERE id=?",
+                               (version, item['preview'], item['id']))
+            else:
+                self._state(item, 'stale')
         if item['state']=='saving':
             # 进程可能在原子替换配置后、写入确认记录前退出。
             current = self.config.read()
@@ -232,8 +254,13 @@ class SetupReviews:
             if status in ('ready','stale'):
                 request = json.loads(item['request'])
                 # 已核对的账号和成员只在本人工作台显示，模型不能复用目录选择。
-                result['previousRequest'] = (dict(mode='connect', guide=request['guide'])
-                    if request.get('mode')=='guided' else request)
+                if request.get('mode') == 'prepareWorkflow' or 'sourceLink' in request:
+                    result['previousRequest'] = dict(mode='workflow', workflow=request.get('workflow')
+                                                       or request['sourceLink']['workflow'])
+                elif request.get('mode') == 'guided':
+                    result['previousRequest'] = dict(mode='connect', guide=request['guide'])
+                else:
+                    result['previousRequest'] = request
                 # 对话历史可能只保留文字。补问跨午夜时还需要原问题的日期与时区。
                 if request.get('mode')=='ask' and secretary is not None:
                     with secretary.db() as db:
@@ -287,6 +314,8 @@ class SetupReviews:
             candidate, review = None, _question(request, doc['revision'])
             if earlier:
                 review['earlierQuestionClocks'] = earlier[-7:]
+        elif isinstance(request, dict) and request.get('mode') == 'workflow':
+            candidate, review = workflows.open_card(self.config, doc, request)
         elif isinstance(request, dict) and 'guide' in request:
             candidate, review = self.connections.open(doc, request)
         else:
@@ -314,6 +343,9 @@ class SetupReviews:
             return dict(status='unchanged', duplicate=True, revision=doc['revision'],
                         note='已有相同提醒，没有新增或修改。请核对原计划的时间和送达状态。')
         if not candidate:
+            if review['mode'] == 'workflow':
+                return dict(status='workflow_preview', workflow=review['workflow'],
+                            note='本人可查看虚构示例、选择接入并试配。尚未授权、保存或执行业务。')
             if review['mode']=='ask':
                 return dict(status='awaiting_answer', note='本轮结束后显示问题，回答会作为新的本人消息送达。尚未创建配置。')
             if review.get('guide'):
@@ -340,6 +372,10 @@ class SetupReviews:
             current = doc['revision']
             if state=='ready' and current!=item['revision']:
                 state = 'recheck' if review['mode']=='connect' else 'stale'
+                if review['mode'] == 'workflow' and doc['secretary']['enabled']:
+                    review['canRefreshSources'] = True
+            if state=='saved' and review.get('workflows') and current!=item['saved']:
+                state = 'stale'
             progress = self.connections.decorate(item, state, current, review)
             schedule = review.get('schedule')
             if schedule:
@@ -354,8 +390,10 @@ class SetupReviews:
                 elif state!='ready':
                     schedule.update(editable=False)
             if (state == 'saved' and current == item['saved'] and review['mode'] in ('create', 'update')
-                    and len(review['subscriptions']) == 1):
+                    and not review.get('stopped') and len(review['subscriptions']) == 1):
                 progress = True
+            if state == 'saved' and review.get('workflows') and not progress:
+                review['appliedRevision'] = self.applied_revision()
         if progress:
             if schedule:
                 if schedule['stage']!='cancelled':
@@ -468,6 +506,39 @@ class SetupReviews:
             review['_resume'] = before['_resume']
         return dict(id=self.replace(item, base, request, candidate, review))
 
+    def _workflow(self, secretary, item, args):
+        from configuration import ConfigurationConflict
+        before = json.loads(item['preview'])
+        if not before.get('workflows'):
+            raise ValueError('请选择本轮提供的流程')
+        if args['action'] == 'stopWorkflow':
+            base = self._active(secretary, item, state='saved')
+            if before.get('stopped'):
+                return dict(state='saved', stopped=True, savedRevision=item['saved'])
+            ids = [s['id'] for s in before['subscriptions']]
+            candidate, _ = compile_request(base, dict(baseRevision=base['revision'], mode='pause', ids=ids))
+            expected = digest(dict(candidate, revision=base['revision']+1))
+            with self.config.journal.db() as db:
+                db.execute("UPDATE setup_reviews SET state='stopping', expected=? WHERE id=?", (expected, item['id']))
+            self.config.save(candidate)
+            item = self._load(item['thread'])
+            return dict(id=item['id'], state=item['state'], stopped=True, savedRevision=item['saved'])
+        base = self._active(secretary, item)
+        selected = next((w for w in before['workflows'] if w['id']==args['workflow']), None)
+        if not selected or before.get('stopped'):
+            raise ConfigurationConflict('流程已变化，请重新选择')
+        request = dict(mode='prepareWorkflow', workflow=selected['id'], answers=args['answers'],
+                       stamp=selected['stamp'], baseRevision=base['revision'])
+        previous = json.loads(item['request'])
+        link = previous.get('sourceLink')
+        if (link and isinstance(args['answers'], dict)
+                and args['answers'].get(link['field']) == link['sourceId']):
+            request['sourceLink'] = link
+        candidate, review = workflow_sources.compile_card(self.connections, base, request)
+        if candidate == base:
+            raise ValueError('此范围已经启用，未覆盖原有配置。请在事件订阅中调整规则或自动授权')
+        return dict(id=self.replace(item, base, request, candidate, review))
+
     def decide(self, secretary, args):
         from configuration import ConfigurationConflict
         fields = {'op','action','id','threadId'}
@@ -475,11 +546,15 @@ class SetupReviews:
             fields.add('subscriptionId')
         if args.get('action')=='reschedule':
             fields.add('config')
-        if (set(args)!=fields or args['action'] not in ('apply','cancel','autoInbox','askInbox','reschedule','stopSchedule')
+        if args.get('action')=='prepareWorkflow':
+            fields.update(('workflow','answers'))
+        if (set(args)!=fields or args['action'] not in ('apply','cancel','autoInbox','askInbox','reschedule','stopSchedule','prepareWorkflow','stopWorkflow')
                 or not isinstance(args['id'],str) or not args['id']):
             raise ValueError('确认仅接收原方案标识和操作，不接受客户端改写内容')
         with secretary.lock, self.config.lock:
             item = self._current(secretary, args)
+            if args['action'] in ('prepareWorkflow','stopWorkflow'):
+                return self._workflow(secretary, item, args)
             if (args['action'] in ('reschedule','stopSchedule') or
                     args['action'] in ('autoInbox','askInbox') and json.loads(item['request']).get('mode')=='schedule'):
                 return self._revise_schedule(secretary, item, args)
@@ -521,8 +596,12 @@ class SetupReviews:
                 raise ValueError('问题不能确认或保存，请在秘书会话中回答。')
             if request.get('mode')=='connect':
                 raise ValueError('请先完成接入和试配。')
+            if request.get('mode')=='workflow':
+                raise ValueError('示例不能保存，请先选择范围并试配。')
         # 查询外部目录不占用会话或配置锁。只接受本机已生成的选择，不从确认请求取配置。
         verified = self.connections.verify(request) if request.get('mode')=='guided' else None
+        if request.get('mode') == 'prepareWorkflow' and 'sourceLink' in request:
+            workflow_sources.verify(self.connections, request['sourceLink'])
         with secretary.lock, self.config.lock:
             item = self._current(secretary, args)
             if item['state'] in ('saved','cancelled'):
@@ -530,6 +609,8 @@ class SetupReviews:
             base = self._active(secretary, item)
             if verified is not None:
                 candidate, review = self.connections.compile(base, request, verified)
+            elif request.get('mode')=='prepareWorkflow':
+                candidate, review = workflow_sources.compile_card(self.connections, base, request)
             else:
                 candidate, review = compile_request(base, request)
             before = json.loads(item['preview'])

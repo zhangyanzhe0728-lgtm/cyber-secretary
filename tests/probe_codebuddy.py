@@ -461,6 +461,10 @@ def probe(folder, model):
         assert app.hub.key == 'codebuddy'
         result = app.click(op='connections', action='select', provider='codebuddy', selection=app.hub.selection)
         assert result['current'] == 'codebuddy' and not model.calls
+        if '--workflows' in sys.argv:
+            from probe_workflows import chat
+            chat(app, model)
+            return
         weekly(app, model)
         if '--group' in sys.argv:
             group_watch(stack, app, model)

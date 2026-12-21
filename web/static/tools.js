@@ -192,6 +192,9 @@ function toolPresentation(){
   const scopes=config.subscriptions.flatMap(s=>(s.grants||[]).map((grant,index)=>({grant,sub:s,index})));
   for(const sub of config.subscriptions)if(sub.groupTarget)scopes.push({grant:sub.groupTarget,sub,index:'group'});
   for(const sub of config.subscriptions)if(sub.selfTarget)scopes.push({grant:sub.selfTarget,sub,index:'self'});
+  for(const sub of config.subscriptions)if(sub.caseBinding){
+    for(const tool of sub.tools)scopes.push({grant:tool,sub,index:'case'});
+  }
   return {tools,active,scopes};
 }
 function updateToolStatus(){
@@ -243,6 +246,13 @@ function renderToolAccess(){
   const secretary=principal('秘书',config.secretary,cmd('秘书配置','editPrincipal',''));
   const agents=config.agentTools.map(t=>principal(t.displayName,t,cmd('Agent 配置','editPrincipal',t.id))).join('');
   const rules=scopes.map(({sub,grant,index})=>{
+    if(index==='case'){
+      const enabled=(config.extensions?.local||[]).some(name=>localName(name)===grant);
+      const state=!sub.enabled?'订阅停用':!enabled?'工具未授权':'';
+      return accessRow(caseTools[grant],sub.name||sub.id,
+        pill(caseApproval(sub,grant),!state&&sub.autoTools?.includes(grant)?'ok':'')+(state?pill(state,'warn'):''),
+        cmd('调整授权','caseAccess',sub.id));
+    }
     if(index==='group'||index==='self')return accessRow(index==='self'?'本人通知 · '+selfLabel(grant):'群通知 · '+noticeLabel(grant),sub.name||sub.id,
       pill('每个事件一条')+pill(sub.enabled?'预授权':'订阅停用',sub.enabled?'ok':''),
       cmd('查看订阅','editSub',sub.id)+cmd('撤销','revoke',JSON.stringify([sub.id,index]),'danger'));

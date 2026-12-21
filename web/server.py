@@ -190,7 +190,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                          '/session-settings.js': ('session-settings.js', 'text/javascript'),
                          '/runtime.js': ('runtime.js', 'text/javascript'),
                          '/style.css': ('style.css', 'text/css')}
-                for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','inbox.js','reports.js','connectors.js','choices.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css','model-api.js','model-api.css','schedule.js','schedule.css'):
+                for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','inbox.js','reports.js','connectors.js','choices.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css','model-api.js','model-api.css','schedule.js','schedule.css','workflows.js','workflows.css'):
                     files['/'+name]=(name, 'text/css' if name.endswith('.css') else 'text/javascript')
                 if path in files:
                     filename, mime = files[path]

@@ -7,13 +7,14 @@ const labels={all:'全部',pending:'待处理',unread:'未读',done:'已处理'}
 const pending=m=>m.state!=='done'&&!(m.state==='pending'&&m.expired);
 const filters={all:()=>true,pending,unread:m=>m.unread,done:m=>m.state==='done'};
 const state=m=>m.kind==='notice'?(m.state==='done'?'已知悉':'待知悉'):
+  m.kind==='thread'?(m.canConfirm?'待确认':({submitted:'已提交',attention:'跟进中',working:'待补充',done:'已办结'}[m.state]||'待处理')):
   m.state==='pending'&&m.expired?'已到期':({pending:'待回执',submitted:'已提交',draft:'待核对',attention:'待补充',done:'已处理'}[m.state]||'待处理');
 const tag=m=>pill(state(m),m.state==='done'?'ok':m.kind==='notice'?'info':pending(m)?'mail-wait':'');
 const day=stamp=>new Date(stamp).toLocaleDateString('zh-CN',{timeZone:'Asia/Shanghai'});
 const time=stamp=>new Date(stamp).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:'Asia/Shanghai'});
 const moment=stamp=>(day(stamp)===day(Date.now())?'今天':day(stamp))+' '+time(stamp);
 let items=[],filter='all',letter=null,counts=null,selected='',target='',loading=false,editing=false,receipt=null;
-let seq=0, busy=false, loadingLetter=false;
+let seq=0, busy=false, loadingLetter=false, loadedCounts=null;
 const icon='<svg width="36" height="36" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3" y="6" width="26" height="20" rx="4"/><path d="m4 9 10 8q2 1.5 4 0l10-8"/></svg>';
 function badges(next,notify=false){
   if(notify&&counts&&next.unread>counts.unread)toast('站内信有新消息 · 点击侧栏查看');
@@ -37,6 +38,8 @@ function renderList(){
   pane.classList.toggle('mail-blank', !items.length);
 }
 const resultLabel=r=>{
+  if(r.canRetry&&r.processing==='skipped')return '本轮已跳过，原信尚未更新。核实后可重新投递。';
+  if(r.processing==='uncertain')return '结果待核实，请先在秘书会话中核对本轮处理情况。';
   if(r.canRetry)return '已投递，尚无处理结果，请核实后再投递';
   if(r.delivery==='queued')return '已投递'+(r.processing?' · 秘书'+(stateNames[r.processing]||r.processing):'');
   return {unmatched:'已保存，未通知秘书',failed:'已保存，投递失败',held:'已保存，待处理冲突',saved:'已保存，等待投递',expired:'已保存，路由记录已过期'}[r.delivery]||'已保存';
@@ -52,18 +55,47 @@ function table(card){
   <thead><tr>${card.headers.map(h=>`<th>${esc(h)}</th>`).join('')}</tr></thead>
   <tbody>${card.rows.map(row=>`<tr>${row.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
-function historyHtml(m){
+function historyHtml(m,archived=false){
   const last=m.replies.at(-1);
+  const editions=new Map(m.posts.filter(p=>p.response&&p.sequence).map(p=>[p.response,p.sequence]));
   const replies=m.replies.map(r=>{
     const description=r.action==='revise'?'已提交修改':r.action==='confirm'?'已确认当前版本':r.choice||'已提交回执';
-    const canRetry=r===last&&(r.canRetry||['unmatched','failed'].includes(r.delivery));
-    return {at:r.created,html:`<div class="mail-entry mine"><div class="mail-meta"><strong>我 · ${esc(description)}</strong><time>${moment(r.created)}</time></div>
+    const edition=m.kind==='thread'?'第 '+esc(editions.get(r.id)||m.sequence)+' 版 · ':'';
+    const canRetry=!archived&&r===last&&!['pending','running','uncertain'].includes(r.processing)&&
+      (r.canRetry||['unmatched','failed'].includes(r.delivery));
+    const label=resultLabel(archived?{...r,canRetry:false}:r);
+    return {at:r.created,html:`<div class="mail-entry mine"><div class="mail-meta"><strong>我 · ${edition}${esc(description)}</strong><time>${moment(r.created)}</time></div>
       ${r.text?`<p class="mail-text">${esc(r.text)}</p>`:''}
       ${r.attachment?(r.available?cmd('查看截图','mailImage',r.id,'quiet'):'<small>截图已清理</small>'):''}
-      <div class="line"><small>${esc(resultLabel(r))}</small>${canRetry?cmd('重新投递','mailRetry',r.id):''}${cmd('查看链路','mailTrace',r.eventId,'quiet')}</div></div>`};
+      <div class="line"><small>${esc(label)}</small>${canRetry?cmd('重新投递','mailRetry',r.id):''}${cmd('查看链路','mailTrace',r.eventId,'quiet')}</div></div>`};
   });
-  const posts=m.posts.map(p=>({at:p.created,html:`<div class="mail-entry"><div class="mail-meta"><strong>秘书</strong><time>${moment(p.created)}</time></div><p class="mail-text">${esc(p.body)}</p></div>`}));
+  const posts=m.posts.map(p=>({at:p.created,html:`<div class="mail-entry${p.sequence?' mail-thread-edition':''}"><div class="mail-meta"><strong>秘书${p.sequence?' · 第 '+esc(p.sequence)+' 版 · '+esc(p.title):''}</strong><time>${moment(p.created)}</time></div><p class="mail-text">${esc(p.body)}</p></div>`}));
   return [...replies,...posts].sort((a,b)=>a.at.localeCompare(b.at)).map(r=>r.html).join('');
+}
+function threadHtml(m){
+  const confirmed=m.state==='done'&&m.confirmLabel;
+  const sequence=confirmed?m.sequence-1:m.sequence;
+  const pending=m.state==='submitted'?m.replies.at(-1):null;
+  const history=historyHtml({...m,replies:pending?m.replies.slice(0,-1):m.replies},true);
+  return `<section class="mail-thread" data-thread-version="${esc(m.version)}" data-thread-state="${esc(m.state)}">
+    <div class="mail-meta"><strong>第 ${esc(sequence)} 版${confirmed?' · 本人已确认':''}</strong><time>${moment(m.updated)}</time></div>
+    <div class="mail-text mail-thread-body">${bodyText(m.body)}</div>
+    ${m.result?`<div class="mail-text mail-thread-result"><strong>办结说明</strong>　${esc(m.result)}</div>`:''}
+    ${pending?historyHtml({...m,posts:[],replies:[pending]}):''}
+    ${history?`<details id="mail-thread-history"><summary>处理记录</summary>${history}</details>`:''}
+  </section>`;
+}
+function threadReply(m){
+  if(!m.confirmLabel||m.state==='done'||m.state==='submitted')return '';
+  return `<form id="mail-compose">
+    <label for="mail-note">${m.needsInfo?'补充信息':'反馈意见'}</label>
+    <textarea id="mail-note" rows="3" maxlength="6000" placeholder="${m.needsInfo?'填写需要补充的内容':'有修改意见可以直接告诉秘书'}"></textarea>
+    <div class="line">
+      <button type="submit" disabled>提交反馈</button>
+      ${m.canConfirm?`<button type="button" class="primary" id="mail-thread-confirm">${esc(m.confirmLabel)}</button>`:''}
+    </div>
+    <small>${m.canConfirm?'确认只对当前版本生效。有修改意见时，请先提交反馈。':'补充后，等秘书更新原信再确认。'}</small>
+  </form>`;
 }
 function draftHtml(d){
   const editable=d.state==='active'||d.state==='rejected';
@@ -102,12 +134,14 @@ function renderDetail(){
     detail.innerHTML='<div class="mail-empty">'+icon+'<p>选择左侧来信查看详情</p></div>';return;
   }
   const deadline=m.expiresAt?`<div class="mail-hint">${m.expired?'参考时段已结束，仍可补交实际结果。':'参考时段截至 '+moment(m.expiresAt)+'（上海时间），之后仍可补交回执。'}</div>`:'';
+  const thread=m.kind==='thread';
+  const body=thread?threadHtml(m):`<div class="mail-text">${bodyText(m.body)}</div>${table(m.card)}${deadline}
+    ${historyHtml(m)}${m.drafts.map(draftHtml).join('')}`;
+  const reply=thread?threadReply(m):replyBox(m);
   detail.innerHTML=`<button type="button" class="quiet mail-back" data-op="mailBack">← 返回列表</button>
-    <div class="mail-meta"><div class="line">${pill(m.kind==='notice'?'通知':'待办')}<small>${esc(m.source)}</small></div><time>${moment(m.created)}</time></div>
+    <div class="mail-meta"><div class="line">${pill(thread?'事项':m.kind==='notice'?'通知':'待办')}<small>${esc(m.source)}</small></div><time>${moment(m.created)}</time></div>
     <div class="mail-meta mail-title"><h2>${esc(m.title)}</h2>${tag(m)}</div>
-    <div class="mail-text">${bodyText(m.body)}</div>${table(m.card)}${deadline}
-    ${historyHtml(m)}${m.drafts.map(draftHtml).join('')}
-    <div class="mail-reply">${replyBox(m)}</div>
+    ${body}${reply?`<div class="mail-reply">${reply}</div>`:''}
     <footer class="line">${cmd('查看来源 ↗','mailTrace',m.originEventId,'quiet')}
       ${m.relatedEventIds.map((v,i)=>cmd('关联事件 '+(i+1)+' ↗','mailTrace',v,'quiet')).join('')}
       ${cmd('原订阅','mailSource',m.originSubscriptionId,'quiet')}
@@ -135,6 +169,26 @@ async function resize(file){
 }
 function bind(m){
   const compose=$('#mail-compose'),form=$('#mail-check');
+  if(compose&&m.kind==='thread'){
+    const note=$('#mail-note'),feedback=compose.querySelector('button[type=submit]'),approve=$('#mail-thread-confirm');
+    const update=()=>{
+      editing=!!note.value;
+      feedback.disabled=!note.value.trim();
+      if(approve)approve.disabled=editing;
+    };
+    const send=content=>action(async()=>{
+      if(!compose.isConnected||m.id!==selected)return;
+      try{await submitReply({version:m.version,...content})}
+      finally{if(compose.isConnected)update()}
+    });
+    note.oninput=update;
+    compose.onsubmit=e=>{
+      e.preventDefault();
+      if(note.value.trim())send({text:note.value.trim()});
+    };
+    if(approve)approve.onclick=()=>{if(!note.value)send({choice:m.confirmLabel})};
+    return;
+  }
   if(compose){
     const preview=$('#mail-preview'),note=$('#mail-note'),file=$('#mail-file');
     let image='',reading=false;
@@ -205,12 +259,13 @@ async function loadLetter(ticket,id,mark,initial){
   if(initial&&!id&&!narrow()&&filter==='all')id=items[0]?.id||'';
   const m=id?await request(mark?'open':'view',{id}):null;
   if(ticket!==seq)return;
+  if(!mark&&editing&&id===selected&&letter?.kind==='thread')return;
   if(m&&mark){
     const item=items.find(v=>v.id===id);
     if(item?.unread){item.unread=false;badges({...data,unread:Math.max(0,data.unread-1)})}
   }
   const changed=selected!==id||JSON.stringify(letter)!==JSON.stringify(m);
-  selected=id;letter=m;
+  selected=id;letter=m;loadedCounts=counts;
   renderList();
   if(changed||!detail.hasChildNodes()||mark||busy)renderDetail();
   if(mark&&m){detail.focus({preventScroll:true});if(narrow())window.scrollTo(0,0)}
@@ -219,7 +274,8 @@ async function pulse(){
   if(loading||loadingLetter||document.hidden||busy)return;
   loading=true;
   try{
-    const before=counts,ticket=seq;
+    // 编辑期间角标可以更新，列表和正文仍以最后实际渲染的快照为准。
+    const before=loadedCounts,ticket=seq;
     const next=await request('counts');
     if(ticket!==seq)return;
     badges(next,true);
@@ -241,10 +297,12 @@ actions.mailChoice=choice=>{
 };
 actions.mailRetry=async responseId=>{
   if(busy)return;
-  if(letter?.replies.at(-1)?.canRetry&&!confirm('上次投递尚无处理结果。请先核实处理记录，确认用同一回执重新匹配当前订阅？'))return;
+  const latest=letter?.replies.at(-1);
+  if(latest?.id!==responseId)throw Error('回执已更新，请刷新后核对');
+  if(latest.canRetry&&!confirm('上次投递尚无处理结果。请先核实处理记录，确认用同一回执重新匹配当前订阅？'))return;
   busy=true;
   try{
-    const r=await request('redeliver',{id:selected,responseId,requestKey:crypto.randomUUID()});
+    const r=await request('redeliver',{id:selected,responseId,eventId:latest.eventId,requestKey:crypto.randomUUID()});
     toast(resultLabel(r));await load();
   }finally{busy=false}
 };

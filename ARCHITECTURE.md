@@ -109,6 +109,16 @@
 
 原生进程主动提出的 `item/tool/requestUserInput` 也复用选择器，回复沿用原请求，交给提出问题的秘书或受托 Agent。它与上述新消息、操作审批和配置保存分别处理。
 
+### 可试用的流程
+
+1. **来源和事件**。模板复用钉钉群消息、GitLab 更新、手动提交和站内信回执。项目、群和成员由本人选择，目录引导可只取接入范围。导入目录不附带原引导的业务订阅。回执沿用原事件、原订阅和用途，由站内信服务核对信件版本。
+2. **工具**。一般的发信工具无法验证外部资源的新旧版本，或证明本人确认的是哪一稿。`ext_local_read_case` 只按本轮原始事实、已授权订阅和原信查询。它返回短期核对凭据，不允许助手指定另一个资源。`ext_local_update_case` 先复核授权、资源版本和上一次站内信版本。并发更新、重复请求、本人确认和历史版本由站内信事务处理。两项能力仅供订阅使用，不能外发或替本人确认。
+3. **业务**。执行条件、选项、忽略条件、处理方法、交付和结束标准放在 [JSON 模板](guides/workflows) 的订阅中。可读资源、允许新建或关闭的状态、本人确认选项是配置声明的上限。符合上限后，助手仍要按订阅核对业务证据。未创建新的业务调度器。原有委派、任务锁和重启恢复协议保持独立。
+
+本人先看虚构演示，再选择范围。试配时展开模板并通过已有增量配置和样本检查。最终保存前重新核对本轮卡片、配置版本、模板摘要、已选择的目录和候选配置。运行时只读已保存的订阅，模板变化不改动已批准的业务。来源、工具或权限发生变化时必须重新核对。暂停同一张卡的多条订阅只写一个配置版本。
+
+再次试配时，`workflowDefaults` 中上次生成的名称和规则摘要用来识别本人手动编辑过的内容。这些摘要不授予权限。已撤销的自动授权不会随模板恢复。读取外部资料前核对配置版本，继续查询和写回时再次核对。只有工具明确拒绝且确认未产生业务写入时，才能抛出 `ToolRefused` 让模型 API 收到可解释的失败。未知操作结果仍由本人核实。
+
 ### 单次与按周定时
 
 1. 本人消息可携带浏览器时区。秘书结合发送时间和[提醒笔记](guides/knowledge/reminder.md)理解日期，缺少信息用已有提问工具补齐。服务和页面均不按消息关键词分流。
@@ -137,6 +147,8 @@
 - 按任务与接管序号持久化完成凭据，再停止会话进程。配置与结果查询不唤醒已完成会话。手动重新接管增加序号，原确认留作历史。服务只在未确认时恢复子会话。旧版任务没有此类凭据时按未确认处理。
 
 ## 验收
+
+流程回归见[组合试配](tests/test_workflows.py)、[资源核对](tests/test_gitlab_reader.py)、[原信版本](tests/test_letter_threads.py)和[三种助手共用的业务探针](tests/probe_workflows.py)。用 `node tests/test_start.cjs --workflows` 检查浏览器，分别追加 `--codebuddy` 和 `--model-api`。隔离联调分别运行 `python tests/probe_local.py --workflows`、`python tests/probe_codebuddy.py --workflows` 和 `python tests/probe_workflows.py`。CLI 探针需安装相应客户端。测试使用本机合成模型、群目录和 GitLab 响应，无法代替真实账号与在线模型验收。
 
 定时计划的覆盖见[单次定时测试](tests/test_once_timer.py)、[会话确认测试](tests/test_setup_schedule.py)及[三种助手的共同断言](tests/probe_reminder.py)。在隔离环境运行 `node tests/test_start.cjs --reminders`，分别追加 `--codebuddy` 和 `--model-api` 核对另外两种助手。CLI 与本地合成模型联调可用 `python tests/probe_local.py --reminder` 和 `python tests/probe_codebuddy.py --reminder`。
 

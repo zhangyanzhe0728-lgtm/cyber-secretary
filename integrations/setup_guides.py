@@ -189,12 +189,24 @@ class Guide:
         return dict(name=self.body['name'], description=self.body['description'], connector=self.connector,
                     prefill=fields)
 
-    def collect(self, values, *, hints=False):
+    def directory_form(self):
+        """仅复用目录控件，接收选项由请求范围提供，不附加原引导的订阅。"""
+        form = self.form()
+        for section in form['sections']:
+            section['fields'] = [f for f in section['fields'] if 'directory' in f]
+        form['sections'] = [s for s in form['sections'] if s['fields']]
+        form['delivery'] = '仅在最后启用流程时保存接收范围。'
+        return form
+
+    def collect(self, values, *, hints=False, directory_only=False):
         """提示只减少重复提问。实际方案必须包含并验证所有可见的必填项。"""
         _check(isinstance(values, dict) and values.keys() <= self.fields.keys(), '引导中存在未声明的选项。')
         source, directory, labels, rules, match = {}, {}, [], [], {}
         effective = {}
         for key, f in self.fields.items():
+            if directory_only and 'directory' not in f:
+                _check(key not in values, '只允许选择目录中的范围。')
+                continue
             if not _visible(f, effective):
                 _check(key not in values, '请核对筛选组合，不能给隐藏的问题传值。')
                 continue

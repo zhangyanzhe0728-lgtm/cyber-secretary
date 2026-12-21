@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 import threading
@@ -15,7 +16,7 @@ from events.impl.chat import CHAT_SOURCE, CHAT_SUBSCRIPTION, OWNER_MESSAGE, SETU
 from events.impl.inbox import INBOX_SOURCE
 from events.impl.agent import AGENT_SOURCE
 from events.catalog import event_types, validate_conditions, validate_event_handling
-from integrations import dingtalk_config, dingtalk_notices
+from integrations import dingtalk_config, dingtalk_notices, case_tools
 from sessions.codex import (PREVIOUS_SECRETARY_INSTRUCTIONS, SECRETARY_INSTRUCTIONS,
                             defaults as secretary_defaults, validate_settings)
 from sessions.tool_config import validate_agent_tools, BUILTIN_TOOL_NAMES
@@ -96,8 +97,14 @@ def validate_config(document: dict) -> dict:
     automatic = {item['publicName'] for item, _ in adapters.tools.values()
                  if item.get('allowSubscriptionApproval') and item.get('subscriptionOnly') and item.get('local')}
     for subscription in subscriptions:
-        if not isinstance(subscription, dict) or set(subscription) - {'name','tools','rules','delivery','grants','replyMode','groupTarget','selfTarget','autoTools','noticePerEvent'} != {'id', 'enabled', 'match'}:
+        if not isinstance(subscription, dict) or set(subscription) - {'name','tools','rules','delivery','grants','replyMode','groupTarget','selfTarget','autoTools','noticePerEvent','caseBinding','workflowDefaults'} != {'id', 'enabled', 'match'}:
             raise ValueError('订阅需要 id、enabled、match')
+        if 'workflowDefaults' in subscription:
+            defaults = subscription['workflowDefaults']
+            if ('caseBinding' not in subscription or not isinstance(defaults,dict)
+                    or set(defaults) != {'name','rules'} or
+                    not all(isinstance(v,str) and re.fullmatch('[0-9a-f]{64}', v) for v in defaults.values())):
+                raise ValueError('流程原有名称和规则的摘要无效')
         if type(subscription['enabled']) is not bool:
             raise ValueError('订阅启用状态必须为布尔值')
         match = subscription['match']
@@ -129,7 +136,7 @@ def validate_config(document: dict) -> dict:
         if (not isinstance(auto, list) or not all(isinstance(t,str) for t in auto)
                 or set(auto) - automatic.intersection(tools) or len(set(auto)) != len(auto)
                 or (auto and subscription.get('delivery') != 'internal')):
-            raise ValueError('只能为仅内部处理的订阅预授权所选的本机站内信工具')
+            raise ValueError('只能为内部处理的订阅预授权明确允许的本机工具')
         if match['type'] != OWNER_MESSAGE and set(tools).intersection(SETUP_TOOLS):
             raise ValueError('配置助手工具只能用于内置本人对话')
         if item.get('restricted') and (subscription.get('delivery') != 'internal' or grants):
@@ -139,6 +146,8 @@ def validate_config(document: dict) -> dict:
         dingtalk_notices.validate(subscription, known_groups, accounts, local_readers, document['agentTools'])
         if grants or 'replyMode' in subscription:
             dingtalk_config.validate_grants(subscription, source, known_groups, accounts, agent_names)
+    for subscription in subscriptions:
+        case_tools.validate(document, subscription)
     from integrations.external import validate_extensions
     validate_extensions(document.get('extensions',{}))
     json.dumps(document, allow_nan=False)

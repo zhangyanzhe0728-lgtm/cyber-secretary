@@ -77,6 +77,12 @@ CREATE TABLE IF NOT EXISTS drafts(
  title TEXT, label TEXT, fields TEXT, vals TEXT, state TEXT, created TEXT, result TEXT);
 CREATE INDEX IF NOT EXISTS versions ON drafts(letter);
 CREATE TABLE IF NOT EXISTS preferences(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS thread_versions(
+ letter TEXT NOT NULL, seq INTEGER NOT NULL, version TEXT NOT NULL UNIQUE, origin TEXT NOT NULL,
+ request TEXT NOT NULL, resource TEXT NOT NULL, label TEXT NOT NULL, title TEXT NOT NULL,
+ body TEXT NOT NULL, state TEXT NOT NULL, created TEXT NOT NULL, result TEXT NOT NULL, reply TEXT UNIQUE,
+ PRIMARY KEY(letter,seq), UNIQUE(letter,request));
+CREATE INDEX IF NOT EXISTS thread_origin ON thread_versions(origin);
 """
 
 
@@ -103,12 +109,15 @@ def post(db, message, response, body, state):
 
 
 def summary(row):
-    return dict(id=row['id'], originEventId=row['origin'], originSubscriptionId=row['subscription'],
+    item = dict(id=row['id'], originEventId=row['origin'], originSubscriptionId=row['subscription'],
                 source=row['source'], relatedEventIds=json.loads(row['related']), kind=row['kind'],
                 preview=row['body'].splitlines()[0][:100],
                 title=row['title'], purpose=row['purpose'], caseKey=row['case_key'], expiresAt=row['expires'],
                 expired=bool(row['expires'] and row['expires'] <= stamp()), created=row['created'],
                 updated=row['updated'], unread=bool(row['unread']), state=row['state'])
+    if row['kind'] == 'thread':
+        item['canConfirm'] = row['state'] == 'attention' and bool(json.loads(row['choices']))
+    return item
 
 
 class Storage:
@@ -142,8 +151,9 @@ class Storage:
         with self.db() as db:
             rows = db.execute("""SELECT id,title FROM letters WHERE origin=? OR EXISTS
                 (SELECT 1 FROM json_each(letters.related) WHERE value=?) OR id IN
-                (SELECT r.letter FROM responses r JOIN outbox o ON o.response=r.id WHERE o.id=?)""",
-                (event_id,event_id,event_id))
+                (SELECT r.letter FROM responses r JOIN outbox o ON o.response=r.id WHERE o.id=?) OR id IN
+                (SELECT letter FROM thread_versions WHERE origin=?)""",
+                (event_id,event_id,event_id,event_id))
             return [dict(row) for row in rows]
 
     def attachment(self, db, ident):
@@ -192,6 +202,8 @@ class Storage:
             now, ident = stamp(), uid()
             status = 'existing' if old else 'sent'
             if old:
+                if old['kind'] == 'thread':
+                    raise PermissionError('请使用原事项的版本更新工具')
                 ident = old['id']
                 if update_notice:
                     if old['kind'] != 'notice' or kind != 'notice':
@@ -231,6 +243,9 @@ class Storage:
 
     def detail(self, ident, mark=False, acknowledge=False):
         with self.db(mark or acknowledge) as db:
+            if not (mark or acknowledge):
+                # 版本号和显示给主人的正文必须属于同一份快照。
+                db.execute('BEGIN')
             info = letter(db, ident)
             if acknowledge:
                 if info['kind'] != 'notice':
@@ -253,4 +268,7 @@ class Storage:
             item['drafts'] = [dict(id=r['id'], title=r['title'], state=r['state'], label=r['label'],
                                    created=r['created'], fields=json.loads(r['fields']), values=json.loads(r['vals']),
                                    responseId=r['response']) for r in drafts]
+            if info['kind'] == 'thread':
+                from .threads import add_detail
+                add_detail(db, item)
             return item

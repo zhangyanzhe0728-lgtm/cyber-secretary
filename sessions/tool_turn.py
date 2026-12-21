@@ -93,9 +93,12 @@ class ToolTurn:
         definition = self.tools[name]
         if name == 'get_event_definition' or name in self.controls or definition.get('ownerOnly'):
             return True
+        mode = self.server.get('tools', {}).get(name, {}).get('approval_mode')
+        if definition.get('allowSubscriptionApproval'):
+            return mode == 'approve'
         if definition.get('local') and definition.get('readOnlyHint') is True:
             return True
-        if name in self.server.get('tools', {}):
+        if mode == 'approve':
             # 自动站内信、受限通知和原消息回复仍须在 invoke 核对快照、当前授权和真实目标。
             return True
         if name in self.delegates and self.caller == 'secretary':

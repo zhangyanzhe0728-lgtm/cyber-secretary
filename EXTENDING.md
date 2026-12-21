@@ -41,6 +41,14 @@
 
 普通订阅的 `tools` 用于声明需求及试配，不能隔离所有同会话工具。`scoped=True` 的本地工具和 `subscriptionOnly=true` 的 Agent 模板才有对应的逐事件授权检查。HTTP MCP 启用后会话范围内可见。会话沙箱还受本机 Codex 配置影响，只读文件权限并不禁止已授权工具写入。需要互不信任的权限边界时使用独立账号和工作空间，不要共用一个秘书会话。
 
+### 事项工具
+
+若只需发提醒，仍用 `send_inbox_message`。需要按同一事项连续跟进时，可用[流程模板](guides/README.md#增加一个可试用的流程)声明 `caseBinding`、`delivery=internal` 和两项工具。每项工具的自动执行权限由订阅的 `autoTools` 决定，未授权的调用仍需按次审批。
+
+1. `get_event_definition` 核对当前事件的处理规则。调用 `ext_local_read_case` 时，若命中了多个相关订阅，用 `subscriptionId` 明确一个。工具返回原信、上次结论和适用的证据。遇到 `duplicate` 或 `no_existing_case` 按订阅处理，不新发一封。
+2. 需要写回时，用 `ext_local_update_case` 传本次取得的 `receipt`、`title`、`body` 和 `state`。状态有 `working`（待补充）、`attention`（待跟进或确认）、`done`（办结）。凭据限原事件、原订阅与核对时的配置版本，重新查询会替换旧凭据，最长一小时。工具成功时要核对 `messageId`、`version` 和 `status`。
+3. `event` 用事件标识建信，`response` 只能跟进同一原订阅、用途和当前原信的本人回执。只有点当前版本的 `confirmLabel` 才能定稿，保留被确认的正文。`gitlab` 绑定已配置项目。可用 `startStates` 和 `finishStates` 限制新建和办结。取证不全、版本变化或实际授权撤销都不能用旧凭据办结。工具只校验可验证的边界，结论仍须满足订阅。
+
 ## 要补什么依赖
 
 ### 模型 API
@@ -79,6 +87,12 @@
 ### GitLab 与钉钉
 
 GitLab 使用 Python HTTPS 客户端，不需要安装 GitLab CLI。用户在可信环境单独配置最小只读权限的令牌。只在 `tokenEnv` 写变量名，服务进程需继承变量。不要把令牌拼入 URL。检查 `feed` 与事件契约是否相符，尤其注意流水线编号是字符串。
+
+在「事件源」新增 GitLab，填 HTTPS 站点根地址、`组/项目`、令牌环境变量名和监听对象。代码评审用 `merge_requests`，失败排查用 `pipelines`。已有项目选错监听对象时请另建来源，避免改变正在运行的订阅。接入前核实项目访问和对执行助手共享数据的权限。仅把变量名存在配置中不会授予项目访问权。试配不联网验证 GitLab，首次运行应核对真实收件与授权结果。
+
+- 合并请求只读 [GitLab 差异](https://docs.gitlab.com/api/merge_requests/#list-merge-request-diffs)，根据消息正文中唯一的完整链接或明确的 `!编号` 定位。文件过多、差异过长、疑似含敏感内容、无法核对完整性时会标记缺口。模板只做差异检查，不拉取项目、运行测试或合并代码。
+- [流水线](https://docs.gitlab.com/api/pipelines/)按同一项目和编号关联，失败时最多列出十个[失败任务](https://docs.gitlab.com/api/jobs/)。默认不读取任务日志。明确授权后最多对两个任务提取有限的诊断摘要。过滤无法识别全部敏感信息，组织不允许时请保持默认。
+- 在「事件订阅」编辑原订阅的授权，可直接取消日志读取。取消工具的自动授权会改为逐次确认。要重新开放日志，回到「秘书会话」选择范围并试配。核对期间如果配置发生变化，原来的核对凭据失效。
 
 钉钉只在选用时安装。优先在[秘书会话](README.md#关注钉钉群消息)里提出监听需求，先核对企业授权和模型处理范围。工作台的[安装脚本](vendor/dingtalk/install.py)按平台选择 [CLI v1.0.71 官方发行包](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/tag/v1.0.71)，支持 Windows x64、macOS Apple 芯片和 Intel x64。下载或校验失败时重试，不跳过校验。
 

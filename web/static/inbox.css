@@ -36,6 +36,15 @@
 .mail-entry{border-top:1px solid #e1ebe5;padding-top:14px;display:grid;gap:8px}
 .mail-entry.mine{border:0;border-radius:9px;background:#f4f7f5;padding:15px}
 .mail-entry .line{justify-content:space-between;gap:6px}
+.mail-thread,.mail-thread>*{min-width:0}
+.mail-thread{display:grid;gap:12px}
+.mail-thread>.mail-meta{color:#376954;font-size:13px}
+.mail-thread-result{padding:12px 14px;border-radius:10px;color:#235841;background:#eff7f1;font-size:14px}
+#mail-thread-history{font-size:14px}
+#mail-thread-history[open]{display:grid;gap:12px}
+#mail-thread-history .mail-entry{margin-top:12px}
+#mail-thread-history .mail-entry strong{min-width:0}
+#mail-thread-confirm{max-width:100%;white-space:normal;overflow-wrap:anywhere}
 .mail-sheet button.quiet{padding:4px 0;color:#216848;white-space:normal;overflow-wrap:anywhere;justify-self:start}
 .mail-sheet small,.mail-sheet .line,.mail-sheet>*{min-width:0}
 .mail-sheet footer{border-top:1px solid #e0eae5;padding-top:14px;gap:19px}

@@ -13,6 +13,10 @@ from .impl.builtins import BUILTIN_EVENTS, BUILTIN_KINDS
 ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,100}')
 
 
+class ToolRefused(ValueError):
+    """工具已明确拒绝且未产生业务写入。仅可包含可交给执行助手的受控说明。"""
+
+
 @dataclass(frozen=True)
 class Adapter:
     label: str

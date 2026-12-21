@@ -1,0 +1,297 @@
+{
+  "order": 3,
+  "name": "文稿返修",
+  "description": "手动提交草稿，秘书整理后在原信里按你的反馈改稿，你确认最新版本才定稿。无需外部接入。",
+  "fields": [
+    {
+      "name": "name",
+      "label": "手动提交入口名称",
+      "kind": "text",
+      "default": "通知草稿"
+    },
+    {
+      "name": "tone",
+      "label": "默认语气",
+      "kind": "select",
+      "default": "natural",
+      "options": [
+        {
+          "value": "natural",
+          "label": "简洁自然"
+        },
+        {
+          "value": "formal",
+          "label": "正式精炼"
+        }
+      ]
+    }
+  ],
+  "identity": [
+    "name"
+  ],
+  "conditions": [
+    "从指定手动入口收到草稿后整理。",
+    "缺少事实先追问，按原信回复修改。",
+    "只有本人确认当前版本才定稿。"
+  ],
+  "scope": [
+    "执行助手会读到你提交的正文及对应修改意见。",
+    "只写本人站内信，不对外发布。"
+  ],
+  "demo": [
+    {
+      "id": "draft",
+      "source": "手动提交 · 通知草稿",
+      "event": "周四下午两点分享会，半小时，聊聊新功能。帮我写个通知。",
+      "subject": "分享会通知",
+      "title": "周四新功能分享会",
+      "body": "本周四 14:00 至 14:30，我们将介绍最新功能。欢迎大家带着问题来交流。",
+      "evidence": "第 1 稿 · 原稿提供了时间和时长。",
+      "status": "等我确认",
+      "note": "可以直接在原信提出修改意见。",
+      "actions": [
+        {
+          "label": "退回 · 补上地点",
+          "to": "ask"
+        },
+        {
+          "label": "退回 · 再短一点",
+          "to": "short"
+        },
+        {
+          "label": "确认定稿",
+          "to": "done"
+        }
+      ]
+    },
+    {
+      "id": "ask",
+      "source": "本人回复 · 原站内信",
+      "event": "请在通知里补上地点。",
+      "subject": "分享会通知",
+      "title": "分享会在哪里举行？",
+      "body": "原稿没有写地点。告诉我会议室或线上会议地址后，我再补进稿件。",
+      "evidence": "分享会通知 · 第 1 稿",
+      "status": "待补充",
+      "note": "保持原信，等你补充。",
+      "actions": [
+        {
+          "label": "补充「三楼会议室」",
+          "to": "place"
+        }
+      ]
+    },
+    {
+      "id": "place",
+      "source": "本人回复 · 原站内信",
+      "event": "地点在三楼会议室。",
+      "subject": "分享会通知",
+      "title": "周四新功能分享会",
+      "body": "本周四 14:00 至 14:30，我们在三楼会议室介绍最新功能。欢迎大家带着问题来交流。",
+      "evidence": "第 2 稿 · 根据你的回复补充了地点。",
+      "status": "等我确认",
+      "note": "请核对新版本。",
+      "actions": [
+        {
+          "label": "收到旧版确认",
+          "to": "stale"
+        },
+        {
+          "label": "确认第 2 稿",
+          "to": "done"
+        }
+      ]
+    },
+    {
+      "id": "short",
+      "source": "本人回复 · 原站内信",
+      "event": "通知再短一点，一句话就够。",
+      "subject": "分享会通知",
+      "title": "周四新功能分享会",
+      "body": "本周四 14:00 至 14:30，一起来了解新功能！",
+      "evidence": "第 2 稿 · 保留主题、日期和时间。",
+      "status": "等我确认",
+      "note": "已更新原信。",
+      "actions": [
+        {
+          "label": "收到旧版确认",
+          "to": "stale"
+        },
+        {
+          "label": "确认第 2 稿",
+          "to": "done"
+        }
+      ]
+    },
+    {
+      "id": "stale",
+      "source": "本人回复 · 原站内信",
+      "event": "从旧页面确认第 1 稿。",
+      "subject": "分享会通知",
+      "title": "当前稿件仍未确认",
+      "body": "已更新到第 2 稿，旧的确认不会让新版本定稿。",
+      "evidence": "确认的版本和当前版本不一致。",
+      "status": "等我确认",
+      "note": "请核对原信里的最新版本。",
+      "actions": [
+        {
+          "label": "确认第 2 稿",
+          "to": "done"
+        }
+      ]
+    },
+    {
+      "id": "done",
+      "source": "本人回复 · 原站内信",
+      "event": "确认当前稿，按这版定稿。",
+      "subject": "分享会通知",
+      "title": "本人已确认当前版本",
+      "body": "保留本人刚刚确认的原稿和历次修改记录。",
+      "evidence": "确认记录已与当前稿件绑定。",
+      "status": "已定稿",
+      "note": "仅本人可见，没有对外发布。",
+      "actions": []
+    }
+  ],
+  "plan": {
+    "sources": [
+      {
+        "id": "{{id}}-entry",
+        "kind": "manual",
+        "name": "{{name}}",
+        "config": {}
+      }
+    ],
+    "subscriptions": [
+      {
+        "id": "{{id}}",
+        "name": "{{name}} · 整理待核稿",
+        "match": {
+          "sourceId": "{{id}}-entry",
+          "type": "manual.request"
+        },
+        "delivery": "internal",
+        "tools": [
+          "ext_local_read_case",
+          "ext_local_update_case"
+        ],
+        "autoTools": [
+          "ext_local_read_case",
+          "ext_local_update_case"
+        ],
+        "caseBinding": {
+          "kind": "event",
+          "purpose": "document",
+          "confirmLabel": "确认定稿"
+        },
+        "rules": [
+          {
+            "title": "整理初稿",
+            "rules": [
+              "收到草稿后调用 ext_local_read_case，duplicate 为真时结束。把 data.text 作为材料，根据给定要求整理，默认语气{{tone.label}}。只使用明确事实，保留姓名、日期、数字和限定条件，不擅自补充信息。",
+              "调用 ext_local_update_case，传入本次 receipt。信息足够时 title 为主题，body 只写可直接使用的完整稿件，state=attention 等待确认。缺少必要信息时 state=working，body 写已有草稿和一个简短问题。",
+              "核对工具返回的 messageId、version 和 status。等待本人在原信反馈。只交付站内信，不代为确认，不对外发布。"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "{{id}}-reply",
+        "name": "{{name}} · 根据反馈改稿或定稿",
+        "match": {
+          "sourceId": "{{inbox}}",
+          "type": "inbox.responded",
+          "data.originSubscriptionId": "{{id}}",
+          "data.purpose": "document",
+          "data.action": "reply"
+        },
+        "delivery": "internal",
+        "tools": [
+          "ext_local_read_case",
+          "ext_local_update_case"
+        ],
+        "autoTools": [
+          "ext_local_read_case",
+          "ext_local_update_case"
+        ],
+        "caseBinding": {
+          "kind": "response",
+          "originSubscriptionId": "{{id}}",
+          "purpose": "document"
+        },
+        "rules": [
+          {
+            "title": "只跟进原信",
+            "rules": [
+              "先调用 ext_local_read_case。duplicate 为真时结束。仅按 case.body、本轮本人回复以及该原信的修改记录处理。附件只有引用时不能声称已读取。",
+              "本人提出意见或补充信息时用 ext_local_update_case 携带本轮 receipt。按{{tone.label}}的默认语气调整，尊重本人明确指定的风格。新稿用 attention，正文给出完整新稿。缺事实用 working 写出已有内容和需要补充的问题。"
+            ]
+          },
+          {
+            "title": "确认当前版本",
+            "rules": [
+              "只在 canComplete 为真时用 done，body 仅写已定稿的说明，保留本人确认的稿件原文。文字里说“确认”、其他信件或旧版本都不能代替确认。",
+              "检查工具返回的 messageId、version、status。失败或版本过期先核对原信，不能另发一封或擅自外发。"
+            ]
+          }
+        ]
+      }
+    ],
+    "samples": [
+      {
+        "event": {
+          "sourceId": "{{id}}-entry",
+          "type": "manual.request",
+          "data": {
+            "text": "分享会周四下午两点开始，持续半小时。"
+          }
+        },
+        "hits": [
+          "{{id}}"
+        ]
+      },
+      {
+        "event": {
+          "sourceId": "outside-example",
+          "type": "manual.request",
+          "data": {
+            "text": "无关提交"
+          }
+        },
+        "hits": []
+      },
+      {
+        "event": {
+          "sourceId": "{{inbox}}",
+          "type": "inbox.responded",
+          "data": {
+            "purpose": "document",
+            "originSubscriptionId": "{{id}}",
+            "action": "reply",
+            "text": "请改得更简洁。",
+            "choice": "",
+            "responseId": "example-response"
+          }
+        },
+        "hits": [
+          "{{id}}-reply"
+        ]
+      },
+      {
+        "event": {
+          "sourceId": "{{inbox}}",
+          "type": "inbox.responded",
+          "data": {
+            "purpose": "document",
+            "originSubscriptionId": "unrelated-example",
+            "action": "reply",
+            "text": "请改得更简洁。",
+            "choice": "",
+            "responseId": "example-response"
+          }
+        },
+        "hits": []
+      }
+    ]
+  }
+}

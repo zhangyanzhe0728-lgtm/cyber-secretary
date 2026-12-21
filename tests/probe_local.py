@@ -31,6 +31,9 @@ class Echo(BaseHTTPRequestHandler):
             data = ZstdDecompressor().decompress(data, max_output_size=16*1024*1024)
         body = json.loads(data)
         self.server.received.append(body)
+        if workflow := getattr(self.server, 'workflow', None):
+            action = workflow(body['input'])
+            self.server.calls = [action] if action else []
         hold = getattr(self.server,'hold',None)
         if hold:
             self.server.hold=None
@@ -233,6 +236,10 @@ def main():
                 threading.Thread(target=service.serve_forever, daemon=True).start()
             try:
                 live.start()
+                if '--workflows' in sys.argv:
+                    from probe_workflows import codex
+                    codex(model, live, server, cfg, agents)
+                    return
                 first = completed(live, submit(server, cfg, live, 1))
                 thread = live.thread_id
                 assert thread and first['answer'] == 'local-echo-ok-1'

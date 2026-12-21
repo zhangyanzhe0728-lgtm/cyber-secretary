@@ -14,7 +14,8 @@
 | 主人想做什么 | 工作台秘书的操作 |
 | --- | --- |
 | 咨询、一次性处理 | 直接回复。不会创建自动任务。 |
-| 了解现状 | `inspect_setup` 返回已配置的来源、订阅、工具、版本，以及 `knowledge` 场景目录和 `connectionGuides` 可用接入。用 `subscriptionId` 单独核对已有任务。 |
+| 了解现状 | `inspect_setup` 返回已配置的来源、订阅、工具、版本，以及 `knowledge` 场景目录、`workflows` 流程和 `connectionGuides` 可用接入。用 `subscriptionId` 单独核对已有任务。 |
+| 查看或使用流程 | 先读本机目录。调用 `propose_setup`，传当前 `baseRevision` 和 `mode=workflow`，可指定目录中的 `workflow` 标识。仅把用户已说明的普通偏好放到 `answers`。由本人选择范围、检查示例、核对授权并确认启用。 |
 | 查询参考资料 | `inspect_setup(topic="minutes")` 读取一份会议纪要笔记。条目标识来自 `knowledge`。资料不会增加权限。 |
 | 缺一个关键选择 | `propose_setup` 传当前 `baseRevision`、`mode=ask`、`question` 和 `options`，例如「需要哪些内容？」和 `["决定事项","负责人","截止时间"]`。可选 `multiple=true`。返回 `awaiting_answer` 后结束本轮，点击选项仅编辑草稿。 |
 | 给本人设一次或按周重复的站内信提醒 | 查看 [提醒笔记](guides/knowledge/reminder.md)。使用 `inspect_setup` 的发送时刻和时区，缺什么问什么。用 `propose_setup` 传当前 `baseRevision`、`mode=schedule` 和 `schedule`，时间明确后让本人核对日期和权限。单次只传 `date`，按星期重复只传 `days`。 |

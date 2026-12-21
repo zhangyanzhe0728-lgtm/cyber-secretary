@@ -7,6 +7,14 @@ from events.impl.inbox import InboxResponded, RESPONDED
 from .storage import Storage, digest, encode, field, image_bytes, latest, letter, one, post, stamp, uid
 
 
+def _reply_title(db, info, response):
+    # 同一事件恢复投递时必须保持提交时的内容。版本信的最新标题可能已经改变。
+    if info['kind'] == 'thread':
+        return one(db, 'SELECT title FROM thread_versions WHERE letter=? AND reply=?',
+                   info['id'], response)['title']
+    return info['title']
+
+
 class Mailbox(Storage):
     def _stage(self, db, response, key, document):
         event_id = uid()
@@ -15,7 +23,7 @@ class Mailbox(Storage):
         return event_id
 
     def submit(self, args, deliver):
-        if set(args) - {'id', 'requestKey', 'text', 'choice', 'image', 'action', 'draftId', 'values'}:
+        if set(args) - {'id', 'requestKey', 'text', 'choice', 'image', 'action', 'draftId', 'values', 'version'}:
             raise ValueError('回执含未知字段')
         message = field(args.get('id'))
         key = field(args.get('requestKey'))
@@ -34,8 +42,13 @@ class Mailbox(Storage):
                                previous['id'])['id']
             else:
                 info = letter(db, message)
-                if info['kind'] != 'action':
+                if info['kind'] not in ('action', 'thread'):
                     raise ValueError('该通知只需知悉')
+                if info['kind'] == 'thread':
+                    if action != 'reply' or image or (text and choice):
+                        raise ValueError('请单独提交文字反馈或选择确认当前版本')
+                elif 'version' in args:
+                    raise ValueError('普通回执不接受事项版本')
                 if choice and choice not in json.loads(info['choices']):
                     raise ValueError('请使用原信给出的选项')
                 if choice and image:
@@ -73,6 +86,9 @@ class Mailbox(Storage):
                 if confirmation:
                     db.execute("UPDATE drafts SET state='confirmed' WHERE id=?", (draft_id,))
                 response, now = uid(), stamp()
+                if info['kind'] == 'thread':
+                    from .threads import bind_reply
+                    bind_reply(db, info, args.get('version'), choice, response)
                 attachment = uid() if image else ''
                 if image:
                     db.execute('INSERT INTO images VALUES (?,?,?,?)', (attachment, *image, now))
@@ -83,6 +99,18 @@ class Mailbox(Storage):
                 event_id = self._stage(db, response, key, document)
         return self.publish(event_id, deliver)
 
+    def _thread_delivery(self, db, entry):
+        """投递和本地回写分两次提交。重投前以路由日志为准，不能恢复已过期的投递。"""
+        with self.config.journal.db() as journal:
+            trace = journal.execute('SELECT state FROM inbox WHERE id=?', (entry['id'],)).fetchone()
+        if not trace and entry['state'] in ('saved', 'failed'):
+            return entry['state']
+        if not trace or trace[0] not in ('queued', 'unmatched', 'failed'):
+            raise ValueError('原投递已过期或尚待核实，请先查看事件记录')
+        if trace[0] != entry['state']:
+            db.execute('UPDATE outbox SET state=? WHERE id=?', (trace[0], entry['id']))
+        return trace[0]
+
     def redeliver(self, args, deliver, *, unhandled=None):
         key = field(args.get('requestKey'))
         response = field(args.get('responseId'))
@@ -91,12 +119,24 @@ class Mailbox(Storage):
             row = latest(db, field(args.get('id')))
             if row['id'] != response:
                 raise ValueError('只可重投当前回执')
+            info = letter(db, row['letter'])
+            if info['kind'] == 'thread':
+                current = one(db, 'SELECT reply FROM thread_versions WHERE letter=? ORDER BY seq DESC LIMIT 1',
+                              info['id'])
+                if info['state'] != 'submitted' or current['reply'] != response:
+                    raise ValueError('原信已处理或已更新，不能重投此回执')
             entry = one(db, 'SELECT * FROM outbox WHERE response=? ORDER BY rowid DESC LIMIT 1', response)
-            if entry['request'] == key or entry['state'] in ('saved', 'failed'):
+            if entry['request'] != key and args.get('eventId', entry['id']) != entry['id']:
+                raise ValueError('回执已重新投递，请刷新后核对最新结果')
+            state = self._thread_delivery(db, entry) if info['kind'] == 'thread' else entry['state']
+            # 投递回写失败也可能已产生任务。只有查不到任务或已核实结束时才允许补投。
+            if info['kind'] == 'thread' and state == 'failed' and unhandled and unhandled(entry['id']) is False:
+                raise ValueError('请先在原助手核对这一轮的处理结果')
+            if entry['request'] == key or state in ('saved', 'failed'):
                 event_id = entry['id']
-            elif entry['state'] == 'unmatched' or (
-                    entry['state'] == 'queued' and unhandled and unhandled(entry['id'])
-                    and letter(db,row['letter'])['state'] == 'submitted'):
+            elif state == 'unmatched' or (
+                    state == 'queued' and unhandled and unhandled(entry['id'])
+                    and info['state'] == 'submitted'):
                 if db.execute('SELECT 1 FROM outbox WHERE request=?', (key,)).fetchone():
                     raise ValueError('请使用新的重投标识')
                 event_id = self._stage(db, response, key, document)
@@ -109,8 +149,9 @@ class Mailbox(Storage):
             entry = one(db, 'SELECT * FROM outbox WHERE id=?', event_id)
             row = one(db, 'SELECT * FROM responses WHERE id=?', entry['response'])
             info = letter(db, row['letter'])
+            title = _reply_title(db, info, row['id'])
         data = dict(messageId=info['id'], responseId=row['id'], originEventId=info['origin'],
-                    originSubscriptionId=info['subscription'], purpose=info['purpose'], title=info['title'],
+                    originSubscriptionId=info['subscription'], purpose=info['purpose'], title=title,
                     caseKey=info['case_key'], action=row['action'], text=row['text'], choice=row['choice'],
                     attachmentId=row['attachment'], draftId=row['draft'], confirmationId=row['confirmation'])
         state = entry['state']
@@ -144,11 +185,13 @@ class Mailbox(Storage):
             if stopping.wait(3600):
                 break
 
-    def bound(self, db, event):
+    def bound(self, db, event, *, threaded=False):
         """附件及表单只准通过当前真实回执访问，工具不接收任意路径或记录 ID。"""
         entry = one(db, 'SELECT * FROM outbox WHERE id=?', event['id'])
         row = one(db, 'SELECT * FROM responses WHERE id=?', entry['response'])
         msg = letter(db, row['letter'])
+        if (msg['kind'] == 'thread') != threaded:
+            raise PermissionError('当前工具不能处理此类型的回执')
         data = event['data']
         current = one(db, 'SELECT id FROM outbox WHERE response=? ORDER BY rowid DESC LIMIT 1', row['id'])
         if (event['type'] != RESPONDED or entry['state'] == 'unmatched' or event['sourceId'] != self.config.inbox_source_id
@@ -158,6 +201,7 @@ class Mailbox(Storage):
                 or data.get('draftId') != row['draft'] or data.get('attachmentId') != row['attachment']
                 or data.get('originEventId') != msg['origin'] or data.get('originSubscriptionId') != msg['subscription']
                 or data.get('caseKey') != msg['case_key'] or data.get('purpose') != msg['purpose']
+                or (threaded and data.get('title') != _reply_title(db, msg, row['id']))
                 or latest(db, row['letter'])['id'] != row['id']):
             raise PermissionError('本次回执不匹配或已由新版本替换')
         return row, msg

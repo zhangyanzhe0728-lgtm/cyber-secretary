@@ -1,6 +1,6 @@
 'use strict';
 // 引导只渲染当前卡片声明的问题和能力。目录、匹配、规则和权限由服务核验。
-(()=>{
+const replaceSetupConnection=(()=>{
 let draft=null;
 const node=id=>setupCard.querySelector('#guide-'+id);
 const option=(key,label,value)=>`<option value="${esc(key)}"${key===value?' selected':''}>${esc(label)}</option>`;
@@ -146,7 +146,7 @@ function questions(r,d,steps){
     ${d.retry?button('retry','重新查询'):''}`;
   return frame(steps,d.index+1,part.question,body,
     (d.index?button('back','上一步'):button('login','授权其他账号')+button('stop','返回授权'))+
-    button('next',d.busy?'正在核对范围…':last?'用示例试配 →':'下一步 →',true,!!d.loading||!ready(d,part)),d.error,d.busy);
+    button('next',d.busy?'正在核对范围…':!last?'下一步 →':r.sourceOnly?'使用此范围':'用示例试配 →',true,!!d.loading||!ready(d,part)),d.error,d.busy);
 }
 
 function clearChildren(d,role){
@@ -225,7 +225,8 @@ function saved(r){
 setupRenderers.set('guide',r=>{
   if(r.mode==='guided')return r.state==='saved'?saved(r):preview(r);
   if(!draft||draft.id!==r.id||draft.session!==r.access.session)draft=fresh(r);
-  const d=draft,steps=['连接'+d.form.connection.name,...parts(d).map(p=>p.title),'试配确认'];
+  const d=draft,steps=['连接'+d.form.connection.name,...parts(d).map(p=>p.title)];
+  if(!r.sourceOnly)steps.push('试配确认');
   if(r.access.stage!=='ready')return auth(r,d,steps);
   const root=fields(d).find(f=>f.directory&&!directory(d,f).parents.length);
   if(!d.lists[root.name]){
@@ -298,15 +299,18 @@ actions.guideChoice=(id,b)=>{
   draw();[...node(key).querySelectorAll('button')].find(el=>el.dataset.key===id)?.focus({preventScroll:true});
 };
 async function replace(r,action,params={}){
+  if(setupBusy||sendingOwner||checkingReceipt||setupReview?.id!==r.id)return;
   if(ownerText.value.trim()&&action!=='edit')throw Error('请先处理输入框里的草稿，再继续配置。');
   if(dirty.size)throw Error('请先处理页面上未保存的配置。');
-  setupBusy=true;updateComposer();
+  const thread=secretaryThreadId,selection=conversation.selection;
+  setupMutation++;setupBusy=true;updateComposer();
   const d=draft;
   if(action==='preview'){d.busy=true;draw()}
   try{
     const changed=await request(r,action,params);
     const data=await api('secretary/status?scope=conversation');
-    if(data.threadId!==secretaryThreadId||data.setupReview?.id!==changed.id)throw Error('会话已变化，请核对最新方案。');
+    if(data.threadId!==thread||thread!==secretaryThreadId||selection!==conversation.selection||
+      data.setupReview?.id!==changed.id)throw Error('会话已变化，请核对最新方案。');
     setupReview=data.setupReview;
     draw(true);
   }catch(err){
@@ -314,7 +318,7 @@ async function replace(r,action,params={}){
     else throw err;
   }finally{
     if(current(d)&&d.busy){d.busy=false;draw(true)}
-    setupBusy=false;updateComposer();
+    setupMutation++;setupBusy=false;updateComposer();
     await refreshSecretary();
   }
 }
@@ -365,4 +369,5 @@ actions.guideStep=async action=>{
     .map(f=>[f.name,d.values[f.name]]));
   await replace(r,'preview',{selection});
 };
+return replace;
 })();
