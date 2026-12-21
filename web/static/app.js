@@ -49,7 +49,13 @@ function render(){renderEventTypes();renderSourceTabs();renderSources();renderSu
 async function refreshStatus(){
   if(loadingStatus)return;
   loadingStatus=true;
-  try{status=await api('status');renderSources();renderConnection();}
+  try{
+    status=await api('status');renderSources();renderConnection();
+    for(const badge of document.querySelectorAll('#subscription-list [data-timer-id]')){
+      const timer=sourceBy(badge.dataset.timerId);
+      if(timer)badge.textContent=schedules.subscriptionState(timer);
+    }
+  }
   finally{loadingStatus=false;}
 }
 async function save(next){

@@ -38,6 +38,11 @@ def send(context, args):
         return config.mailbox.follow_up(subscription['id'], event, args)
     if 'state' in args:
         raise ValueError('新来信不能预设处理状态')
+    if subscription.get('noticePerEvent'):
+        if args.get('kind') != 'notice':
+            raise ValueError('该订阅每个事件只允许一封通知')
+        # 用服务端收件身份约束去重。重试时模型换键或改写时区也不能重复通知。
+        args = dict(args, requestKey=event['id'], caseKey=event['id'])
     ids = args.get('relatedEventIds', [])
     if not isinstance(ids, list) or len(ids)>20 or any(not isinstance(k, str) for k in ids):
         raise ValueError('请提供有效的关联事件')

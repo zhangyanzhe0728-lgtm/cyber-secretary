@@ -99,6 +99,10 @@ def submit(server, cfg, session, sequence, **overrides):
 
 def completed(live, ticket, on_request=None):
     assert ticket['state'] == 'queued'
+    return completed_job(live, ticket['id'], on_request)
+
+
+def completed_job(live, ident, on_request=None):
     deadline = time.monotonic()+55
     while time.monotonic()<deadline:
         state = live.snapshot()
@@ -106,7 +110,7 @@ def completed(live, ticket, on_request=None):
             if not on_request:
                 raise AssertionError('Unexpected approval in isolated probe: '+str([r['method'] for r in state['requests']]))
             on_request(state['requests'])
-        job = next(j for j in state['jobs'] if j['id'] == ticket['id'])
+        job = next(j for j in state['jobs'] if j['id'] == ident)
         if job['status'] not in ('pending','running'):
             break
         time.sleep(.2)
@@ -171,6 +175,27 @@ def check_live_steering(model,live,server,cfg):
     assert cfg.setup.visible(live) is None
     assert submit(server,cfg,live,7,**args)==result
     print('OK: native turn/steer on the same turn, guide delivered, priority before queued chat, no duplicate turn')
+
+
+def check_reminder(model, live, server, cfg, agents):
+    from events.runtime import EventRuntime
+    from probe_reminder import check
+
+    def prepare_calls(actions):
+        assert not model.calls
+        model.calls = actions
+
+    def owner(seq, text):
+        ticket = submit(server, cfg, live, seq + 9, text=text)
+        assert ticket['state'] == 'queued'
+        return ticket['id']
+
+    runtime = EventRuntime(cfg, live.enqueue)
+    with patch.object(cfg.setup, 'applied_revision', lambda: runtime.applied_revision):
+        check(runtime, live, prepare=prepare_calls, submit=owner,
+              finish=lambda ident: completed_job(live, ident),
+              click=lambda **args: workspace(args, cfg, live, agents, None))
+    assert not model.calls
 
 
 def main():
@@ -290,6 +315,8 @@ def main():
                 print('OK: manual mode required one in-page approval and delivered one more test letter')
                 check_live_steering(model,live,server,cfg)
                 check_choices(model,live,server,cfg)
+                if '--reminder' in sys.argv:
+                    check_reminder(model, live, server, cfg, agents)
             finally:
                 live.close()
                 server.shutdown()

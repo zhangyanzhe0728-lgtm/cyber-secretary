@@ -1,5 +1,5 @@
 """持久收件、去重、路由和显式规则查询。无模型、无业务动作。"""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
@@ -10,7 +10,7 @@ import threading
 from .event_bus import Subscription
 from .models import Event
 from .impl.relations import resource_links
-from .registry import event_properties
+from .registry import cursor_key, event_properties, recurring_keys, sources
 
 
 class DeliveryExpired(ValueError):
@@ -87,10 +87,27 @@ class Journal:
         finally:
             db.close()
 
-    def remember(self, document):
+    def remember(self, document, *, previous=None, effective_at=None):
         with self.db() as db:
-            db.execute('INSERT OR IGNORE INTO versions(revision,document) VALUES (?,?)',
-                       (document['revision'], dump(document)))
+            saved = db.execute('INSERT OR IGNORE INTO versions(revision,document) VALUES (?,?)',
+                               (document['revision'], dump(document)))
+            if not saved.rowcount or effective_at is None:
+                return
+            if previous is None:
+                # 若在替换配置文件和保存版本之间退出，重启时按文件落盘时间补记。
+                row = db.execute('SELECT document FROM versions WHERE revision=?',
+                                 (document['revision'] - 1,)).fetchone()
+                if not row:
+                    return
+                previous = json.loads(row[0])
+            before, after = recurring_keys(previous), recurring_keys(document)
+            db.executemany('DELETE FROM cursors WHERE key=?', [('active:'+key,) for key in before - after])
+            db.executemany('INSERT OR REPLACE INTO cursors VALUES(?,?)',
+                           [('active:'+key, effective_at) for key in after - before])
+
+    def active_since(self, key):
+        """当前周期计划实际生效的下界，不把采集进度当成启用时间。"""
+        return self.cursor('active:' + key)
 
     def revision(self, number):
         with self.db() as db:
@@ -99,21 +116,43 @@ class Journal:
             raise ValueError('配置版本已不存在')
         return json.loads(row[0])
 
-    def cursor(self, key, value=None):
+    def cursor(self, key, value=None, *, received=()):
         with self.db() as db:
-            if value is not None:
+            # 已收件但原队列暂不可用时，投递可按事件编号恢复。尚未收件则不能提交采集进度。
+            if value is not None and all(db.execute('SELECT 1 FROM inbox WHERE id=?', (ident,)).fetchone()
+                                         for ident in received):
                 db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?)', (key, value))
             row = db.execute('SELECT value FROM cursors WHERE key=?', (key,)).fetchone()
             return row[0] if row else None
 
-    def route(self, document, event, deliver, target=None, *, condition=None):
+    def pending_polls(self, source, since):
+        """恢复当前计划已经收件、但启动时仍未能入队的事件。原目标和原规则由 route 核对。"""
+        pending = {}
+        with self.db() as db:
+            rows = db.execute("""SELECT i.payload, v.document FROM inbox i JOIN versions v
+                                 ON i.revision=v.revision WHERE i.source=? AND i.state IN ('pending','failed')
+                                 ORDER BY i.rowid""", (source['id'],))
+            for row in rows:
+                body = json.loads(row['payload'])
+                if ('_condition' in body or body['type'] not in sources[source['kind']].types
+                        or since is not None and datetime.fromisoformat(body['occurredAt']).timestamp() <= since):
+                    continue
+                original = next((s for s in json.loads(row['document'])['sources'] if s['id']==source['id']), None)
+                if original and cursor_key(original)==cursor_key(source):
+                    pending[body['id']] = Event(**body)
+        return pending
+
+    def route(self, document, event, deliver, target=None, *, condition=None, snapshot=None):
         body = asdict(event)
         ident = event.id
         properties = event_properties(event.type)
         content = body['data'] if condition is None else [body['data'], condition]
         digest = hashlib.sha256(dump(content).encode()).hexdigest()
         with self.lock:
-            with self.db() as db:
+            # 轮询事件在收件事务内固定配置。落盘即完成交接，释放配置锁后再等待会话。
+            with (snapshot or nullcontext(document)) as document, self.db() as db:
+                if document is None:
+                    return [], 'superseded'
                 row = db.execute('SELECT * FROM inbox WHERE id=?', (ident,)).fetchone()
                 if target is None:
                     # 首次接收时确定队列。重采、回执丢失和恢复只回到原目标。
@@ -303,9 +342,34 @@ class DurableBus:
     def __init__(self, config, handler, document=None):
         self.config, self.handler, self.document = config, handler, document
 
-    def publish(self, event):
+    @contextmanager
+    def _poll_snapshot(self, source, event):
+        with self.config.lock:
+            doc = self.config.read()
+            active = {s['match']['type'] for s in doc['subscriptions']
+                      if s['enabled'] and s['match']['sourceId'] == source['id']}
+            adapter = sources[source['kind']]
+            if source not in doc['sources'] or not adapter.can_poll(active):
+                yield None
+                return
+            # 同一采集期间停用又恢复时，来源本身可能完全相同，仍需核对所属时段。
+            if adapter.recurring(source['config']):
+                since = self.config.journal.active_since(cursor_key(source))
+                if since is not None and datetime.fromisoformat(event.occurredAt).timestamp() <= since:
+                    yield None
+                    return
+            yield doc
+
+    def publish_polled(self, source, event):
+        """采集期间删除、改期或停用时放弃旧结果，且不推进该批游标。"""
+        return self.publish(event, snapshot=self._poll_snapshot(source, event))
+
+    def publish(self, event, *, snapshot=None):
         try:
-            ids, _ = self.config.journal.route(self.document or self.config.read(), event, self.handler)
+            document = None if snapshot else self.document or self.config.read()
+            ids, state = self.config.journal.route(document, event, self.handler, snapshot=snapshot)
+            if state == 'superseded':
+                return None
         except Exception as exc:
             with self.config.journal.db() as db:
                 saved = db.execute("SELECT matches FROM inbox WHERE id=? AND state='failed'",(event.id,)).fetchone()

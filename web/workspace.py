@@ -1,6 +1,7 @@
 """工作空间的只读投影、试配以及用户显式操作。"""
 from contextlib import closing
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
 import json
 import re
@@ -159,6 +160,22 @@ def detail(journal, ident):
             calls=[dict(r) for r in db.execute('SELECT name,state,at,detail FROM attempts WHERE id=?',(ident,))])
 
 
+def timer_sample(config, data):
+    """从来源本身取样。停用或刚创建的订阅还没有采集器状态。"""
+    doc = config.read()
+    if data.get('revision') != doc['revision']:
+        raise ConfigurationConflict('来源配置已更新，请重新加载后试配')
+    source = next((s for s in doc['sources'] if s['id']==data.get('sourceId') and s['kind']=='timer'), None)
+    if not source:
+        raise ValueError('未找到该定时来源')
+    settings = source['config']
+    once = adapters.once_slot(settings)
+    stamp = once.isoformat() if once else adapters.next_tick(settings, datetime.now(timezone.utc))
+    if not stamp:
+        raise ValueError('未找到有效的计划时段，请检查来源配置')
+    return dict(slot=stamp)
+
+
 def simulate(config, data):
     doc = config.read()
     sub, sample = data['subscription'], data['sample']
@@ -200,7 +217,7 @@ def owner_message(data, config, secretary):
     if steering:
         if set(data) != base | {'jobId','turnId'}:
             raise ValueError('引导只接受当前目标和消息正文')
-    elif (set(data)-{'priority', 'connection', 'answerTo'} != base | {'enable'}
+    elif (set(data)-{'priority', 'connection', 'answerTo', 'zone'} != base | {'enable'}
           or 'answerTo' in data and (not isinstance(data['answerTo'],str)
                                       or not re.fullmatch('[a-f0-9]{64}', data['answerTo']) or data.get('enable'))
           or type(data.get('priority',False)) is not bool
@@ -215,6 +232,15 @@ def owner_message(data, config, secretary):
         raise ValueError('配置版本或启用标识无效')
     now = datetime.now(timezone.utc)
     content = dict(text=text.strip())
+    if 'zone' in data:
+        zone = data['zone']
+        if not isinstance(zone, str) or not re.fullmatch(r'[A-Za-z0-9_+/-]{1,100}', zone):
+            raise ValueError('请检查发送时区')
+        try:
+            content['zone'] = ZoneInfo(zone).key
+        except (ZoneInfoNotFoundError, ValueError):
+            # 浏览器时区库可能更新。旧工作台仍能收消息，必要时由秘书询问。
+            pass
     if data.get('priority'):
         content['priority']=True
     event = adapters.make_event(CHAT_SOURCE, OWNER_MESSAGE, key, now.isoformat(), now, content)
@@ -412,7 +438,8 @@ def workspace(data, config, secretary, agents, messenger):
         matches, state = journal.route(doc, event, secretary.enqueue)
         return dict(id=event.id, state=state, matches=matches)
     if method == 'catalog':
-        return dict(sources={k:dict(label=a.label,settings=a.settings) for k,a in adapters.sources.items()},
+        return dict(sources={k:dict(label=a.label, settings=a.settings, alternateSettings=a.alternate_settings)
+                             for k,a in adapters.sources.items()},
                     tools=[d for d, _ in adapters.tools.values() if not d.get('ownerOnly')],
                     ownerTools=[d for d, _ in adapters.tools.values() if d.get('ownerOnly')])
     if method == 'continueReport':
@@ -426,6 +453,8 @@ def workspace(data, config, secretary, agents, messenger):
         return records(config.path.parent,data)
     if method == 'discover':
         return invoke(data['provider'])
+    if method == 'timerSample':
+        return timer_sample(config,data)
     if method == 'simulate':
         return simulate(config,data)
     if method == 'activity':

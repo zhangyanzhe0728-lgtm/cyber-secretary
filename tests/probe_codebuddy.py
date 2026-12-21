@@ -230,6 +230,32 @@ def weekly(app, model):
     print('通过 · 工具试配、确认、定时触发、重复事件、重复调用和站内信凭据', flush=True)
 
 
+def reminder(app, model):
+    if __package__:
+        from .probe_reminder import check
+    else:
+        from probe_reminder import check
+
+    def prepare(actions):
+        def decide(prompt, index, messages):
+            if index >= len(actions):
+                return None
+            name, args = actions[index]
+            if name == 'propose_setup':
+                # 首条消息可能同时启用助手，必须以工具读到的版本为准。
+                lookup, reference = [tool_result(m) for m in messages if m['role'] == 'tool'][-2:]
+                assert 'reminder' in lookup['knowledge'] and reference['topic'] == 'reminder'
+                args = dict(args, baseRevision=lookup['baseRevision'])
+            return name, args
+
+        model.next_call = decide
+
+    check(app.runtime, app.chat, prepare=prepare,
+          submit=lambda seq, text: app.submit('fixture-reminder-' + str(seq), text),
+          finish=app.finish, click=app.click)
+    assert app.hub.processor() is app.chat and not app.main.history()['items']
+
+
 def group_watch(stack, app, model):
     if __package__:
         from .directory_fixture import Directory
@@ -442,6 +468,8 @@ def probe(folder, model):
             minutes(app, model)
         if '--delegate' in sys.argv:
             binding = delegation(app, model)
+        if '--reminder' in sys.argv:
+            reminder(app, model)
         ident = app.submit('fixture-cancel', '等待取消')
         assert model.waiting.wait(90)
         assert app.chat.interrupt(ident) == 'interrupting'

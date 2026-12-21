@@ -38,7 +38,10 @@ function renderSubscriptions(){
       <h2>${esc(s.name)}　${pill('内置')}</h2><small>本人对话　→　本人发来消息</small></div>
       <div class="line">${cmd('去对话','goChat')}${cmd('最近事件','sourceLog',m.sourceId)}</div></header>
       <p>只在你从秘书会话发送消息时触发。可以问答、澄清需求和试配方案。配置改动由本人在会话中确认后生效。</p></article>`;
-    return `<article class="sheet"><header><div><h2>${esc(s.name||s.id)}　${pill(s.enabled?'已启用':'已停用',s.enabled?'ok':'')}</h2><small>${esc(sourceBy(m.sourceId)?.name)}　→　${esc(eventType(m.type)?.name)}</small></div>
+    const source=sourceBy(m.sourceId);
+    const schedule=source?.kind==='timer'?`<small>${esc(schedules.summary(source.config))}</small>`:'';
+    const enabled=schedule&&s.enabled?`<span data-timer-id="${esc(source.id)}" class="badge ok">${schedules.subscriptionState(source)}</span>`:pill(s.enabled?'已启用':'已停用',s.enabled?'ok':'');
+    return `<article class="sheet"><header><div><h2>${esc(s.name||s.id)}　${enabled}</h2><small>${esc(source?.name)}　→　${esc(eventType(m.type)?.name)}</small>${schedule}</div>
     <div class="line">${cmd('编辑','editSub',s.id)}${cmd('试配','testSub',s.id)}${cmd('复制','copySub',s.id)}</div></header>
     <div class="columns"><div><small>匹配条件</small>${groups.length?groups.map(g=>esc(g.rows.map(r=>{const val=r.value;return (eventType(m.type).fields.find(f=>f.path===r.path)?.name||r.path)+' '+(val?.keywords?.join('、')||val?.pattern||(val?.op==='between'?val.min+' 至 '+val.max:JSON.stringify(val)))}).join(g.mode==='all'?' 且 ':' 或 '))).join('<br>且 '):'接收该来源的全部此类事件'}</div>
     <div><small>业务规则 · ${s.rules?.length||0} 组</small>${esc(s.rules?.map(g=>g.title).join(' · ')||'遵循事件通用规则')}</div>
@@ -79,7 +82,11 @@ function exampleChat(chats,actor,groups){
   }
   return {chat:chats[0],person:chats[0]?.senders?.[0]?.id};
 }
-function example(type,source,groups=[]){
+async function timerSlot(source){
+  const result=await ws('timerSample',{sourceId:source.id,revision:config.revision});
+  return result.slot;
+}
+function example(type,source,groups=[],slot){
   const chats=eligibleChats(source,eventType(type));
   const actor=type==='dingtalk.message.reaction'?'data.operator.id':'data.sender.id';
   const {chat:c,person}=exampleChat(chats,actor,groups);
@@ -91,15 +98,15 @@ function example(type,source,groups=[]){
       reply:{requestKey:'reply:sample-root',requestPrefix:'reply',originalSenderId:'member',replyToMessageId:'original',
         sentAt:new Date(Date.now()-15000).toISOString(),elapsedSeconds:15},raw:{}}:
     type==='agent.report'?{tool:config.agentTools[0]?.name||'example',project:config.agentTools[0]?.projects[0]?.id||'',result:'示例结果'}:
-    type==='timer.tick'?{schedule:source?.name,zone:source?.config.zone,slot:status.sources?.[source?.id]?.nextTick}:
+    type==='timer.tick'?{schedule:source?.name,zone:source?.config.zone,slot}:
     type==='owner.message'?{text:'帮我把刚才的讨论整理成三条要点。'}:
     type==='inbox.responded'?{messageId:'example',responseId:'reply',originEventId:'origin',originSubscriptionId:'example',caseKey:'case',title:'事项反馈',purpose:'example',action:'reply',text:'已处理',choice:'',attachmentId:'',draftId:'',confirmationId:''}:
     Object.fromEntries((eventType(type)?.fields||[]).filter(f=>f.path.startsWith('data.')).map(f=>[f.path.slice(5),source?.config?.[f.path.slice(5)]||f.name]));
-  const at=new Date().toISOString();
+  const at=slot||new Date().toISOString();
   return {id:'sample',type,sourceId:source?.id||'',occurredAt:at,receivedAt:at,data};
 }
 function subscriptionExample(d,positive=true){
-  const e=example(d.match.type,sourceBy(d.match.sourceId),d.groups);
+  const e=example(d.match.type,sourceBy(d.match.sourceId),d.groups,d.sampleSlot);
   const reaction=d.match.type==='dingtalk.message.reaction';
   const actor=reaction?'data.operator.id':'data.sender.id';
   const used=new Set();
@@ -136,7 +143,12 @@ function changeSource(id,type){
   type=type||eventTypes.find(t=>supportsEvent(sourceBy(id),t))?.type;
   const key=JSON.stringify([id,type]);
   draft.sections[key]??={match:{sourceId:id,type},groups:[],rules:[],tools:[],grants:[],delivery:eventType(type)?.restricted?'internal':'ask',replyMode:'single'};
-  draft.current=draft.sections[key];draft.sample=null;draft.test=null;
+  draft.current=draft.sections[key];draft.sample=null;draft.autoSample=true;draft.test=null;
+}
+function subscriptionInputs(){
+  // 样本取自来源，打开试配本身没有修改订阅。
+  const {sampleSlot,sampleRevision,...fields}=draft.current;
+  return JSON.stringify([draft.name,draft.noticePerEvent,fields]);
 }
 function begin(id,source,copy=false,step=0){
   if(draft&&!confirm('替换当前未保存的订阅草稿？'))return;
@@ -149,7 +161,9 @@ function begin(id,source,copy=false,step=0){
   if(s?.selfTarget&&!copy)draft.current.selfTarget=s.selfTarget;
   if(s)Object.assign(draft.current,{groups:asGroups(s.match),rules:s.rules||[],tools:s.tools||[],grants:copy?[]:s.grants||[],delivery:eventType(s.match.type)?.restricted?'internal':copy?'ask':s.delivery||'ask',replyMode:s.replyMode||(s.delivery==='origin'||s.grants?.length?'parts':'single')});
   if(!copy&&s?.autoTools?.includes('send_inbox_message'))draft.current.autoInbox=true;
+  if(!copy&&s?.noticePerEvent)draft.noticePerEvent=true;
   if(copy)draft.current.tools=draft.current.tools.filter(t=>t!==selfNoticeTool&&t!==noticeTool);
+  if(draft.existing)draft.initialInputs=subscriptionInputs();
   markDirty('subscriptions');openWizard();
 }
 actions.editSub=id=>begin(id);actions.copySub=id=>begin(id,null,true);actions.testSub=id=>begin(id,null,false,3);
@@ -228,7 +242,8 @@ function stepThree(d,source){
   <div class="tiles">${[...new Set(tools)].map(t=>`<label class="check"><input type="checkbox" data-needed="${esc(t)}" ${d.tools.includes(t)?'checked':''}>${esc(labels[t]||t)}${labels[t]?' <small>'+esc(t)+'</small>':''}</label>`).join('')}</div>
   ${cmd('管理工具与授权','supplement','tools')}${cmd('设置秘书可用工具','supplement','secretary')}
   <label>结果交付<select id="delivery">${Object.entries(policies).filter(([k])=>limited?k==='internal':['group','self'].includes(k)?canNotify:k!=='origin'||grantable).map(([k,v])=>option(k,v,d.delivery)).join('')}</select></label>
-  ${d.delivery==='internal'&&d.tools.includes('send_inbox_message')?`<label class="check"><input type="checkbox" id="auto-inbox" ${d.autoInbox?'checked':''}>允许本订阅自动写入本机站内信，免逐次确认</label>`:''}
+  ${d.delivery==='internal'&&d.tools.includes('send_inbox_message')?`<label class="check"><input type="checkbox" id="auto-inbox" ${d.autoInbox?'checked':''}>允许本订阅自动写入本机站内信，免逐次确认</label>
+    ${draft.noticePerEvent&&d.match.type!=='inbox.responded'?'<small>每个事件最多发送一封站内通知。</small>':''}`:''}
   ${d.delivery==='self'?`<div class="box"><p>每个事件只能发一条到所选账号自己的钉钉单聊。发送时核对本人，无法确认就停止。</p>
     <label>本人账号<select id="self-account" required><option value="">请选择钉钉账号</option>
     ${config.dingtalk.accounts.map(a=>option(a.id,a.name,d.selfTarget?.accountId)).join('')}</select></label>
@@ -267,13 +282,23 @@ function openWizard(){
   if(!draft)return;
   const d=draft.current,i=draft.step,source=sourceBy(d.match.sourceId);
   const dialog=$('#wizard');
+  const needsSlot=i===3&&source?.kind==='timer'&&d.sampleRevision!==config.revision;
   dialog.innerHTML=`<form><div class="dialog-heading"><h2 id="wizard-title">${draft.existing?'编辑':'新建'}订阅</h2>${cmd('保留草稿并关闭','keep')}</div>
   <div class="steps">${['来源与事件','条件与规则','工具与授权','样本试配'].map((label,n)=>cmd((n+1)+'　'+label,'step',n,n===i?'on':'')).join('')}</div>
-  <div class="wizard-inner">${[stepOne,stepTwo,stepThree,stepFour][i](d,source)}</div>
+  <div class="wizard-inner">${needsSlot?'<p>正在读取计划时段…</p>':[stepOne,stepTwo,stepThree,stepFour][i](d,source)}</div>
   <div class="form-error" id="wizard-error" role="alert"></div>
   <div class="dialog-actions">${cmd('放弃','abandon','','quiet')}${i?cmd('上一步','step',i-1):''}
-  ${i===3?cmd('保存并停用','saveOff'):''}<button class="primary">${i===3?'保存并启用':'下一步'}</button></div></form>`;
-  dialog.querySelector('form').onsubmit=e=>{e.preventDefault();Promise.resolve(i===3?finish(true):actions.step(i+1)).catch(err=>$('#wizard-error').textContent=err.message)};
+  ${i===3?cmd('保存并停用','saveOff'):''}<button class="primary" ${needsSlot?'disabled':''}>${i===3?'保存并启用':'下一步'}</button></div></form>`;
+  const form=dialog.querySelector('form');
+  if(needsSlot){
+    const revision=config.revision;
+    form.onsubmit=e=>e.preventDefault();
+    timerSlot(source).then(slot=>{
+      if(!form.isConnected||!dialog.open||draft?.current!==d)return;
+      if(draft.autoSample)draft.sample=null;
+      d.sampleSlot=slot;d.sampleRevision=revision;openWizard();
+    }).catch(error=>{if(form.isConnected)$('#wizard-error').textContent=error.message});
+  }else form.onsubmit=e=>{e.preventDefault();Promise.resolve(i===3?finish(true):actions.step(i+1)).catch(err=>$('#wizard-error').textContent=err.message)};
   if(!dialog.open)dialog.showModal();
   dialog.scrollTop=0;
 }
@@ -288,7 +313,7 @@ function firstRow(path){
 function updateDraft(e){
   const el=e.target,v=el.value,k=el.dataset,d=current();
   if(el.id==='subname')draft.name=v;
-  if(el.id==='sample')draft.sample=v;
+  if(el.id==='sample'){draft.sample=v;draft.autoSample=false}
   if(el.id==='self-limit'&&d.selfTarget)d.selfTarget.maxLength=Number(el.value);
   if(el.id==='digest-title'&&d.selfTarget)d.selfTarget.title=el.value.trim();
   if(el.id==='digest-hosts'&&d.selfTarget)d.selfTarget.linkHosts=el.value.toLowerCase().split(/[\s,，、]+/).filter(Boolean);
@@ -403,9 +428,13 @@ actions.sample=async v=>{
     if(!job)throw Error('暂无已加载的同类事件');
     event=await ws('sample',{id:job.id});
   }
+  draft.autoSample=v==='yes';
   draft.sample=JSON.stringify(event,null,2);openWizard();
 };
 function assemble(enabled){
+  // 在途任务会逐项核对原订阅。无改动时保留缺省字段、空数组和规则原文。
+  if(draft.existing&&draft.initialInputs===subscriptionInputs())
+    return {...JSON.parse(draft.original),enabled};
   const {match,groups,rules,tools,delivery,grants,replyMode}=structuredClone(current());
   const sub={match,id:draft.id,name:draft.name.trim(),enabled,rules,tools,delivery,grants};
   if(delivery==='self'){
@@ -416,7 +445,10 @@ function assemble(enabled){
     if(!current().groupTarget)throw Error('请在工具与授权中选择目标群');
     sub.groupTarget=structuredClone(current().groupTarget);
   }
-  if(delivery==='internal'&&tools.includes('send_inbox_message')&&current().autoInbox)sub.autoTools=['send_inbox_message'];
+  if(delivery==='internal'&&tools.includes('send_inbox_message')){
+    if(current().autoInbox)sub.autoTools=['send_inbox_message'];
+    if(draft.noticePerEvent&&match.type!=='inbox.responded')sub.noticePerEvent=true;
+  }
   if(delivery==='origin'||grants.length)sub.replyMode=replyMode;
   if(groups.some(g=>g.rows.some(row=>row.value===''||(row.value?.op==='between'&&(row.value.min===''||row.value.max==='')))))throw Error('条件值不能为空，请返回条件与规则');
   if(!draft.name.trim())throw Error('请先填写订阅名称');
@@ -450,11 +482,12 @@ async function finish(enabled){
   if(enabled){
     const result=await actions.simulate();
     if(result.missing.length)throw Error('请先补齐工具权限，或保存并停用');
-    if(sub.delivery==='origin'&&!sub.grants.length)throw Error('请明确原群授权');
+    const grantCount=sub.grants?.length||0;
+    if(sub.delivery==='origin'&&!grantCount)throw Error('请明确原群授权');
     if(sub.selfTarget&&!confirm('确认授权每个命中事件仅通知 '+selfLabel(sub.selfTarget)+'？'))return;
     if(sub.groupTarget&&!confirm('确认授权每个命中事件自动发送一条通知到 '+noticeLabel(sub.groupTarget)+'？'))return;
-    if((!current().groups.length||!result.hit||result.conflict||sub.grants.length)&&!confirm(
-       [!current().groups.length?'将接收「'+sourceBy(sub.match.sourceId).name+'」范围内的全部同类事件':'',!result.hit?'样本未命中':'',result.conflict?'多订阅交付冲突将挂起':'',sub.grants.length?'原群预授权 '+sub.grants.length+' 项':'','确认启用？'].filter(Boolean).join('\n')))return;
+    if((!current().groups.length||!result.hit||result.conflict||grantCount)&&!confirm(
+       [!current().groups.length?'将接收「'+sourceBy(sub.match.sourceId).name+'」范围内的全部同类事件':'',!result.hit?'样本未命中':'',result.conflict?'多订阅交付冲突将挂起':'',grantCount?'原群预授权 '+grantCount+' 项':'','确认启用？'].filter(Boolean).join('\n')))return;
   }
   const next=structuredClone(config);
   if(draft.existing){

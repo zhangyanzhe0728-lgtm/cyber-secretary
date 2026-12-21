@@ -15,6 +15,7 @@ async function start(){
   const groups=process.argv.includes('--group-watch'),guidance=process.argv.includes('--guidance');
   const buddy=process.argv.includes('--codebuddy');
   const direct=process.argv.includes('--model-api');
+  const reminders=process.argv.includes('--reminders');
   let modelPort;
   const unsent=process.argv.includes('--unsent');
   const recovery=unsent||process.argv.includes('--recovery');
@@ -23,7 +24,8 @@ async function start(){
   const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
     {cwd:root,stdio:['pipe','pipe','inherit'],windowsHide:true,env:{...process.env,
       SECRETARY_UI_CONTROL:'stdin',
-      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:direct?'empty':buddy?'codebuddy':first,
+      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:direct?'empty':buddy?'codebuddy':reminders?'both':first,
+      SECRETARY_UI_REMINDERS:reminders?'1':'0',
       SECRETARY_UI_TOOL_TASKS:buddy||direct?'1':'0',SECRETARY_UI_MODEL:direct?'1':'0',
       SECRETARY_UI_GROUP_WATCH:groups||guidance?'1':'0',SECRETARY_UI_GUIDANCE:guidance?'1':'0'}});
   let browser;
@@ -54,6 +56,10 @@ async function start(){
       if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false,animations:'disabled'});
     };
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    if(reminders){
+      await require('./test_reminders.cjs')({url,page,snap,get,errors,buddy,scratch,modelPort});
+      return;
+    }
     if(direct){
       assert.ok(modelPort);
       await require('./test_model_api.cjs')({url,page,snap,get,errors,modelPort});
@@ -502,6 +508,36 @@ async function start(){
       return button.bottom<=document.querySelector('#owner-form').getBoundingClientRect().top&&button.top>0;
     });
     await snap('setup-mobile');
+    // 底部连接提示在窄屏异步增高，不能遮住原先可见的确认按钮。
+    for(const growth of [44,120]){
+      await page.evaluate(extra=>{
+        const dock=document.querySelector('#chat-dock'),actions=document.querySelector('.setup-actions');
+        window.scrollBy(0,actions.getBoundingClientRect().bottom-dock.getBoundingClientRect().top+4);
+        dock.style.paddingBottom=(parseFloat(getComputedStyle(dock).paddingBottom)+extra)+'px';
+      },growth);
+      await page.waitForFunction(()=>document.querySelector('[data-op=setupApply]').getBoundingClientRect().bottom<=
+        document.querySelector('#chat-dock').getBoundingClientRect().top);
+      await page.evaluate(()=>document.querySelector('#chat-dock').style.removeProperty('padding-bottom'));
+    }
+    // 正在阅读配置内容时，原先就在输入区后面的操作行不应抢走阅读位置。
+    const reading=await page.evaluate(async()=>{
+      const dock=document.querySelector('#chat-dock'),actions=document.querySelector('.setup-actions');
+      const painted=()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done())));
+      await painted();
+      const padding=parseFloat(getComputedStyle(dock).paddingBottom);
+      window.scrollBy(0,actions.getBoundingClientRect().top-dock.getBoundingClientRect().top-65);
+      await painted();
+      const top=actions.getBoundingClientRect().top,limit=dock.getBoundingClientRect().top;
+      const before=window.scrollY,covered=top>=limit&&top<innerHeight;
+      dock.style.paddingBottom=(padding+44)+'px';
+      await painted();
+      const grown=window.scrollY;
+      dock.style.removeProperty('padding-bottom');
+      await painted();
+      return {covered,before,grown,top,limit,after:window.scrollY};
+    });
+    assert.ok(reading.covered&&Math.abs(reading.grown-reading.before)<=1&&
+      Math.abs(reading.after-reading.before)<=1,JSON.stringify(reading));
     await page.setViewportSize({width:1366,height:900});
     await send('改成周四，其他不变',9);
     await page.waitForSelector('#secretary-turn-9 [data-op=setupApply]');

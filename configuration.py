@@ -1,8 +1,10 @@
 """页面配置的校验与 JSON 文件保存。"""
 
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import os
+import sqlite3
 from pathlib import Path
 import threading
 
@@ -21,6 +23,10 @@ from sessions.tool_config import validate_agent_tools, BUILTIN_TOOL_NAMES
 
 class ConfigurationConflict(ValueError):
     pass
+
+
+class ConfigurationPending(OSError):
+    """配置文件已替换，等待版本库恢复后再领取任务。"""
 
 
 def validate_config(document: dict) -> dict:
@@ -65,7 +71,7 @@ def validate_config(document: dict) -> dict:
         if source['kind'] in adapters.sources:
             adapter = adapters.sources[source['kind']]
             cfg = source['config']
-            if (not isinstance(cfg, dict) or set(cfg) != set(adapter.settings)
+            if (not isinstance(cfg, dict) or not adapter.accepts_fields(cfg)
                     or any(not isinstance(v, str) or not v.strip() or len(v)>500 for v in cfg.values())):
                 raise ValueError('请补全来源配置')
             adapter.validate(cfg)
@@ -90,7 +96,7 @@ def validate_config(document: dict) -> dict:
     automatic = {item['publicName'] for item, _ in adapters.tools.values()
                  if item.get('allowSubscriptionApproval') and item.get('subscriptionOnly') and item.get('local')}
     for subscription in subscriptions:
-        if not isinstance(subscription, dict) or set(subscription) - {'name','tools','rules','delivery','grants','replyMode','groupTarget','selfTarget','autoTools'} != {'id', 'enabled', 'match'}:
+        if not isinstance(subscription, dict) or set(subscription) - {'name','tools','rules','delivery','grants','replyMode','groupTarget','selfTarget','autoTools','noticePerEvent'} != {'id', 'enabled', 'match'}:
             raise ValueError('订阅需要 id、enabled、match')
         if type(subscription['enabled']) is not bool:
             raise ValueError('订阅启用状态必须为布尔值')
@@ -116,6 +122,10 @@ def validate_config(document: dict) -> dict:
         if not isinstance(tools, list) or any(not isinstance(t,str) for t in tools) or not isinstance(grants,list):
             raise ValueError('授权列表无效')
         auto = subscription.get('autoTools', [])
+        if (type(subscription.get('noticePerEvent', False)) is not bool or
+                subscription.get('noticePerEvent') and (subscription.get('delivery') != 'internal'
+                or 'send_inbox_message' not in tools or match['type']=='inbox.responded')):
+            raise ValueError('按事件限发一封通知仅适用于内部发送新站内信')
         if (not isinstance(auto, list) or not all(isinstance(t,str) for t in auto)
                 or set(auto) - automatic.intersection(tools) or len(set(auto)) != len(auto)
                 or (auto and subscription.get('delivery') != 'internal')):
@@ -221,6 +231,28 @@ def _check_enabled_outputs(previous, document):
                                         "当前自动任务助手不支持该工具的返回类型，请更换执行助手或暂停该订阅。")
 
 
+def check_schedule_changes(previous, document):
+    """只在创建、改期或新增启用范围时检查时效。历史单次计划仍可读取、停用。"""
+    old = {source['id']: source for source in previous['sources']}
+    enabled = {(s['id'], s['match']['sourceId']) for s in previous['subscriptions'] if s['enabled']}
+    activated = {s['match']['sourceId'] for s in document['subscriptions'] if s['enabled']
+                 and (s['id'], s['match']['sourceId']) not in enabled}
+    now = datetime.now(timezone.utc)
+    for source in document['sources']:
+        adapter = adapters.sources.get(source['kind'])
+        if not adapter or not adapter.one_shot_at:
+            continue
+        sid, cfg = source['id'], source['config']
+        prior = old.get(sid)
+        if (prior and prior['kind'] == source['kind'] and prior['config'] == cfg
+                and sid not in activated):
+            continue
+        slot = adapter.one_shot_at(cfg)
+        if slot and slot <= now:
+            raise ValueError(f"「{source['name']}」的时间已到，请改为未来的时间并重新试配")
+    return now.timestamp()
+
+
 def initial_config():
     return {'revision': 1, 'dingtalk': {'global': {'reconnectSeconds': 5}, 'accounts': []},
             'sources': deepcopy([AGENT_SOURCE, INBOX_SOURCE, CHAT_SOURCE]),
@@ -234,6 +266,7 @@ class ConfigStore:
     def __init__(self, path: Path):
         self.path = path.resolve()
         self.lock = threading.RLock()
+        self._pending_version = None
         if not self.path.exists():
             self.path.parent.mkdir(parents=True, exist_ok=True)
             initial = initial_config()
@@ -270,7 +303,7 @@ class ConfigStore:
             self.journal.remember(previous)
             self.save(document)
         else:
-            self.journal.remember(document)
+            self.journal.remember(document, effective_at=self.path.stat().st_mtime)
 
     @property
     def mailbox(self):
@@ -283,15 +316,35 @@ class ConfigStore:
     @property
     def secretary_enabled(self) -> bool:
         # save 在写入成功后整体替换快照。出站前只取这个开关，避免等待配置锁或复制整份配置。
-        return self._document['secretary']['enabled']
+        return self._pending_version is None and self._document['secretary']['enabled']
+
+    def _finish_version(self, published=None):
+        """文件已替换时，先补齐同一版本及采集起点，才能读取、接收事件或继续保存。"""
+        version = published or self._pending_version
+        if version is not None:
+            document, effective_at = version
+            try:
+                self.journal.remember(document, previous=self._document, effective_at=effective_at)
+            except (OSError, sqlite3.Error):
+                self._pending_version = version
+                raise
+            self._document = document
+            self._pending_version = None
 
     def read(self) -> dict:
         with self.lock:
+            if self._pending_version is not None:
+                try:
+                    self._finish_version()
+                except (OSError, sqlite3.Error) as exc:
+                    # 与会话库写失败区分。各读取方都不能按尚未提交或已撤销的授权工作。
+                    raise ConfigurationPending('配置版本尚未写入，等待重试') from exc
             return deepcopy(self._document)
 
     def save(self, document: dict) -> dict:
         document = deepcopy(validate_config(document))
         with self.lock:
+            self._finish_version()
             from sessions.model_store import valid_id
             provider = document.get('automationProvider')
             if (valid_id(provider) and provider != self._document.get('automationProvider')
@@ -307,6 +360,7 @@ class ConfigStore:
             if not any(s['kind'] == INBOX_SOURCE['kind'] and s['id'] == self.inbox_source_id
                        for s in document['sources']):
                 raise ValueError('不能修改内置事件源 ID')
+            effective_at = check_schedule_changes(self._document, document)
             document['revision'] += 1
             temporary = self.path.with_suffix('.tmp')
             try:
@@ -314,6 +368,5 @@ class ConfigStore:
                 os.replace(temporary, self.path)
             finally:
                 temporary.unlink(missing_ok=True)
-            self._document = document
-            self.journal.remember(document)
+            self._finish_version((document, effective_at))
             return deepcopy(document)

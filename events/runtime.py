@@ -1,5 +1,6 @@
 """共享生命周期。实时来源管理自己的连接，运行层只负责版本、路由和工作线程。"""
 import sys
+import sqlite3
 import threading
 
 from .event_bus import EventBus
@@ -50,7 +51,13 @@ class EventRuntime:
             for worker in workers:
                 worker.start()
             while not stopping.is_set():
-                document = self.config.read()
+                try:
+                    document = self.config.read()
+                except (OSError, sqlite3.Error):
+                    self.error = '配置版本尚未写入，等待重试'
+                    stopping.wait(1)
+                    continue
+                self.error = ''
                 if document['revision'] != self.applied_revision:
                     self.apply(document)
                 if not self.streams:

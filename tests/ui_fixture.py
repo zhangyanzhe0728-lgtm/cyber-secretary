@@ -93,6 +93,8 @@ class ChatFixture(CodeBuddy):
         before_send()
         if doc['event']['data'].get('text') == '模拟提交后连接中断':
             raise ConnectionIssue('protocol')
+        if reminders:
+            return simulate_reminder(tools.session, doc['event'])
         if os.environ.get('SECRETARY_UI_TOOL_TASKS') == '1':
             event = doc['event']
             if event['type']=='owner.message':
@@ -168,6 +170,64 @@ def bridge_call(session,name,**arguments):
                                'Authorization':'Bearer '+bridge['token']})
     with build_opener(ProxyHandler({})).open(request, timeout=8) as response:
         return json.load(response)
+
+
+def reminder_step(event, count, last):
+    """三种助手共用一组隔离模型选择。试配、定时器和站内信走工作台服务。"""
+    if not count:
+        return 'get_event_definition', dict(type=event['type'])
+    data = event['data']
+    if event['type']=='timer.tick':
+        if count>1:
+            assert last['status']=='sent' and last['messageId']
+            return '提醒已送至本人站内信。'
+        # 等待前端验证入队状态，期间没有送达凭据。
+        until = time.monotonic() + 20
+        marker = delivered.with_name('allow-recurring') if data['schedule']=='核对进度' else delivered
+        while not marker.exists() and time.monotonic() < until:
+            time.sleep(.1)
+        return 'send_inbox_message', dict(kind='notice', requestKey=event['id'], caseKey=data['slot'],
+                purpose='reminder', title=data['schedule'], body='请记得' + data['schedule'] + '。原定时间 ' + data['slot'])
+    assert event['type']=='owner.message'
+    assert data['zone']
+    if count==1:
+        return 'inspect_setup', {}
+    asking = data['text']=='三天后提醒我给小林发报价单'
+    if count>2:
+        if data['text']=='暂停核对进度':
+            return '请核对要暂停的订阅。'
+        return '请选一个时间。' if asking else '请核对这条站内信提醒。'
+    if data['text']=='暂停核对进度':
+        ident, = [s['id'] for s in last['subscriptions'] if s['name']=='核对进度']
+        return 'propose_setup', dict(baseRevision=last['baseRevision'], mode='pause', ids=[ident])
+    if asking:
+        return 'propose_setup', dict(baseRevision=last['baseRevision'], mode='ask',
+                    question='什么时候提醒你？', options=['下午六点', '晚上七点'])
+    if data['text']=='每周三提醒我检查清单':
+        schedule = dict(title='检查清单', days='3', time='20:00', missed='skip')
+    elif data['text']=='每天 16:30 提醒我核对进度':
+        schedule = dict(title='核对进度', days='1,2,3,4,5,6,7', time='16:30', missed='skip')
+    else:
+        times = {'下午六点':'18:00', '晚上七点':'19:00', '三天后 16:30 提醒我给小林发报价单':'16:30', '错过就跳过':'12:00'}
+        schedule = dict(title='给小林发报价单', date=trigger.date().isoformat(), time=times[data['text']],
+                        missed='skip' if data['text']=='错过就跳过' else 'latest')
+    return 'propose_setup', dict(baseRevision=last['baseRevision'], mode='schedule',
+                                 schedule=dict(schedule, zone='Asia/Shanghai'))
+
+
+def simulate_reminder(session, event):
+    value = None
+    for count in range(4):
+        step = reminder_step(event, count, value)
+        if isinstance(step, str):
+            return step
+        name, arguments = step
+        value = bridge_call(session, name, **arguments)
+
+
+def model_reminder(prompt, count, messages):
+    step = reminder_step(prompt['event'], count, json.loads(messages[-1]['content']) if count else None)
+    return None if isinstance(step, str) else step
 
 
 def simulate_setup(session, message):
@@ -281,6 +341,9 @@ def respond(session, method, params, timeout=None):
     assert method == 'turn/start' and params['threadId'] == session.thread_id
     event = json.loads(params['input'][0]['text'])
     turn = event['id']
+    if reminders:
+        finish(session,turn,simulate_reminder(session,event))
+        return dict(turn=dict(id=turn))
     if event['type']=='dingtalk.message.received':
         assert event['data']['messageId']=='mock-message'
         bridge_call(session,'get_event_definition',type=event['type'])
@@ -351,6 +414,7 @@ def finish(session,turn,text):
 
 
 if __name__ == '__main__':
+    reminders = os.environ.get('SECRETARY_UI_REMINDERS') == '1'
     if '--config' not in sys.argv or Path(sys.argv[sys.argv.index('--config') + 1]).exists():
         raise SystemExit('仅允许使用全新的测试配置')
     if os.environ.get('SECRETARY_UI_CONTROL') == 'stdin':
@@ -376,13 +440,21 @@ if __name__ == '__main__':
         directory = ExitStack()
         directory.enter_context(patch('sessions.model_store.SystemVault', return_value=MemoryVault()))
         model = serve_model(directory)
+        if reminders:
+            model.next_call = model_reminder
         model.secret = 'browser-fixture-only'
         print('MODEL_PORT=' + str(model.server_port), flush=True)
-    if os.environ.get('SECRETARY_UI_TOOL_TASKS') == '1':
-        from datetime import datetime
+    if reminders or os.environ.get('SECRETARY_UI_TOOL_TASKS') == '1':
+        from datetime import datetime, timedelta
+        if reminders:
+            from zoneinfo import ZoneInfo
+            trigger = (datetime.now(ZoneInfo('Asia/Shanghai')) + timedelta(days=3)).replace(hour=16,minute=30,second=15)
+            delivered = Path(sys.argv[sys.argv.index('--config') + 1]).parent / 'allow-delivery'
         class TestClock:
             @staticmethod
             def now(tz):
+                if reminders:
+                    return trigger.astimezone(tz)
                 return datetime(2030, 1, 4, 8, 30, 15, tzinfo=tz)
         import events.adapters
         events.adapters.datetime = TestClock

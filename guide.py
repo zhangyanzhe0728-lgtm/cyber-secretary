@@ -55,6 +55,7 @@ def catalog():
     from sessions.tools import TOOL_DEFINITIONS
     from integrations import external  # 注册本地工具
     return dict(sources={k: a.settings for k, a in adapters.sources.items()},
+                alternateSettings={k:a.alternate_settings for k,a in adapters.sources.items() if a.alternate_settings},
                 events=[dict(type=t['type'], source=t['sourceKind'], filters=t.get('sourceFilter', {}),
                              restricted=t.get('restricted', False),
                              fields=[f['path'] for f in t['fields'] if f['matchable']]) for t in event_types()],
@@ -232,7 +233,7 @@ def execute(args):
         return doctor()
     if args.action == 'catalog':
         return catalog()
-    from configuration import initial_config
+    from configuration import check_schedule_changes, initial_config
     from events.impl.chat import CHAT_SUBSCRIPTION, has_active_automations
     server = Local(args.port) if args.port is not None else None
     if args.action == 'inspect':
@@ -254,6 +255,7 @@ def execute(args):
                     caution='暂停不删除记录、撤销全局权限或终止已入队的任务。')
     plan = json.loads(args.plan.read_text('utf-8-sig'), object_pairs_hook=unique_objects)
     candidate = prepare(base, plan)
+    check_schedule_changes(base, candidate)
     # 首次启用显式选择的助手也必须参与试配。保存前仍核对原工作台、权限和连接状态。
     requested = getattr(args, 'assistant', None)
     if requested is not None:

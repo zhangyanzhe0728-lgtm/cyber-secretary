@@ -769,6 +769,7 @@ class CodexSession(CodexConnection, WorkspaceSession):
             flush()
 
     def run(self):
+        from configuration import ConfigurationPending
         next_check = 0
         maintenance_error = False
         history_checked = False
@@ -797,7 +798,13 @@ class CodexSession(CodexConnection, WorkspaceSession):
                     self.wakeup.wait(remaining)
                     self.wakeup.clear()
                     continue
-            settings = self.active_settings if child_idle and self.active_settings else self.settings()
+            try:
+                settings = self.active_settings if child_idle and self.active_settings else self.settings()
+            except ConfigurationPending:
+                # 保留原生会话和写锁，配置可读后重新检查权限再取任务。
+                self.wakeup.wait(1)
+                self.wakeup.clear()
+                continue
             if time.monotonic() >= next_check or (settings['enabled'] and self.thread_id and self.active_settings != settings):
                 try:
                     self.maintain_thread(settings)
@@ -831,6 +838,14 @@ class CodexSession(CodexConnection, WorkspaceSession):
             try:
                 self.process_job(job, settings)
                 self.state = 'idle'
+            except ConfigurationPending as exc:
+                # 二次核对工具权限时也可能碰到配置写入。未提交的保留原位，已经开始的不能重发。
+                with self.db() as db:
+                    db.execute("UPDATE jobs SET status='uncertain',error=? WHERE status='running' AND id=?",
+                               (str(exc), job['id']))
+                self.state = 'idle'
+                self.wakeup.wait(1)
+                self.wakeup.clear()
             except Exception as exc:
                 self.state, self.error = 'error', str(exc)
                 with self.db() as db:

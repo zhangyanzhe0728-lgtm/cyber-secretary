@@ -1,0 +1,49 @@
+/* 与会话试配和通用定时来源共用日期、周期与时间控件。 */
+.schedule-fields,.schedule-week{min-width:0;padding:0;border:none;margin:0}
+.schedule-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 16px;margin:18px 0}
+.schedule-fields label,.schedule-week legend{margin:0;padding:0;min-width:0;font-size:13px;color:#49695c}
+.schedule-fields :is(input,select){min-width:0;min-height:41px;font-size:14px}
+.schedule-fields:has([data-once]:not([hidden]))>label:last-child{grid-column:1/-1}
+.schedule-week{grid-column:1/-1}
+.schedule-week div{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
+.schedule-week label{display:flex;align-items:center;justify-content:center;gap:6px;padding:8px;border:1px solid var(--edge);border-radius:7px;cursor:pointer}
+.schedule-week label:has(input:checked){color:var(--leaf);background:var(--soft);border-color:#b7d7c8}
+.schedule-week input[type=checkbox]{min-height:0;width:15px;height:15px;margin:0;accent-color:var(--leaf)}
+
+#view-secretary-chat:has(#setup-review.setup-open .schedule-card) #chat-dock{position:static}
+#setup-review:has(.schedule-card){scroll-margin-top:115px}
+.schedule-head,.schedule-meta,.schedule-steps{display:flex;align-items:center;gap:14px}
+.schedule-head{margin:3px 0 14px}
+#setup-review .schedule-head h3{font-size:18px;margin:0 0 6px;line-height:1.5}
+.schedule-head h3 .badge{vertical-align:middle}
+.schedule-date{flex:none;width:56px;border-radius:9px;overflow:hidden;text-align:center;background:var(--soft);color:var(--leaf);font-variant-numeric:tabular-nums}
+.schedule-date span{display:block;color:#fff;background:var(--leaf);font-size:12px;line-height:21px}
+.schedule-date b{font-size:22px;line-height:36px}
+.schedule-when{line-height:1.55}
+.schedule-when strong{color:var(--leaf);font-size:17px;margin:0 2px}
+.schedule-meta{border-top:1px solid var(--edge);padding-top:12px;margin-bottom:5px;gap:4px 20px;flex-wrap:wrap;color:#315845;font-size:13px}
+.schedule-card small{font-size:12px;color:#536e60;line-height:1.7}
+.schedule-when small{display:inline-block}
+.schedule-review{margin:8px 0}
+.schedule-steps{gap:8px;margin:16px 0 12px;font-size:13px;color:#566f63}
+.schedule-steps span{display:flex;align-items:center;gap:5px}
+.schedule-steps span::before{content:'';width:7px;height:7px;border-radius:100%;background:#cbd7cf;flex:none}
+.schedule-steps .done{color:var(--leaf);font-weight:600}
+.schedule-steps .done::before{background:var(--leaf)}
+.schedule-steps i{flex:1;height:1px;background:var(--edge)}
+.schedule-card .setup-actions>:first-child{margin-right:auto}
+.schedule-card .setup-actions .quiet{padding-inline:0;font-size:13px;border-color:transparent}
+.schedule-card .setup-actions .quiet:not(.danger){color:#536e60}
+@media(max-width:680px){
+  #setup-review:has(.schedule-card){scroll-margin-top:155px}
+  .schedule-head{gap:10px}
+  .schedule-fields{grid-template-columns:minmax(0,1fr)}
+  .schedule-week label,.schedule-fields :is(input,select),.schedule-card .setup-actions button{min-height:43px}
+  .schedule-card .setup-actions{gap:6px}
+  .schedule-card .setup-actions button{font-size:13px;padding:9px}
+  .schedule-steps{gap:5px;font-size:12px}
+}
+@media(max-width:380px){
+  .schedule-date,.schedule-steps span::before{display:none}
+  .schedule-card .setup-actions button{padding-inline:7px}
+}

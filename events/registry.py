@@ -1,6 +1,7 @@
 """事件来源与可调用工具的注册信息。事件类型唯一，避免来源间覆盖定义。"""
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 import json
 import re
@@ -31,10 +32,45 @@ class Adapter:
     subscription_required: bool | str = False
     restricted_types: tuple[str, ...] = ()
     validate_sample: Callable | None = None
+    # 保留旧配置结构，另一个完整字段集合与原集合互斥。
+    alternate_settings: dict | None = None
+    one_shot_at: Callable[[dict], datetime | None] | None = None
+
+    def accepts_fields(self, config):
+        return (config.keys() == self.settings.keys() or
+                self.alternate_settings is not None and config.keys() == self.alternate_settings.keys())
+
+    def can_poll(self, active_types):
+        required = self.subscription_required
+        return not required or (bool(active_types) if required is True else required in active_types)
+
+    def recurring(self, config):
+        return bool(self.next_run and not (self.one_shot_at and self.one_shot_at(config)))
 
 
 sources = {}
 tools = {}
+
+
+def cursor_key(source):
+    """更改采集范围后独立推进。保持原有来源的持久游标键。"""
+    key = [source['id'], source['kind'], source['config']]
+    return sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+
+
+def enabled_types(document):
+    active = {}
+    for sub in document['subscriptions']:
+        if sub['enabled']:
+            active.setdefault(sub['match']['sourceId'], set()).add(sub['match']['type'])
+    return active
+
+
+def recurring_keys(document):
+    active = enabled_types(document)
+    return {cursor_key(s) for s in document['sources']
+            if (adapter := sources.get(s['kind'])) and adapter.recurring(s['config'])
+            and adapter.can_poll(active.get(s['id'], ()))}
 
 
 def register_source(kind, adapter):

@@ -172,8 +172,9 @@ class LocalSession(SessionLog):
         require_lookup(self.config.read())
 
     def _process(self, job):
+        from configuration import ConfigurationPending
         ident, cancel = self.active
-        sent = False
+        sent = retry_config = False
 
         def before_send(reserve=None):
             nonlocal sent
@@ -206,23 +207,35 @@ class LocalSession(SessionLog):
                 access.connection_lost(generation if exc.generation is None else exc.generation, exc.phase)
             status = 'uncertain' if sent and not isinstance(exc, RejectedRequest) else 'failed'
             error = str(exc) if isinstance(exc, ConnectionIssue) else '会话处理失败，请检查助手连接和事件定义查询权限。'
-            if status == 'failed' and isinstance(exc, ConnectionIssue) and exc.phase in ('modelLimit', 'disabled'):
-                # 领取后额度用完或秘书停用。未提交的任务保留原位置，恢复后重新核对。
+            retry_config = not sent and isinstance(exc, ConfigurationPending)
+            if retry_config or (status == 'failed' and isinstance(exc, ConnectionIssue)
+                                and exc.phase in ('modelLimit', 'disabled')):
+                # 未提交的任务保留原位置，恢复后重新核对配置、权限和额度。
                 status, error = 'pending', ''
             if status == 'uncertain':
                 error += ' 消息可能已送达，请核对后跳过，不会自动重发。'
         with self.lock, self.db() as db:
+            if retry_config and cancel.is_set():
+                status = 'stopped'
             db.execute("""UPDATE jobs SET status=?,answer=?,error=? WHERE id=? AND status='running'""",
                        (status, answer, error, ident))
             db.execute("DELETE FROM meta WHERE key='preparingJob' AND value=?", (ident,))
             self.active = self.turn_id = None
             self.state = 'idle'
+        if retry_config:
+            self.wakeup.wait(1)
 
     def run(self):
+        from configuration import ConfigurationPending
         while not self.stopping.is_set():
             self.wakeup.clear()
             try:
-                job = self._claim()
+                try:
+                    job = self._claim()
+                except ConfigurationPending:
+                    # 尚未领取任务，保留队列。会话记录自身的读写故障仍按原规则暂停。
+                    self.wakeup.wait(1)
+                    continue
                 if job:
                     self._process(job)
                     continue

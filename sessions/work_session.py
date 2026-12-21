@@ -20,7 +20,7 @@ class WorkspaceSession(SessionLog):
                 from configuration import ConfigurationConflict
                 from events.routing import DeliveryExpired
                 try:
-                    self.config.setup.check_question(self, condition)
+                    self.config.setup.check_question(self, condition, receipt=(db, event.id))
                 except ConfigurationConflict as exc:
                     raise DeliveryExpired('原问题已失效，回答未入队') from exc
             db.execute('INSERT OR IGNORE INTO jobs (id,event,status,created_at) VALUES (?,?,?,?)',

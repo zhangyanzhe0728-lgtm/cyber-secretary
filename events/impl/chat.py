@@ -15,6 +15,7 @@ CHAT_SUBSCRIPTION = dict(id='owner-chat-reply', name='在秘书会话中回复',
 class MessageData(TypedDict):
     text: str
     priority: NotRequired[bool]
+    zone: NotRequired[str]
 
 
 @dataclass
@@ -42,6 +43,7 @@ HANDLING = (
     )),
 )
 FIELDS = {'data.text': ('消息正文', '本人在工作台提交的对话内容。每次发送独立编号，同一次提交重试沿用编号。'),
+          'data.zone': ('发送时区', '可选的浏览器 IANA 时区。理解相对时间时以本人明确指定的时区为先。'),
           'data.priority': ('优先处理', '主人选择在等候的普通消息前处理，仍是独立的一轮，权限不变。')}
 
 

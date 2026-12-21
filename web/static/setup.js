@@ -1,6 +1,6 @@
 'use strict';
 // 卡片只取自工作台保存的结构化方案，模型回复中的文本、HTML 和链接不能创建确认操作。
-let setupReview=null,setupBusy=false;
+let setupReview=null,setupBusy=false,setupMutation=0;
 const setupRenderers=new Map();
 const setupCard=document.createElement('section');
 setupCard.id='setup-review';
@@ -10,12 +10,7 @@ const setupLabels={complete_agent_task:'确认事项完成并释放会话',send_
 function setupSource(source){
   if(!source)return '已接入来源';
   const cfg=source.config;
-  if(source.kind==='timer'){
-    const days=cfg.days.split(',').map(day=>'一二三四五六日'[Number(day)-1]);
-    const when=cfg.days==='1,2,3,4,5,6,7'?'每天':'每周'+days.join('、');
-    const zone=cfg.zone==='Asia/Shanghai'?'北京时间':cfg.zone;
-    return when+' '+cfg.time+'（'+zone+'） · '+(cfg.missed==='latest'?'错过补最近一次':'错过不补发');
-  }
+  if(source.kind==='timer')return schedules.summary(cfg);
   if(source.kind==='manual')return '手动发起「'+source.name+'」';
   if(source.kind==='gitlab')return source.name+' · '+source.project;
   if(source.kind==='dingtalk')return source.name+' · '+source.conversations.map(c=>c.name||c.id).join('、');
@@ -86,7 +81,7 @@ function setupBody(r){
     return `<div class="question-options"><div class="setup-head">${r.multiple?'可多选':'单选'} · 也可以直接输入回答</div>
       <h3>${esc(r.question)}</h3></div>`;
   }
-  const renderer=setupRenderers.get(r.guide?'guide':r.connector);
+  const renderer=setupRenderers.get(r.schedule?'schedule':r.guide?'guide':r.connector);
   if(renderer&&['ready','saved'].includes(r.state))return renderer(r);
   const names=r.subscriptions?.map(s=>s.name||s.id).join('、');
   const pause=r.mode==='pause';
@@ -100,7 +95,7 @@ function setupBody(r){
     const delivery=letter?(r.progress.later?'后续站内信已送达':'站内信已送达'):r.progress?.event?
       ({failed:'处理失败',uncertain:'结果待核实',stopped:'本次已停止'}[r.progress.job]||'已收到匹配事件，请核对执行记录'):'等待首次触发';
     return `<div class="setup-end"><div><strong>${esc(names)} · ${pause?'已暂停':active?'已启用':'已保存'}</strong>
-      <p>${esc(text)}。${pause?'已入队的任务不会自动取消。':active&&r.progress?esc(processorText()+' · '+delivery):'实际执行和交付请在触发后查看事件记录。'}</p>
+      <p>${esc(text)}。${pause?'已入队的任务可能继续运行，已暂停订阅的工具授权不再生效。全局工具设置和其他订阅不变。':active&&r.progress?esc(processorText()+' · '+delivery):'实际执行和交付请在触发后查看事件记录。'}</p>
       ${letter?cmd('查看站内信','mailLink',letter):''}
       </div>${cmd('查看订阅','setupSubs')}</div>`;
   }
@@ -124,7 +119,7 @@ function setupBody(r){
   const counts='命中 '+ok+' · 忽略 '+(r.samples.length-ok);
   const added=r.additions.filter(n=>n!=='send_inbox_message');
   const changes=added.length?`<p class="setup-add">新增工具「${esc(added.map(n=>setupLabels[n]||n).join('、'))}」</p>`:'';
-  const detail=pause?`<h3>${esc(names)}</h3><p>停止接收这些订阅的新事件。已入队任务、其他订阅和工具授权保留。</p>
+  const detail=pause?`<h3>${esc(names)}</h3><p>暂停后，这些订阅将停止接收新事件，也不再提供工具授权。已入队的任务可能继续运行。全局工具设置和其他订阅不变。</p>
      <details><summary>核对订阅</summary>${pretty(r.subscriptions)}</details>`:
     r.subscriptions.map(s=>setupEntry(s,r)).join('')+changes+
     `<div class="setup-tests"><span>✓　试配通过</span>${esc(counts)}</div>${setupEvidence(r)}`;
@@ -144,24 +139,35 @@ function renderSetupReview(){
   if(!row){setupCard.remove();return}
   const channel=r.mode==='guided'?status.sources?.[r.subscriptions[0].match.sourceId]?.state:null;
   const signature=JSON.stringify([r.id,r.state,r.savedRevision,r.currentRevision,config.revision,r.appliedRevision,
-    r.state==='saved'&&status.appliedRevision,r.access,r.progress,channel]);
+    r.state==='saved'&&status.appliedRevision,r.access,r.progress,channel,r.schedule,
+    r.schedule&&conversation.automationProvider]);
   if(setupCard.dataset.signature!==signature){
     setupCard.innerHTML=setupBody(r);
     if(r.mode==='ask')showQuestion(r);
     setupCard.dataset.signature=signature;
-    setupCard.className=r.state==='ready'||r.mode==='guided'&&r.state==='saved'?'setup-open':'setup-closed';
+    setupCard.className=r.state==='ready'||(r.mode==='guided'||r.schedule)&&r.state==='saved'?'setup-open':'setup-closed';
   }
   if(setupCard.parentNode!==row)row.insertBefore(setupCard,row.querySelector('.turn-info'));
 }
 // 改变屏幕方向或收起详情后，保持刚才看到的确认按钮在输入框上方。
-function fitSetupActions(){
+function fitSetupActions(growth=0){
   const actions=setupCard.querySelector('.setup-actions');
   if(!actions||!actions.offsetHeight||setupCard.querySelector('details[open]'))return;
   const box=actions.getBoundingClientRect(),limit=$('#chat-dock').getBoundingClientRect().top;
-  if(box.top<limit&&box.bottom>limit)window.scrollBy(0,box.bottom-limit+12);
+  if(box.top<Math.min(innerHeight,limit+growth)&&box.bottom>limit)window.scrollBy(0,box.bottom-limit+12);
 }
-window.addEventListener('resize',fitSetupActions);
-setupCard.addEventListener('toggle',fitSetupActions,true);
+window.addEventListener('resize',()=>fitSetupActions());
+setupCard.addEventListener('toggle',()=>fitSetupActions(),true);
+// 连接状态和草稿提示可能稍后加载。只保护原本可见的操作，保留阅读历史时的位置。
+if(typeof ResizeObserver!=='undefined'){
+  const dock=$('#chat-dock');
+  let height=dock.offsetHeight;
+  new ResizeObserver(()=>{
+    const previous=height;
+    height=dock.offsetHeight;
+    if(previous&&height>previous)fitSetupActions(height-previous);
+  }).observe(dock,{box:'border-box'});
+}
 actions.setupReload=()=>$('#reload').click();
 actions.setupSubs=async()=>{
   const latest=await api('config');
@@ -180,30 +186,45 @@ actions.setupConnect=async key=>{
   await registryReady;
   openSource(null,key);
 };
-async function decideSetup(id,action,subscriptionId){
-  if(setupBusy||sendingOwner||setupReview?.id!==id||setupReview.state!=='ready')return;
-  if(action==='apply'&&ownerText.value.trim())throw Error('你还有未发送的消息，请先发送修改意见，或清空输入后再确认。');
-  if(action==='apply'&&dirty.size)throw Error('请先处理页面上未保存的配置草稿，再核对方案。');
+async function decideSetup(id,action,subscriptionId,scheduleConfig){
+  if(setupBusy||sendingOwner||checkingReceipt||setupReview?.id!==id)return;
+  const savedAction=action==='reschedule'||action==='stopSchedule';
+  if(setupReview.state!=='ready'&&!(savedAction&&setupReview.state==='saved'&&setupReview.schedule?.editable))return;
+  const saving=action==='apply'||action==='stopSchedule';
+  if(saving&&ownerText.value.trim())throw Error('你还有未发送的消息，请先发送修改意见，或清空输入后再确认。');
+  if(saving&&dirty.size)throw Error('请先处理页面上未保存的配置草稿，再核对方案。');
   if(action==='apply'&&setupReview.mode!=='guided'&&setupReview.external?.length&&
     !confirm('请核对以下访问与交付范围。确认保存并启用？\n\n'+setupReview.external.join('\n')))return;
-  setupBusy=true;updateComposer();
+  const threadId=secretaryThreadId,selection=conversation.selection;
+  const active=()=>setupReview?.id===id&&threadId===secretaryThreadId&&selection===conversation.selection;
+  const fields=setupCard.querySelector('fieldset.schedule-fields');
+  if(fields)fields.disabled=true;
+  setupMutation++;setupBusy=true;updateComposer();
   try{
-    const result=await ws('setupDecision',{id,action,threadId:secretaryThreadId,subscriptionId});
-    if(setupReview?.id===id){
-      if(result.id&&result.id!==id)setupReview=(await api('secretary/status?scope=conversation')).setupReview;
+    const result=await ws('setupDecision',{id,action,threadId,subscriptionId,config:scheduleConfig});
+    if(active()){
+      // 变更时间或取消后必须重读后端保存的时间、应用版本和送达凭据。
+      if(setupReview.schedule||result.id&&result.id!==id){
+        const latest=await api('secretary/status?scope=conversation');
+        if(active()&&latest.threadId===threadId&&latest.conversation?.selection===selection)
+          setupReview=latest.setupReview||null;
+      }
       else Object.assign(setupReview,result);
     }
     renderSetupReview();
     if(result.state==='saved'){
-      config=await api('config');
-      secretarySettingsLoaded=toolsSettingsLoaded=false;
-      render();
+      const latest=await api('config');
+      if(!dirty.size&&latest.revision>=config.revision){
+        config=latest;secretarySettingsLoaded=toolsSettingsLoaded=false;
+        render();
+      }
       await refreshStatus();
     }
   }catch(err){
     toast('请核对方案状态。'+err.message,true);
   }finally{
-    setupBusy=false;updateComposer();
+    if(fields)fields.disabled=false;
+    setupMutation++;setupBusy=false;updateComposer();
     await refreshSecretary();
   }
 }

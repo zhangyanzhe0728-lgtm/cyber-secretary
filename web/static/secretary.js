@@ -327,6 +327,8 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
   if(steer)Object.assign(payload,{turnId:ownerTurn.turnId,jobId:ownerTurn.jobId});
   else {
     payload.enable=enable;
+    const zone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if(zone)payload.zone=zone;
     if(firstUse.mode())payload.connection=firstUse.mode();
     if(priority)payload.priority=true;
   }
@@ -418,7 +420,10 @@ async function refreshSecretary(showLoading=false){
   if(initial)$('#secretary-state').textContent='加载中…';
   try{
     await ensureConfiguration();
+    const beforeDecision=setupMutation;
     const state=await api('secretary/status?scope=conversation');
+    // 试配或确认请求之前开始的轮询，不能恢复已经失效的卡片。
+    if(beforeDecision!==setupMutation)return;
     if(state.conversation?.selection!==conversation.selection&&(sendingOwner||checkingReceipt||setupBusy))return;
     connections.adopt(state.conversation,state.runs);
     for(const provider of state.disconnected||[])firstUse.update(provider);

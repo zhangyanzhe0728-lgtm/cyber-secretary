@@ -17,6 +17,7 @@
 | 了解现状 | `inspect_setup` 返回已配置的来源、订阅、工具、版本，以及 `knowledge` 场景目录和 `connectionGuides` 可用接入。用 `subscriptionId` 单独核对已有任务。 |
 | 查询参考资料 | `inspect_setup(topic="minutes")` 读取一份会议纪要笔记。条目标识来自 `knowledge`。资料不会增加权限。 |
 | 缺一个关键选择 | `propose_setup` 传当前 `baseRevision`、`mode=ask`、`question` 和 `options`，例如「需要哪些内容？」和 `["决定事项","负责人","截止时间"]`。可选 `multiple=true`。返回 `awaiting_answer` 后结束本轮，点击选项仅编辑草稿。 |
+| 给本人设一次或按周重复的站内信提醒 | 查看 [提醒笔记](guides/knowledge/reminder.md)。使用 `inspect_setup` 的发送时刻和时区，缺什么问什么。用 `propose_setup` 传当前 `baseRevision`、`mode=schedule` 和 `schedule`，时间明确后让本人核对日期和权限。单次只传 `date`，按星期重复只传 `days`。 |
 | 新建任务 | `inspect_setup` 获取版本、事件字段、授权和可用来源，可取 `weekly`、`minutes`、`pipeline` 合成示例。信息足够时 `propose_setup` 传 `mode=create`、`baseRevision` 和 `plan`。 |
 | 修改待确认方案 | 读取 `recent.previousRequest`，结合新要求重新试配，说明与上次的变化。不要把旧版本当成当前授权。 |
 | 修改或恢复已有任务 | 指定 `subscriptionId` 查详细规则。`mode=update` 使用原标识、完整订阅、正反样本和所需的来源变更。仅能修改该方案专用的定时或手动来源。 |

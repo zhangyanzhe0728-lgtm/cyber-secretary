@@ -1,5 +1,7 @@
 """本人会话专用的配置工具和确认凭据。模型能试配，保存只走工作台确认入口。"""
 from hashlib import sha256
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import json
 from pathlib import Path
 import secrets
@@ -12,7 +14,7 @@ from guide import doctor
 from .setup_plan import (CONNECTORS, LOCAL, PROTECTED, compile_request, public_tools,
                          safe_source, safe_subscription)
 from .setup_connections import SetupConnections
-from . import setup_knowledge
+from . import setup_knowledge, setup_schedule
 
 EXAMPLES = ('guide','weekly','minutes','pipeline')
 INSPECT, PROPOSE = SETUP_TOOLS
@@ -31,10 +33,12 @@ def register():
             example=dict(type='string',enum=list(EXAMPLES)), subscriptionId=dict(type='string'),
             topic=dict(type='string', description='knowledge 返回的条目标识，单独传入')))
     add(PROPOSE, '提问或展示方案', '仅供 owner.message。使用 inspect_setup 返回的版本。create 新增或 update 修改，传完整增量 plan。'
+        '仅给本人发定时站内信时，优先用 mode=schedule 和 schedule，参考 topic=reminder。单次必须填 date，不能改成每周。'
         'pause 传业务订阅 ids。connect 可以传 guide 引用现有引导，或只传 connector 打开手动接入。'
         'prefill 接受选项标识和显示名。ask 传 question、options 和可选的 multiple，只展示可编辑的回答建议。'
         '一次只展示一张卡。所有模式均不保存配置或执行样本。', dict(
-            baseRevision=dict(type='integer'), mode=dict(type='string',enum=['create','update','pause','connect','ask']),
+            baseRevision=dict(type='integer'), mode=dict(type='string',enum=['create','update','pause','connect','ask','schedule']),
+            schedule=setup_schedule.SCHEDULE_SCHEMA,
             question=dict(type='string',description='一个简短问题，最多 160 字，不收集凭据'),
             options=dict(type='array',items=dict(type='string'),description='2–6 个简短且不同的纯文本回答，每项最多 60 字'),
             multiple=dict(type='boolean',description='是否允许多选，默认单选'),
@@ -63,6 +67,13 @@ def _check(context, tool):
     return doc
 
 
+def _message_time(event):
+    info = dict(sentAt=event['occurredAt'])
+    if zone := event['data'].get('zone'):
+        info.update(zone=zone, sentLocal=datetime.fromisoformat(info['sentAt']).astimezone(ZoneInfo(zone)).isoformat())
+    return info
+
+
 def inspect_setup(context, args):
     if (not isinstance(args,dict) or set(args)-{'example','subscriptionId','topic'}
             or ('example' in args and args['example'] not in EXAMPLES)):
@@ -86,7 +97,9 @@ def inspect_setup(context, args):
                     knowledge=setup_knowledge.catalog(context.config),
                     note='仅代表已配置，未验证登录、授权和连通性。')
     chats = getattr(context.owner_session, 'conversations', None)
+    clock = dict(_message_time(context.event), localNow=datetime.now().astimezone().isoformat(timespec='seconds'))
     result = dict(baseRevision=doc['revision'], appliedRevision=context.config.setup.applied_revision(),
+        clock=clock,
         environment={**{k:state[k] for k in ('system','codexFound','dingtalkFound','recordsSearch')},
                      'assistantsFound': state.get('assistantsFound', {}),
                      'conversationProvider': getattr(context.owner_session, 'provider', None),
@@ -100,7 +113,7 @@ def inspect_setup(context, args):
                              if f['matchable'] and f['path'].startswith('data.')})
                 for e in event_types() if e['type']!=OWNER_MESSAGE],
         enabledTools=sorted(public_tools(doc)), optionalScopedTools=list(LOCAL),
-        recent=context.config.setup.recent(context.thread_id),
+        recent=context.config.setup.recent(context.thread_id, context.owner_session),
         connectionGuides=context.config.setup.connections.library.catalog(),
         knowledge=setup_knowledge.catalog(context.config),
         format={
@@ -108,6 +121,7 @@ def inspect_setup(context, args):
             'plan': 'create/update 接受增量 plan。subscriptions 和 samples 必填，sources 可省略。已有来源引用 sourceId。每个样本含 event={sourceId,type,data} 和 hits=[预期命中的所有订阅 ID]。',
             'sources': '可新增 manual（config 为空对象）、timer（config 示例如下）。已有项目或接入通过 sourceId 引用。',
             'timer': {'time':'16:30','days':'1,2,3,4,5','zone':'Asia/Shanghai','missed':'skip'},
+            'schedule': '仅提醒本人时用 mode=schedule，传 schedule={title,time,zone,date 或 days,missed}。date 指定一日，days 按星期重复。按 clock.sentAt 与指定时区理解相对日期。查 topic=reminder 了解默认值和改期。',
             'subscription': 'id、name、match、delivery、tools、rules。match 含 sourceId、type 和字段条件。rules 每组含 title 和单行字符串列表 rules。update 沿用原 id，不传 enabled。pause 只传 ids。',
             'delivery': 'internal 为内部处理。本人站内信工具 send_inbox_message 可用 autoTools 指定是否自动写入。self 绑定 selfTarget.accountId 和 ext_local_self_notice，group 绑定 groupTarget 和 ext_local_group_notice。不可提供 profile 或修改已授权目标。',
             'connect': 'guide 使用 connectionGuides 内可用的标识，prefill 按字段名传 choices 的标识或所示类型。目录值仅作显示名提示。connector 单独使用时展示手动接入入口。',
@@ -206,7 +220,7 @@ class SetupReviews:
         with self.config.journal.db() as db:
             db.execute("UPDATE setup_reviews SET state='stale' WHERE id=? AND state='ready'", (ident,))
 
-    def recent(self, thread):
+    def recent(self, thread, secretary=None):
         with self.config.lock:
             item = self._load(thread)
             if not item:
@@ -220,6 +234,18 @@ class SetupReviews:
                 # 已核对的账号和成员只在本人工作台显示，模型不能复用目录选择。
                 result['previousRequest'] = (dict(mode='connect', guide=request['guide'])
                     if request.get('mode')=='guided' else request)
+                # 对话历史可能只保留文字。补问跨午夜时还需要原问题的日期与时区。
+                if request.get('mode')=='ask' and secretary is not None:
+                    with secretary.db() as db:
+                        origin = self._question_origin(db, item['event'])
+                        original = db.execute('SELECT event FROM jobs WHERE id=?', (origin,)).fetchone()
+                    if original:
+                        result['questionClock'] = _message_time(json.loads(original['event']))
+                        earlier = json.loads(item['preview']).get('earlierQuestionClocks', [])
+                        if earlier and earlier[-1] == result['questionClock']:
+                            earlier.pop()
+                        if earlier:
+                            result['earlierQuestionClocks'] = earlier
                 result['note'] = ('上一轮提问。选项仅供表达需求，不能视为授权。' if request.get('mode')=='ask'
                                   else '仅供修订。新的主人消息会取代上一轮确认入口。')
             return result
@@ -239,22 +265,37 @@ class SetupReviews:
     def preview(self, secretary, thread, event, doc, request):
         expired = dict(status='superseded', note='已有更新的消息或补充，未创建确认卡。请按本轮规则核对最新要求。')
         # 同一轮后一次试配失败或没有变更时，不留下前一次的可执行按钮。
+        earlier = []
         with secretary.lock, self.config.lock:
             version = self._owner_version(secretary, event, 'running')
             if version is None or secretary.thread_id != thread:
                 return expired
+            if isinstance(request, dict) and request.get('mode')=='ask':
+                # 先保留连续追问的时间线索。同轮重试只继承时间，不恢复旧的确认入口。
+                item = self._load(thread)
+                if item and item['event']==event:
+                    earlier = json.loads(item['preview']).get('earlierQuestionClocks', [])
+                elif item:
+                    previous = self.recent(thread, secretary)
+                    if previous and previous.get('questionClock'):
+                        earlier = previous.get('earlierQuestionClocks', []) + [previous['questionClock']]
             with self.config.journal.db() as db:
                 db.execute("DELETE FROM setup_reviews WHERE thread=? AND event=? AND state='ready'", (thread,event))
         if len(canonical(request).encode())>128*1024:
             raise ValueError('方案过大，请分成独立事项试配')
         if isinstance(request,dict) and request.get('mode')=='ask':
             candidate, review = None, _question(request, doc['revision'])
+            if earlier:
+                review['earlierQuestionClocks'] = earlier[-7:]
         elif isinstance(request, dict) and 'guide' in request:
             candidate, review = self.connections.open(doc, request)
         else:
             candidate, review = compile_request(doc, request)
-        if candidate==doc:
+        duplicate = bool(review.get('schedule', {}).get('duplicate'))
+        if candidate==doc and not duplicate:
             return dict(status='unchanged', revision=doc['revision'], note='配置已相同，无需再次保存')
+        if duplicate and candidate!=doc:
+            raise ValueError('原有计划或权限已变化，请核对原订阅')
         expected = digest(dict(candidate, revision=doc['revision']+1)) if candidate else ''
         ident = digest([thread, event, version, request, expected, review.get('stamp')])
         with secretary.lock, self.config.lock:
@@ -266,8 +307,12 @@ class SetupReviews:
             if existing and existing['id']==ident and existing['state'] in ('saved','cancelled'):
                 return dict(status=existing['state'], savedRevision=existing['saved'])
             with self.config.journal.db() as db:
-                db.execute('INSERT OR REPLACE INTO setup_reviews VALUES(?,?,?,?,?,?,?,?,NULL)',
-                           (thread,event,ident,doc['revision'],canonical(request),canonical(review),expected,'ready'))
+                db.execute('INSERT OR REPLACE INTO setup_reviews VALUES(?,?,?,?,?,?,?,?,?)',
+                           (thread,event,ident,doc['revision'],canonical(request),canonical(review),expected,
+                            'saved' if duplicate else 'ready', doc['revision'] if duplicate else None))
+        if duplicate:
+            return dict(status='unchanged', duplicate=True, revision=doc['revision'],
+                        note='已有相同提醒，没有新增或修改。请核对原计划的时间和送达状态。')
         if not candidate:
             if review['mode']=='ask':
                 return dict(status='awaiting_answer', note='本轮结束后显示问题，回答会作为新的本人消息送达。尚未创建配置。')
@@ -276,6 +321,7 @@ class SetupReviews:
                             note='本人可在会话卡内补齐信息并试配。尚未授权或保存。')
             return dict(status='connection_required', connector=request['connector'], note='本轮结束后显示手动接入入口，尚未授权或保存。')
         return dict(status='blocked' if review['blockers'] else 'awaiting_confirmation',
+                    **({'schedule':review['schedule']} if review.get('schedule') else {}),
                     baseRevision=doc['revision'], tests=len(review['samples']),
                     subscriptions=[s['id'] for s in review['subscriptions']], additions=review['additions'],
                     external=review['external'], blockers=review['blockers'],
@@ -290,15 +336,32 @@ class SetupReviews:
                 return None
             review = json.loads(item['preview'])
             state = item['state']
-            current = self.config.read()['revision']
+            doc = self.config.read()
+            current = doc['revision']
             if state=='ready' and current!=item['revision']:
                 state = 'recheck' if review['mode']=='connect' else 'stale'
             progress = self.connections.decorate(item, state, current, review)
+            schedule = review.get('schedule')
+            if schedule:
+                if state=='saved' and current!=item['saved']:
+                    state = 'stale'
+                if state=='saved':
+                    sid = review['subscriptions'][0]['id']
+                    if not any(s['id']==sid and s['enabled'] for s in doc['subscriptions']):
+                        schedule.update(stage='cancelled', editable=False, nextTick=None)
+                elif state=='ready' and setup_schedule.expired(schedule['config']):
+                    schedule.update(stage='expired', nextTick=None)
+                elif state!='ready':
+                    schedule.update(editable=False)
             if (state == 'saved' and current == item['saved'] and review['mode'] in ('create', 'update')
                     and len(review['subscriptions']) == 1):
                 progress = True
         if progress:
-            review['progress'] = self.connections.progress(secretary, review['subscriptions'][0], current)
+            if schedule:
+                if schedule['stage']!='cancelled':
+                    schedule.update(setup_schedule.observed(self.config, secretary, review))
+            else:
+                review['progress'] = self.connections.progress(secretary, review['subscriptions'][0], current)
             # 进度和应用版本随同一张卡返回，避免页面尚未轮询到新版本时先显示送达。
             review['appliedRevision'] = self.applied_revision()
             with secretary.lock, self.config.lock:
@@ -331,12 +394,26 @@ class SetupReviews:
             raise ConfigurationConflict('配置已变化，请在本会话重新试配')
         return base
 
-    def check_question(self, secretary, args):
+    @staticmethod
+    def _question_origin(db, event):
+        anchor = db.execute("SELECT value FROM meta WHERE key='question_origin'").fetchone()
+        if anchor:
+            previous, answer, first = json.loads(anchor[0])
+            if event in (previous, answer):
+                return first
+        return event
+
+    def check_question(self, secretary, args, *, receipt=None):
         """在本人消息入队锁内校验选项所对应的问题，避免旧页面回答了另一轮。"""
         item = self._current(secretary, dict(threadId=args['threadId'], id=args['answerTo']))
         self._active(secretary, item)
         if json.loads(item['request']).get('mode')!='ask':
             raise ValueError('只能回复当前会话中的问题')
+        if receipt:
+            # 仅对明确绑定问题的答案，随本轮入队原子保存最初消息编号。不会把内容或确认权带给下一轮。
+            db, answer = receipt
+            data = [item['event'], answer, self._question_origin(db, item['event'])]
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('question_origin',?)", (canonical(data),))
 
     def replace(self, item, base, request, candidate, review):
         """切换接入、试配、修改与暂停时轮换凭据，旧选项卡无法确认新方案。"""
@@ -348,16 +425,64 @@ class SetupReviews:
                        (ident, base['revision'], canonical(request), canonical(review), expected, item['id']))
         return ident
 
+    def _revise_schedule(self, secretary, item, args):
+        from configuration import ConfigurationConflict
+        before = json.loads(item['preview'])
+        if 'schedule' not in before or item['state'] not in ('saved','ready'):
+            raise ConfigurationConflict('请先核对当前计划')
+        saved = item['state']=='saved'
+        base = self._active(secretary, item, state=item['state'])
+        sid = before['subscriptions'][0]['id']
+        if saved:
+            enabled = any(s['id']==sid and s['enabled'] for s in base['subscriptions'])
+            if not enabled and args['action']=='stopSchedule':
+                return dict(state='saved', savedRevision=item['saved'])
+            if not enabled or not setup_schedule.observed(self.config, secretary, before)['editable']:
+                raise ConfigurationConflict('原计划已停用或时间已到，请核对执行结果')
+        if args['action']=='stopSchedule':
+            if not saved:
+                raise ValueError('尚未保存的计划请直接放弃')
+            pause = dict(mode='pause', baseRevision=base['revision'], ids=[sid])
+            updated, _ = compile_request(base, pause)
+            revision = self.config.save(updated)['revision']
+            self._state(item, 'saved', revision)
+            return dict(state='saved', savedRevision=revision)
+
+        if args['action']=='reschedule':
+            values = setup_schedule.retime(before, args['config'], saved)
+        else:
+            if saved or args.get('subscriptionId',sid)!=sid:
+                raise ValueError('只能调整待确认计划的站内信权限')
+            values = setup_schedule.retime(before, before['schedule']['config'], False)
+            values['autoInbox'] = args['action']=='autoInbox'
+        request = dict(baseRevision=base['revision'], mode='schedule', schedule=values)
+        candidate, review = compile_request(base, request)
+        if candidate==base or review['schedule']['duplicate']:
+            raise ValueError('与已有的提醒相同，无需重复设置')
+        if saved:
+            # 只保留最近一次已生效的方案，放弃修改不撤销原任务。
+            before.pop('_resume',None)
+            review['_resume'] = {k:item[k] for k in ('revision','request','expected','saved')}
+            review['_resume']['preview'] = canonical(before)
+        elif '_resume' in before:
+            review['_resume'] = before['_resume']
+        return dict(id=self.replace(item, base, request, candidate, review))
+
     def decide(self, secretary, args):
         from configuration import ConfigurationConflict
         fields = {'op','action','id','threadId'}
         if args.get('action') in ('autoInbox', 'askInbox') and isinstance(args.get('subscriptionId'), str):
             fields.add('subscriptionId')
-        if (set(args)!=fields or args['action'] not in ('apply','cancel','autoInbox','askInbox')
+        if args.get('action')=='reschedule':
+            fields.add('config')
+        if (set(args)!=fields or args['action'] not in ('apply','cancel','autoInbox','askInbox','reschedule','stopSchedule')
                 or not isinstance(args['id'],str) or not args['id']):
             raise ValueError('确认仅接收原方案标识和操作，不接受客户端改写内容')
         with secretary.lock, self.config.lock:
             item = self._current(secretary, args)
+            if (args['action'] in ('reschedule','stopSchedule') or
+                    args['action'] in ('autoInbox','askInbox') and json.loads(item['request']).get('mode')=='schedule'):
+                return self._revise_schedule(secretary, item, args)
             if item['state'] in ('saved','cancelled'):
                 return dict(state=item['state'], savedRevision=item['saved'])
             if args['action']=='cancel':

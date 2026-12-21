@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 内置本人对话 | `owner.message`，`data.text` | 首页直接发送。内置 `owner-chat-reply` 处理，在当前会话回复。可查询事件定义、核对配置并试配待确认的变更。不要给该事件绑定新订阅。 |
 | 手动请求 | `manual.request`，`data.text` | 专用来源，`config` 为空对象。工作台从「秘书会话 → 发起请求」提交。发送方为同一请求保留 requestKey。 |
-| 定时计划 | `timer.tick`，`data.schedule/slot/zone` | `time` 采用 24 小时制，`days` 如 `1,3,5`，周一为 1。`zone` 用 IANA 时区。`missed` 取 `skip` 或 `latest`。首次不回放旧计划。 |
+| 定时计划 | `timer.tick`，`data.schedule/slot/zone` | `time` 用 24 小时制，`zone` 用 IANA 时区。一次触发用 `date` 如 `2030-01-04`，按周重复用 `days` 如 `1,3,5`，两者只填一个。周一为 1。`missed` 取 `skip` 或 `latest`。只补发本次启用后的时段。 |
 | GitLab | `gitlab.mr` 或 `gitlab.pipeline`，`data.project/number/url/state/sha/title` | HTTPS 实例根地址、项目全路径、`tokenEnv` 名称和 `feed`。两种 feed 分别为 `merge_requests`、`pipelines`。一个实例只监听一种。约每分钟轮询，首次从当前时刻开始。 |
 | 钉钉 | `dingtalk.message.received` 或 `dingtalk.message.reaction` | 在页面选择账号、会话、发送人和是否仅 @我。消息看 `data.sender` 和 `data.content`，表情看 `data.operator`、`data.operation` 和 `data.reactionName`。表情只支持非“仅 @我”的群聊。 |
 | 内置站内信 | `inbox.responded` | 只在本人主动提交回执时发布。优先按 `data.originSubscriptionId`、`data.purpose`、`data.action` 限定。仅支持内部处理和已注册本机工具。 |

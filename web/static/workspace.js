@@ -103,9 +103,10 @@ function renderSources(){
     const subs=config.subscriptions.filter(t=>t.match.sourceId===s.id);
     const fields=s.kind==='manual'?{'接收事件':'提交请求','触发方式':'手动提交','入口':'秘书会话'}:builtin?builtin.fields:s.kind==='dingtalk'?
       {'接收会话':c.conversations.map(x=>x.name||x.id).join('、'),'账号':accountName(config.dingtalk.accounts.find(a=>a.id===c.accountId)),'接收方式':'实时推送'+(conn?.channels?.user_im_message_reaction_group?' · 表情回应'+({connected:'正常',error:'异常'}[conn.channels.user_im_message_reaction_group]||'连接中'):'')}:
+      s.kind==='timer'?schedules.details(c):
       Object.fromEntries(Object.entries(c).map(([k,v])=>[registry.sources[s.kind]?.settings[k]?.[0]||k,v]));
     return `<article class="sheet"><header><div><h2>${esc(s.name)}</h2><small>${esc(s.id)}${cmd('复制标识','copy',s.id,'quiet')}</small></div>
-    ${pill(builtin?'内置':s.kind==='manual'?'手动请求':conn?.state==='connected'?'连接正常':conn?.state==='paused'?'订阅已暂停':conn?.state==='error'?'连接异常':'连接中',conn?.error?'error':'ok')}</header>
+    ${pill(builtin?'内置':s.kind==='manual'?'手动请求':s.kind==='timer'&&schedules.finished(s)?'已结束':conn?.state==='connected'?'连接正常':conn?.state==='paused'?'订阅已暂停':conn?.state==='error'?'连接异常':'连接中',conn?.error?'error':'ok')}</header>
     <div class="columns">${Object.entries(fields).map(([k,v])=>`<div><small>${esc(k)}</small>${esc(v)}</div>`).join('')}</div>
     ${conn?.error?`<p class="form-error">${esc(conn.error)}</p>`:''}
     <footer><small>${subs.filter(t=>t.enabled).length} / ${subs.length} 条订阅启用　最近接收 ${friendly(conn?.lastEventAt)}${conn?.lastPollAt?'　最近成功检查 '+friendly(conn.lastPollAt):''}${conn?.nextTick?'　下次触发 '+esc(conn.nextTick):''}</small><div class="line">
@@ -121,14 +122,21 @@ async function pickSource(){
 function openSource(id,kind=sourceBy(id)?.kind,defaults={}){
   $('#panel').close();
   if(kind==='dingtalk'){sourceKind='';editSource(id);return}
-  const schema=registry.sources[kind],source=sourceBy(id);
-  panel((source?'编辑':'添加')+' · '+schema.label,`<form id="adapter-form"><label>来源名称<input name="name" required value="${esc(source?.name||'')}"></label>${Object.entries(schema.settings).map(([key,[label,def]])=>{
+  const schema=registry.sources[kind],source=sourceBy(id),version=config.revision;
+  const fields=kind==='timer'?schedules.sourceFields(schema,source?.config||defaults):Object.entries(schema.settings).map(([key,[label,def]])=>{
     const value=source?.config[key]??defaults[key]??def;
     return `<label>${esc(label)}${Array.isArray(def)?`<select name="${key}">${def.map(v=>option(v,({skip:'跳过',latest:'只补最近一次',merge_requests:'合并请求',pipelines:'流水线'})[v]||v,value)).join('')}</select>`:`<input name="${key}" type="${key==='time'?'time':'text'}" value="${esc(value)}" required>`}</label>`;
-  }).join('')}<div class="dialog-actions"><button class="primary">保存来源</button></div></form>`);
-  $('#adapter-form').onsubmit=e=>{
-    e.preventDefault();const {name,...settings}=Object.fromEntries(new FormData(e.target));
-    const next=structuredClone(config),item={id:id||newId(kind),kind,name,config:settings};
+  }).join('');
+  panel((source?'编辑':'添加')+' · '+schema.label,`<form id="adapter-form"><label>来源名称<input name="name" required value="${esc(source?.name||'')}"></label>${fields}<div class="dialog-actions"><button class="primary">保存来源</button></div></form>`);
+  const form=$('#adapter-form');
+  if(kind==='timer')schedules.bindSource(form,schema);
+  form.onsubmit=e=>{
+    e.preventDefault();
+    if(config.revision!==version){$('#panel-error').textContent='配置已变化，请重新打开来源后再编辑。';return}
+    const {name,...settings}=Object.fromEntries(new FormData(form));
+    const timer=kind==='timer'?schedules.readFields(form,source?.config):null;
+    if(kind==='timer'&&!timer)return;
+    const next=structuredClone(config),item={id:id||newId(kind),kind,name,config:timer||settings};
     if(id)next.sources[next.sources.findIndex(x=>x.id===id)]=item;else next.sources.push(item);
     save(next).then(()=>{$('#panel').close();if(!$('#view-event-types').hidden)renderEventTypes('active')}).catch(err=>$('#panel-error').textContent=err.message);
   };
@@ -141,7 +149,11 @@ actions.connectType=async type=>{
   if(!item)throw Error('找不到该事件类型');
   openSource(null,item.sourceKind,item.sourceFilter||{});
 };
-actions.example=type=>panel('事件样本 · '+eventType(type).name,pretty(example(type,config.sources.find(s=>supportsEvent(s,eventType(type))))));
+actions.example=async type=>{
+  const source=config.sources.find(s=>supportsEvent(s,eventType(type)));
+  const slot=source?.kind==='timer'?await timerSlot(source):undefined;
+  panel('事件样本 · '+eventType(type).name,pretty(example(type,source,[],slot)));
+};
 async function searchRecords(rebuild=false){
   const rows=await ws('records',{...Object.fromEntries(new FormData($('#find'))),rebuild});
   $('#results').innerHTML=rows.map(r=>`<article class="sheet"><header><h2>${esc(r.path)}</h2>${pill(r.day)}</header><p>${esc(r.preview)}</p>${cmd('查看原文','record',r.path)}</article>`).join('')||empty('没有符合条件的 Markdown 记录');

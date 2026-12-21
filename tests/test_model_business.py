@@ -218,6 +218,11 @@ class ApiOnlyBusiness(unittest.TestCase):
         self.assertEqual(len(self.model.turns), 4)
         self.assertFalse(self.model.turns[-1]['history'])
 
+    def test_reminder_with_confirmation_changes_and_one_delivery(self):
+        cases.reminder(self.app, self.model)
+        self.assertEqual([turn['event']['type'] for turn in self.model.turns],
+                         ['owner.message', 'owner.message', 'timer.tick'])
+
     def test_minutes_with_per_call_approval_and_feedback(self):
         cases.minutes(self.app, self.model)
         self.assertIs(self.app.hub.processor(), self.app.chat)

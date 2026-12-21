@@ -24,6 +24,9 @@ from events.impl.dingtalk import DingTalkAccount
 from integrations.dingtalk import account_nicknames, list_conversations, list_members
 
 STATIC = Path(__file__).parent / 'static'
+POST_LIMIT = 1 << 20
+CONFIG_LIMIT = 8 << 20
+CONFIG_EDIT_BYTES = 128 << 10
 
 
 def check_retry(session, action):
@@ -187,7 +190,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                          '/session-settings.js': ('session-settings.js', 'text/javascript'),
                          '/runtime.js': ('runtime.js', 'text/javascript'),
                          '/style.css': ('style.css', 'text/css')}
-                for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','inbox.js','reports.js','connectors.js','choices.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css','model-api.js','model-api.css'):
+                for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','inbox.js','reports.js','connectors.js','choices.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css','model-api.js','model-api.css','schedule.js','schedule.css'):
                     files['/'+name]=(name, 'text/css' if name.endswith('.css') else 'text/javascript')
                 if path in files:
                     filename, mime = files[path]
@@ -205,12 +208,16 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
         def do_POST(self):
             try:
                 # 在解析或处理前读完有上限的正文。Windows 关闭未读完的套接字会让客户端丢失 403。
+                path = urlparse(self.path).path
                 length = int(self.headers.get('Content-Length', 0))
-                if not 0 < length <= 1048576:
+                if path == '/api/config' and length > POST_LIMIT:
+                    # 逐项确认会使配置长大。只有整份回写可按已保存的 UTF-8 文件大小留出编辑余量。
+                    if length > CONFIG_LIMIT or length > config.path.stat().st_size + CONFIG_EDIT_BYTES:
+                        raise ValueError('配置正文过大，请精简配置或分批修改')
+                elif not 0 < length <= POST_LIMIT:
                     raise ValueError('配置正文需在 1 字节至 1 MB 之间')
                 body = self.rfile.read(length)
                 self.guard(write=True)
-                path = urlparse(self.path).path
                 if self.headers.get('Authorization') and path != '/api/agent-tools/call':
                     raise PermissionError('工具凭据不可用于工作台操作')
                 if path not in ('/api/workspace','/api/config','/api/model-api', '/api/secretary/first-use', '/api/secretary/respond', '/api/secretary/resolve',

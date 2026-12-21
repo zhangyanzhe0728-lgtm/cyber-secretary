@@ -10,6 +10,7 @@ from events.routing import evaluate
 from guide import prepare, inspect_plan
 from vendor.dingtalk import installed
 from . import dingtalk_notices as notices
+from . import setup_schedule
 
 CONNECTORS = ('gitlab', 'dingtalk', 'mcp', 'tools', 'subscriptions')
 LOCAL = {'send_inbox_message': 'send_inbox_message', notices.SELF_PUBLIC: notices.SELF_NAME,
@@ -33,7 +34,7 @@ def safe_source(source):
 
 
 def safe_subscription(sub):
-    item = {k: deepcopy(sub[k]) for k in ('id','name','match','tools','rules','delivery','enabled','autoTools') if k in sub}
+    item = {k: deepcopy(sub[k]) for k in ('id','name','match','tools','rules','delivery','enabled','autoTools','noticePerEvent') if k in sub}
     for key in ('groupTarget','selfTarget'):
         if key in sub:
             item[key] = {k:v for k,v in sub[key].items() if k != 'profile'}
@@ -103,7 +104,7 @@ def _build(base, raw, mode):
     if PROTECTED in changed or any(not isinstance(key,str) or not key.strip() for key in changed):
         raise ValueError('只能配置有明确标识的业务订阅')
     for sub in plan['subscriptions']:
-        if (set(sub) - {'id','name','match','tools','rules','delivery','selfTarget','groupTarget','autoTools'}
+        if (set(sub) - {'id','name','match','tools','rules','delivery','selfTarget','groupTarget','autoTools','noticePerEvent'}
                 or not isinstance(sub.get('match'), dict) or not sub.get('name')
                 or not isinstance(sub.get('tools', []), list)
                 or not all(isinstance(t, str) for t in sub.get('tools', []))):
@@ -119,10 +120,15 @@ def _build(base, raw, mode):
                 sub.setdefault('autoTools', ['send_inbox_message'])
             elif 'autoTools' in old:
                 sub.setdefault('autoTools', deepcopy(old['autoTools']))
+            if old and old.get('noticePerEvent'):
+                sub['noticePerEvent'] = True
         selected_tools.update(sub.get('tools', []))
         if old and mode=='update':
             if old.get('grants') or old.get('delivery') == 'origin' or 'replyMode' in old:
                 raise ValueError('订阅带有原群授权，请在事件订阅页面核对')
+            # 订阅编辑器的空授权字段不改变权限，也不应使等价试配变成修改。
+            if old.get('grants') == []:
+                sub['grants'] = []
             if (old['match']['type'],old['match']['sourceId']) != (match['type'],match['sourceId']):
                 raise ValueError('不能借修改订阅更换事件类型或来源，请新增独立订阅，按需暂停旧订阅')
             working['subscriptions'].remove(old)
@@ -154,6 +160,8 @@ def _build(base, raw, mode):
     if missing:
         raise ValueError('先由本人接入并授权缺少的工具，再重试。未授权工具 ' + ', '.join(sorted(missing)))
     candidate = prepare(working, plan)
+    from configuration import check_schedule_changes
+    check_schedule_changes(base, candidate)
     # 修改只替换目标，保持其余配置和原有顺序。
     if mode == 'update':
         for name in ('sources','subscriptions'):
@@ -235,6 +243,12 @@ def compile_request(base, request):
         return None, dict(mode=mode, connector=request['connector'])
     if mode=='pause' and args=={'ids'}:
         return _pause(base, request['ids'])
+    if mode=='schedule' and args=={'schedule'}:
+        raw, action, duplicate = setup_schedule.expand(base, request['schedule'])
+        candidate, plan, tools = _build(base, raw, action)
+        review = _review(base, candidate, plan, tools, action)
+        review['schedule'] = setup_schedule.describe(review, duplicate or candidate==base)
+        return candidate, review
     if mode not in ('create','update') or args!={'plan'}:
         raise ValueError('create 或 update 传 plan，pause 传 ids，connect 传 connector')
     try:
