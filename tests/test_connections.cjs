@@ -180,6 +180,7 @@ module.exports=async({url,page,ctx,snap,get,errors})=>{
   assert.equal(await page.locator('#secretary-jobs article').count(),4);
   await page.waitForFunction(()=>connections.entries().every(p=>firstUse.ready(p)));
   await page.setViewportSize({width:1366,height:900});
+  await require('./open_settings.cjs')(page);
   await page.click('[data-view=secretary]');
   const option=id=>page.locator('#automation-choices input[value="'+id+'"]');
   await page.waitForSelector('#automation-choices input[value=codebuddy]:checked');

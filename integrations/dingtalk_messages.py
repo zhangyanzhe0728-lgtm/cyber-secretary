@@ -141,6 +141,7 @@ class DingTalkMessages:
             parts = ['\n\n'.join(parts)]
         receipts = []
         if retry:
+            self.config.journal.check_delivery(ident)
             with self.config.journal.db() as db:
                 previous = db.execute('SELECT detail FROM receipts WHERE id=? ORDER BY part DESC LIMIT 1',(ident,)).fetchone()
             if not previous or json.loads(previous[0])['status'] not in ('failed','rejected'):
@@ -234,6 +235,8 @@ class DingTalkMessages:
                     return {**previous, 'deduplicated': True}
                 db.execute('DELETE FROM replies WHERE caller=? AND request_key=?',(caller_id,arguments['requestKey']))
             # 先落盘再发送；进程中断、并发或 HTTP 超时重试均不会再发一次。
+            # 真实重试可能得到完全相同的错误。回放沿用这次发起时间，便于核对相同的交付凭据。
+            result['attemptedAt'] = datetime.now(timezone.utc).isoformat()
             db.execute('INSERT INTO replies VALUES (?,?,?,?)',
                        (caller_id, arguments['requestKey'], fingerprint, json.dumps(result, ensure_ascii=False)))
         try:

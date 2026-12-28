@@ -349,6 +349,10 @@ def minutes(app, model):
         pending, = wait(approval)
         params = pending['params']
         assert params['_meta']['tool_name'] == 'send_inbox_message'
+        items = app.click(op='inbox', action='list')['items']
+        notice, = [m for m in items if m['reason']=='authorize']
+        assert notice['section']=='mine' and notice['target']['provider']==app.chat.provider
+        assert pending['id'] not in dump(notice) and 'send_inbox_message' not in dump(notice)
         app.post('secretary/respond', dict(selection=app.hub.selection, id=pending['id'],
             response=dict(threadId=app.chat.thread_id, turnId=params['turnId'], tool='send_inbox_message',
                           decision=choice)))
@@ -356,6 +360,7 @@ def minutes(app, model):
         row = app.finish(ident, ('stopped', 'completed') if choice == 'decline' else 'completed')
         step, = [item for item in row['timeline'] if item.get('tool') == 'send_inbox_message']
         assert not app.chat.snapshot()['requests']
+        assert not any(m['id']==notice['id'] for m in app.click(op='inbox', action='list')['items'])
         return step
 
     model.next_call = decide

@@ -24,11 +24,50 @@ class ToolContext:
     owner_session: object = None
 
 
-def approved(config, event, name):
-    live = {s['id']: s for s in config.read()['subscriptions'] if s['enabled']}
+def approved(config, event, name, *, document=None):
+    live = {s['id']: s for s in (document or config.read())['subscriptions'] if s['enabled']}
     return tuple(s for s in config.journal.matched(event['id']) if
                  (current := live.get(s['id'])) and current['match'] == s['match']
                  and name in s.get('tools', []) and name in current.get('tools', []))
+
+
+def approval_current(config, secretary, request):
+    """原会话显示或接受一次性工具授权前，核对服务器掌握的工具与订阅，绝不执行工具。"""
+    method, params = request.get('method'), request.get('params') or {}
+    if method != 'workspace/toolApproval' and not (
+            method=='mcpServer/elicitation/request' and params.get('serverName')=='secretary_events'):
+        return True
+    meta = params.get('_meta') or {}
+    name = meta.get('tool_name')
+    if not isinstance(name, str) or not is_extension(name):
+        return True
+    doc = config.published_snapshot()
+    definition = next((d for d,_ in exposed(doc) if d['name']==name), None)
+    if not definition or not doc['secretary']['enabled']:
+        return False
+    with secretary.db() as db:
+        job = db.execute("""SELECT id,json_extract(event,'$.type') AS type,
+                          json_extract(event,'$.data.callerJobId') AS parent
+                          FROM jobs WHERE status='running' LIMIT 1""").fetchone()
+    if not job:
+        return False
+    if restricted(job['type']) or definition.get('subscriptionOnly'):
+        # 与 dispatch 的绑定保持一致。仅受托的指定群通知继承派单授权，其余回报按本轮核对。
+        source = job
+        if job['type']=='agent.report' and name==dingtalk_notices.PUBLIC and job['parent']:
+            if any(s.get('delivery')=='group' for s in config.journal.matched(job['parent'])):
+                source = {'id': job['parent']}
+        grants = approved(config, source, name, document=doc)
+        if 'subscriptionId' in definition.get('inputSchema', {}).get('properties', {}):
+            args = meta.get('tool_params') or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    return False
+            return isinstance(args, dict) and sum(args.get('subscriptionId', s['id']) == s['id'] for s in grants)==1
+        return bool(grants)
+    return True
 
 
 def automatic_tools(config, event):

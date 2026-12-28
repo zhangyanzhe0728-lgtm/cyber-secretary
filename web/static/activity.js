@@ -5,11 +5,14 @@ const stateNames={...secretaryStatusNames,open:'未确认完成',confirmed:'已�
 const stateTag=s=>pill(stateNames[s]||s,['failed','uncertain','unknown','rejected','held'].includes(s)?'error':['sent','delivered','completed'].includes(s)?'ok':'');
 function delivery(receipts=[]){
   if(!receipts.length)return '';
-  const success=receipts.filter(r=>['sent','success','delivered'].includes(r.status)).length;
-  if(success===receipts.length)return pill('已发送 '+success+' 条','ok');
-  const label=receipts.some(r=>r.status==='unknown')?'发送待核对':
-    receipts.some(r=>r.errorCode==='430104')?'钉钉限流':'回复失败';
-  return pill((success?'部分发送 · ':'')+label,'error');
+  const problems=receipts.filter(r=>!['sent','success','delivered'].includes(r.status));
+  if(!problems.length)return pill('已发送 '+receipts.length+' 条','ok');
+  const pending=problems.filter(r=>!r.reviewedAt);
+  const show=pending.length?pending:problems;
+  const label=show.some(r=>r.status==='unknown')?(pending.length?'发送待核对':'结果未知'):
+    show.some(r=>r.errorCode==='430104')?'钉钉限流':'回复失败';
+  const prefix=problems.length<receipts.length?'部分发送 · ':'';
+  return pill(prefix+label+(pending.length?'':' · 已核对'),'error');
 }
 const taskBy=id=>activity.tasks.find(t=>t.taskId===id);
 function taskLabel(t){
@@ -93,31 +96,27 @@ function applyFeed(){
 actions.moreClosed=async()=>{closedLimit+=100;await updateActivity()};
 async function updateActivity(){
   activity=await ws('activity',{closedLimit});
-  const count=document.querySelectorAll('#agent-confirmations article,#secretary-requests:not([hidden]) .secretary-request').length+
-    Number(!$('#primary-waiting').hidden);
-  const held=activity.events.filter(e=>e.state==='held').length;
-  const failed=activity.events.filter(e=>e.state==='failed').length+Object.values(activity.jobs).filter(j=>['failed','uncertain'].includes(j.status)||j.receipts?.some(r=>!['success','sent','delivered'].includes(r.status))).length;
-  $('#inbox').textContent='待确认 '+(count+held)+'　异常 '+failed;
-  $('#inbox').classList.toggle('attention',!!(count+held+failed));
   applyFeed();
 }
-$('#inbox').onclick=()=>{
-  if(!$('#primary-waiting').hidden){$('#review-primary').focus();return}
-  const node=!$('#secretary-requests').hidden&&$('#secretary-requests').childElementCount?$('#secretary-requests'):$('#agent-confirmations');
-  if(node.childElementCount){node.scrollIntoView({block:'center'});node.querySelector('textarea,button')?.focus();return}
-  const ids=new Set([...activity.events.filter(e=>['failed','held'].includes(e.state)).map(e=>e.id),
-    ...Object.entries(activity.jobs).filter(([,j])=>['failed','uncertain'].includes(j.status)||j.receipts?.some(r=>!['success','sent','delivered'].includes(r.status))).map(([id])=>id)]);
-  panel('待处理与异常',[...ids].map(id=>`<div class="history-row line">${esc(activity.jobs[id]?.sender||eventType(activity.events.find(e=>e.id===id)?.type)?.name||id)}${delivery(activity.jobs[id]?.receipts)}${cmd('查看并处理','trace',id)}</div>`).join('')||empty('没有需要处理的事项'));
-};
+$('#inbox').onclick=()=>actions.showAttention();
 actions.sourceLog=id=>{navigate('secretary-chat');filter={source:id};switchTab('log')};
 function receiptList(j,id){
   if(!j?.receipts?.length)return '<small>暂无发送回执</small>';
   const last=j.receipts.at(-1);
-  const canRetry=j.type==='agent.report'&&['completed','failed'].includes(j.status)&&
+  const canRetry=j.type==='agent.report'&&['completed','failed'].includes(j.status)&&!j.receipts.some(r=>r.status==='unknown')&&
     !last.historical&&last.requestKey?.startsWith('origin:')&&['rejected','failed'].includes(last.status);
-  return `<div class="box">${delivery(j.receipts)}${j.receipts.map((r,i)=>`<p>第 ${i+1} 条　${stateTag(r.status)}${r.atAll?' · @所有人':''}　${esc(r.error||r.notice||r.messageId||'')}${r.errorCode==='430104'&&r.notice?`<br><small>${esc(r.notice)}</small>`:''}</p>`).join('')}
-    ${canRetry?cmd('重试未发送的回复','retryDelivery',id):''}</div>`;
+  const check=j.receiptVersion?cmd('我已核对，不再提醒','acknowledgeDelivery',JSON.stringify([id,j.receiptVersion]),'quiet'):'';
+  return `<div class="box">${delivery(j.receipts)}${j.receipts.map((r,i)=>`<p>${r.historical?'历史明细已清理':'第 '+(i+1)+' 条'}　${r.status==='unknown'&&r.reviewedAt?pill('结果未知','error'):stateTag(r.status)}${r.reviewedAt?' · 已核对':''}${r.atAll?' · @所有人':''}　${esc(r.error||r.notice||r.messageId||'')}${r.errorCode==='430104'&&r.notice?`<br><small>${esc(r.notice)}</small>`:''}</p>`).join('')}
+    ${canRetry?cmd('重试未发送的回复','retryDelivery',id):''}${check}</div>`;
 }
+actions.acknowledgeDelivery=async key=>{
+  const [id,version]=JSON.parse(key);
+  if(!confirm('已核对这组交付记录？只关闭本次交付提醒，原始结果会保留。不会重新发送或结束任务。'))return;
+  await ws('acknowledgeDelivery',{id,version});
+  await refreshAttention(true);
+  await updateActivity();
+  await actions.trace(id);
+};
 actions.task=async id=>{
   const row=taskBy(id);
   const t={...row,...await ws('taskDetail',{taskId:id})};
@@ -160,15 +159,16 @@ async function changeTask(op,key){
 actions.confirmTask=key=>changeTask('confirmTask',key);
 actions.reopenTask=key=>changeTask('reopenTask',key);
 actions.trace=async id=>{
-  const row=activity.events.find(e=>e.id===id),j=activity.jobs[id],d=await ws('trace',{id});
+  const d=await ws('trace',{id}),row=d.event||activity.events.find(e=>e.id===id);
+  const j=d.job?{...activity.jobs[id],...d.job}:activity.jobs[id];
   const msg=messages().find(m=>m.id===id);
   panel('事件链路',`<p>${esc(sourceBy(row?.source||j?.source)?.name)}　${esc(j?.sender||'')}　${friendly(row?.received||j?.at)}</p>
     <small>${esc(id)}</small>
     ${(d.letters||[]).map(m=>cmd('站内信 · '+m.title,'mailLink',m.id,'quiet')).join('')}
-    <div class="line">${row?.revision?stateTag(row.state)+pill('收件 v'+row.revision):pill('历史记录 · 无匹配快照')}${j?pill('秘书 · '+stateNames[j.status]):''}${taskBy(j?.task)?cmd('关联事项','task',j.task):''}
+    <div class="line">${row?.revision?stateTag(row.state)+pill('收件 v'+row.revision):pill('历史记录 · 无匹配快照')}${j?.status?pill('秘书 · '+stateNames[j.status]):''}${taskBy(j?.task)?cmd('关联事项','task',j.task):''}
     ${row?.origin?cmd('查看关联来源','trace',row.origin):''}</div>
     ${row?.state==='held'?`<p class="notice warn">多条订阅的外发范围冲突。仅内部处理将禁用本次对外回复。</p>${cmd('仅内部处理','resolve',JSON.stringify([id,'internal']))}${cmd('忽略','resolve',JSON.stringify([id,'dismiss']))}`:''}
-    ${row?.state==='failed'?esc(row.error)+cmd('重试入队','resolve',JSON.stringify([id,'retry'])):''}
+    ${row?.state==='failed'?esc(row.error)+(j?.receipts?.some(r=>r.status==='unknown')?'':cmd('重试入队','resolve',JSON.stringify([id,'retry']))):''}
     ${msg?`<details><summary>原始内容</summary>${pretty({...msg.event.data,raw:undefined})}</details>`:''}
     <h3>匹配与投递</h3>${row?.revision?traceMarkup(d.trace):'<small>旧版未保存匹配快照</small>'}
     <h3>实际读取的规则</h3>${d.lookups.map(l=>`<details><summary>v${l.revision} · ${esc(l.value.type)} · ${friendly(l.at+'Z')}</summary>${pretty(l.value)}</details>`).join('')||'<small>无查询记录</small>'}

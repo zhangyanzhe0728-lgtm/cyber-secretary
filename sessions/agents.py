@@ -333,6 +333,27 @@ class AgentTasks:
         session.enqueue(Event(job_id, 'secretary', 'agent.message', stamp, stamp, data))
         return True
 
+    def check_resolution(self, task, session, job_id, *, retry):
+        """调用方持有事项管理锁。只处理原接管周期的阻塞轮次，否则核对最新一轮。"""
+        with session.db() as db:
+            job = db.execute("SELECT id,event FROM jobs WHERE status='uncertain' ORDER BY rowid LIMIT 1").fetchone()
+            job = job or db.execute("SELECT id,event FROM jobs ORDER BY rowid DESC LIMIT 1").fetchone()
+        if not job or job['id']!=job_id:
+            raise ValueError('已有更新的任务轮次，请核对最新结果')
+        if not retry:
+            return
+        context = self.job_context(task, job)
+        if context.get('taskCycle', 1)!=task['cycle']:
+            raise ValueError('原任务轮次已经过期，不能在新一轮接管中重试')
+        parent = self.secretary if task['caller_id']=='secretary' else self.sessions.get(task['caller_id'])
+        if not parent or parent.thread_id != task['caller_thread_id']:
+            raise ValueError('原调用会话已变化，不能续跑')
+        tool = self.task_tool(task)
+        origin = context.get('ownerReplyTo') or context.get('callerJobId')
+        if tool.get('subscriptionOnly') and not origin:
+            raise PermissionError('无法核对本轮的原始订阅，不能重试')
+        self.check_subscription(tool, task['caller_id'], origin=origin, task_id=task['id'])
+
     def continue_report(self, report_id, message):
         """本机页面针对一份已核实的最新回报补充指示。此入口不作为 Agent 工具暴露。"""
         message = self.text({'message': message}, 'message').strip()
@@ -637,16 +658,17 @@ class AgentTasks:
                 raise ValueError('请回答请求中的全部 questionId')
             session.respond(request_id, {'answers': {key: {'answers': [value]} for key, value in answers.items()}})
 
-    def cold(self, task, include_pending=False):
+    def cold(self, task, include_pending=False, *, brief=False):
         path = self.directory / task['id'] / 'secretary.sqlite3'
         if not path.exists():
             return None
         from contextlib import closing
         with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)) as db:
             db.row_factory = sqlite3.Row
-            meta = dict(db.execute('SELECT key,value FROM meta'))
+            meta = {} if brief else dict(db.execute('SELECT key,value FROM meta'))
             index = 'queue_version' if any(r[1]=='queue_version' for r in db.execute('PRAGMA table_info(jobs)')) else '0 AS queue_version'
-            rows = db.execute("SELECT id,status,answer,error,turn_id," + index + " FROM jobs ORDER BY status IN ('uncertain','running') DESC,rowid DESC LIMIT 1").fetchall()
+            columns = 'id,status,turn_id,' if brief else 'id,status,answer,error,turn_id,'
+            rows = db.execute("SELECT " + columns + index + " FROM jobs ORDER BY status IN ('uncertain','running') DESC,rowid DESC LIMIT 1").fetchall()
             if not include_pending and (not rows or db.execute("SELECT 1 FROM jobs WHERE status IN ('running','pending')").fetchone()):
                 return None
             jobs = [dict(r) for r in rows]
@@ -656,6 +678,36 @@ class AgentTasks:
                     job.update(status='uncertain', error='服务在处理时退出，请查看原会话确认结果')
             return dict(threadId=meta.get('threadId'), jobs=jobs, requests=[], error='',
                         configuration=dict(state='dormant'))
+
+    def attention(self):
+        """只读未结束事项的请求标识和阻塞轮次，不读取原文、工具模板或启动休眠会话。"""
+        chats = getattr(self.secretary, 'conversations', None)
+        with self.db() as db:
+            tasks = [dict(r) for r in db.execute("""
+                SELECT t.id,t.cycle,t.created_at,json_extract(t.settings,'$._provider') AS provider
+                FROM tasks t LEFT JOIN task_completions c ON c.task_id=t.id AND c.cycle=t.cycle
+                WHERE c.receipt IS NULL ORDER BY t.rowid DESC""")]
+        for task in tasks:
+            with self.lock:
+                session = self.sessions.get(task['id'])
+                if session and session.task_cycle != task['cycle']:
+                    continue
+            if session:
+                with session.lock, session.db() as db:
+                    requests = [dict(id=k, method=v['method']) for k,v in session.requests.items()]
+                    columns = 'SELECT id,status,turn_id,queue_version FROM jobs '
+                    row = db.execute(columns + "WHERE status='uncertain' ORDER BY rowid LIMIT 1").fetchone()
+                    row = row or db.execute(columns + 'ORDER BY rowid DESC LIMIT 1').fetchone()
+                    job = dict(row) if row else {}
+            else:
+                state = self.cold(task, True, brief=True)
+                requests = []
+                job = state['jobs'][0] if state and state['jobs'] else {}
+            if requests or job.get('status') in ('failed', 'uncertain'):
+                yield dict(taskId=task['id'], cycle=task['cycle'], updated=task['created_at'],
+                           provider=task['provider'] or (chats.primary_key if chats else None),
+                           requests=requests, status='waiting' if requests else job['status'],
+                           jobId=job.get('id'), turnId=job.get('turn_id'), queueVersion=job.get('queue_version'))
 
     def snapshot(self, task, read_only=False):
         with self.lock:
@@ -709,10 +761,13 @@ class AgentTasks:
                       templateDifferences=self.template_differences(task))
         return result
 
-    def list(self, *, open_only=False):
+    def list(self, *, open_only=False, provider=None):
         condition = ' WHERE c.receipt IS NULL' if open_only else ''
         with self.db() as db:
             tasks = [dict(row) for row in db.execute(task_lifecycle.TASKS+condition+' ORDER BY t.rowid DESC')]
+        if provider:
+            default = self.secretary.conversations.primary_key
+            tasks = [t for t in tasks if (json.loads(t['settings']).get('_provider') or default)==provider]
         return [self.snapshot(task, read_only=True) for task in tasks]
 
     def start(self):

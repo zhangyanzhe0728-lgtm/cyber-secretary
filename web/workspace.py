@@ -13,6 +13,7 @@ from events.impl.chat import CHAT_SOURCE, OWNER_MESSAGE, has_active_automations
 from events.routing import conflict
 from integrations.external import invoke
 from inbox import api as inbox_api
+from .attention import overview
 from sessions.dispatch import dispatch, mask
 from integrations.dingtalk_images import verified_download
 from configuration import ConfigurationConflict, validate_config, assess_sample, missing_tools
@@ -113,9 +114,8 @@ def activity(config, secretary, agents, closed_limit=100):
                     origin=info.get('callerJobId') or info.get('originEventId'), at=row['created_at'], receipts=[])
         # 回执与当前展示的秘书轮次同范围。历史事项不唤醒会话，也不反复加载旧配置与回答。
         if batch:
-            marks=','.join('?' for _ in batch)
             with journal.db() as db:
-                for ident,part,detail in db.execute(f'SELECT * FROM receipts WHERE id IN ({marks}) ORDER BY part',tuple(batch)):
+                for ident,part,detail,_ in journal.receipt_rows(db, batch):
                     info=json.loads(detail)
                     if info.get('error'):
                         info['error']=mask(info['error'])
@@ -151,13 +151,32 @@ def activity(config, secretary, agents, closed_limit=100):
     return dict(events=rows,jobs=jobs,tasks=tasks,moreClosed=more)
 
 
-def detail(journal, ident):
+def detail(journal, ident, secretary):
     with journal.db() as db:
-        item = db.execute('SELECT trace FROM inbox WHERE id=?',(ident,)).fetchone()
-        return dict(trace=json.loads(item[0]) if item else [],
+        item = db.execute("""SELECT trace,id,source,type,revision,state,received,error,origin,target
+                             FROM inbox WHERE id=?""",(ident,)).fetchone()
+        event = dict(item) if item else {}
+        receipts, version = journal.delivery_view(db, ident)
+        for info in receipts:
+            if info.get('error'):
+                info['error'] = mask(info['error'])
+        data = dict(trace=json.loads(event.pop('trace')) if event else [],
             lookups=[dict(at=r['at'],revision=r['revision'],value=json.loads(r['value']))
                      for r in db.execute('SELECT * FROM lookups WHERE id=?',(ident,))],
             calls=[dict(r) for r in db.execute('SELECT name,state,at,detail FROM attempts WHERE id=?',(ident,))])
+    if event:
+        target = event.pop('target') or 'secretary'
+        chats = getattr(secretary, 'conversations', None)
+        session = chats.sessions.get(target[5:]) if chats and target.startswith('chat/') else secretary
+        status = None
+        if session:
+            with session.db() as db:
+                status = db.execute('SELECT status FROM jobs WHERE id=?', (ident,)).fetchone()
+        data.update(event=event)
+        if status or receipts:
+            data['job'] = dict(type=event['type'], status=status[0] if status else None, receipts=receipts,
+                               receiptVersion=version)
+    return data
 
 
 def timer_sample(config, data):
@@ -397,9 +416,17 @@ def workspace(data, config, secretary, agents, messenger):
         return fn(agents,{k:v for k,v in data.items() if k!='op'})
     journal = config.journal
     if method == 'inbox':
+        if data.get('action') in ('list', 'counts'):
+            return overview(config, secretary, agents, data['action']=='counts')
         return inbox_api.handle(config, secretary, data)
-    if chats and method in ('setupDecision', 'setupConnection'):
-        secretary = chats.for_thread(data.get('threadId'))
+    if method in ('setupDecision', 'setupConnection'):
+        data = dict(data)
+        selection = data.pop('assistantSelection', None)
+        if chats:
+            with chats.lock:
+                secretary = chats.for_thread(data.get('threadId'))
+                if chats.current(selection if selection is not None else chats.selection) is not secretary:
+                    raise ConfigurationConflict('请回到原助手核对配置')
     if chats and method in ('continueReport', 'retryDelivery'):
         agents = agents.for_secretary(chats.for_job(data['id']))
     if method == 'setupDecision':
@@ -460,7 +487,12 @@ def workspace(data, config, secretary, agents, messenger):
     if method == 'activity':
         return activity(config,secretary,agents,data.get('closedLimit',100))
     if method == 'trace':
-        return dict(detail(journal,data['id']), letters=config.mailbox.links(data['id']))
+        return dict(detail(journal,data['id'],secretary), letters=config.mailbox.links(data['id']))
+    if method == 'acknowledgeDelivery':
+        if set(data) != {'op','id','version'} or not isinstance(data['id'], str):
+            raise ValueError('需要核对原事件及当前交付记录')
+        journal.acknowledge_delivery(data['id'], data['version'])
+        return {'ok': True}
     if method in ('image','sample'):
         session = chats.for_job(data['id']) if chats else secretary
         with session.db() as db:
@@ -482,6 +514,8 @@ def workspace(data, config, secretary, agents, messenger):
                     messageId=data['messageId'],mediaId=data['mediaId'])
         return verified_download(config,event,args)
     if method == 'resolve':
+        if data.get('action') == 'retry':
+            journal.check_delivery(data['id'])
         with journal.db() as db:
             report = db.execute("SELECT 1 FROM inbox WHERE type='agent.report' AND id=?",(data['id'],)).fetchone()
         if report:

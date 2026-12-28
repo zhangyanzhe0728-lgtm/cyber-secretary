@@ -1,5 +1,6 @@
 """共享 Codex 会话：持久化待办，串行提交事件，通过 app-server 继续上下文。"""
 
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
@@ -432,7 +433,7 @@ class CodexSession(CodexConnection, WorkspaceSession):
             'serverName': 'secretary_events', 'detail': 'toolsAndAuthOnly'})
         return {'state': 'connected', 'servers': result['data']}
 
-    def respond(self, request_id, response):
+    def respond(self, request_id, response, *, guard=None):
         with self.lock:
             request = self.requests.get(str(request_id))
             if not request:
@@ -472,8 +473,14 @@ class CodexSession(CodexConnection, WorkspaceSession):
                     raise ValueError('请回答当前请求的全部问题')
             else:
                 raise ValueError('当前请求需要在原会话核对')
-            self.send({'id': request['id'], 'result': response})
-            self.requests.pop(str(request_id), None)
+            # 先锁定本次决定。原生客户端收到答复后可立即回调工作台，传输期间不持配置锁。
+            with guard or nullcontext():
+                self.requests.pop(str(request_id))
+            try:
+                self.send({'id': request['id'], 'result': response})
+            except Exception:
+                self.requests[str(request_id)] = request
+                raise
 
     def interrupt(self, ident, expected_turn=None):
         with self.db() as db:
@@ -487,7 +494,7 @@ class CodexSession(CodexConnection, WorkspaceSession):
         self.rpc('turn/interrupt', dict(threadId=self.thread_id, turnId=job[0]))
         return 'interrupting'
 
-    def resolve_job(self, event_id, action, *, expected=None):
+    def resolve_job(self, event_id, action, *, expected=None, guard=None):
         with self.db() as db:
             job = db.execute('SELECT * FROM jobs WHERE id=?', (event_id,)).fetchone()
         if not job or job['status'] not in ('failed', 'uncertain'):
@@ -506,7 +513,7 @@ class CodexSession(CodexConnection, WorkspaceSession):
         else:
             raise ValueError('已提交但结果未知的事件不能直接重发，请先核对原会话')
         # 等原生查询时不能持有读线程要用的锁。写入时再次验证归档边界与原状态。
-        with self.lock, self.db() as db:
+        with (guard or nullcontext()), self.lock, self.db() as db:
             if self.rebuild_state['state'] in ('pending','running'):
                 raise ValueError('会话正在重建，请刷新核对')
             start = int(self.meta('historyStart') or 0)

@@ -1,11 +1,11 @@
 'use strict';
 let agentRequestsSignature='';
-let secretarySettingsLoaded=false, secretaryRequestSignature='', secretaryLoading=false;
+let secretarySettingsLoaded=false, secretaryLoading=false;
 let secretaryHistoryLoaded=false, secretaryHasOlder=false;
 const refreshQueued=[];
 let secretaryScrollToLatest=true;
 let secretaryThreadId=null,secretaryRebuildState='idle',secretaryRebuildTarget=null;
-const secretaryMessages=new Map(),requestPanels=new Map();
+const secretaryMessages=new Map(),questionAnswers=new Map();
 const secretaryStatusNames={pending:'待处理',running:'处理中',completed:'已完成',failed:'失败',uncertain:'结果待确认',skipped:'已跳过',stopped:'已停止'};
 let secretaryToolDefinitions=null;
 function conversationSteps(steps=[]){
@@ -69,11 +69,11 @@ function conversationRecord(job,stage){
   const quote=direct&&!here&&job.status==='completed'&&answerText(job)?
     '<button class="quiet quote-reply" data-quote="'+esc(job.sequence)+'">引用这条回复</button>':'';
   const redraft=direct&&job.status==='failed'?'<button data-owner-draft="'+esc(job.sequence)+'">填回输入框</button>':'';
-  const needsReview=['failed','uncertain'].includes(job.status);
+  const needsReview=['failed','uncertain'].includes(job.status)&&!job.superseded;
   const resolve=(action,title)=>'<button data-secretary-job="'+esc(job.id)+'" data-job-action="'+action+
     '" data-job-turn="'+esc(job.turn_id||'')+'" data-job-status="'+esc(job.status)+
     '" data-job-version="'+esc(job.queue_version||0)+'">'+title+'</button>';
-  const retry=job.status!=='failed'?'':nativeProvider(job.provider)?resolve('retry','重试'):
+  const retry=job.status!=='failed'?'':job.unknownReceipt?cmd('核对交付回执','trace',job.id):nativeProvider(job.provider)?resolve('retry','重试'):
     firstUse.ready(connections.current())?resolve('retry','仅重试本次'):'<span class="muted">连接后可重试本次</span>';
   const actions=!needsReview?'':!here?
     '<button class="quiet" data-review-assistant="'+esc(job.provider)+'">切回 '+esc(job.assistantName)+' 处理</button>':
@@ -160,18 +160,18 @@ function renderConversation(prepend=false){
   }
 }
 // 各助手使用各自的原生会话与本机游标。仅浏览器合并展示记录。
-const moreHistory=new Map(),inactiveHistory=new Map();
+const moreHistory=new Map(),inactiveHistory=new Map(),historyStart=new Map();
 const recordFor=key=>secretaryMessages.get(key)||secretaryMessages.get(Number(key));
 const compareRecord=(a,b)=>a.created_at.localeCompare(b.created_at)||a.localSequence-b.localSequence||
   String(a.provider).localeCompare(String(b.provider));
-async function loadConversation(older=false){
+async function loadConversation(older=false,focus=null){
   const selection=conversation.selection,loaded=secretaryHistoryLoaded;
   const sources=conversation.providers.length?conversation.providers:[conversation];
   const pages=await Promise.all(sources.map(async provider=>{
     const id=provider.id||provider.provider;
     // 只复用本页已成功合并的停用档案。缺少标记、首次读取和向前翻页仍取历史。
     const revision=provider.modelApi&&provider.phase==='keyRequired'?provider.historyRevision:null;
-    if(!older&&loaded&&revision&&inactiveHistory.get(id)===revision)return;
+    if(!older&&!focus&&loaded&&revision&&inactiveHistory.get(id)===revision)return;
     const items=[...secretaryMessages.values()].filter(item=>item.provider===id).sort((a,b)=>a.localSequence-b.localSequence);
     // 分页已明确指向某个助手，切换期间也能读取它的原有历史。提交仍严格校验选择标识。
     const params=new URLSearchParams(provider.id?{provider:id}:{selection});
@@ -183,9 +183,16 @@ async function loadConversation(older=false){
         batch.push({...item,localSequence,sequence,provider:id,assistantName:provider.modelApi?modelApi.label(provider):provider.name,textOnly:provider.textOnly});
       }
     }
+    if(focus?.provider===id){
+      params.set('watch',focus.sequence);
+      const page=await api('secretary/history?'+params);
+      collect(page);
+      return {id,batch,revision,hasMore:moreHistory.get(id)};
+    }
+    if(focus)return;
     if(older){
       if(!moreHistory.get(id)||!items.length)return;
-      params.set('before',items[0].localSequence);
+      params.set('before',historyStart.get(id)??items[0].localSequence);
     }else if(loaded&&items.length){
       // 尾部增量和未决行分开取，后台某条老消息失败也不会每两秒重读之后全部正文。
       const watch=items.slice(0,-1).filter(item=>['pending','running','failed','uncertain'].includes(item.status)||
@@ -207,10 +214,11 @@ async function loadConversation(older=false){
     return {id,batch,revision,hasMore:params.has('after')?moreHistory.get(id):page.hasMore};
   }));
   if(selection!==conversation.selection)return;
-  if(!loaded){moreHistory.clear();inactiveHistory.clear()}
+  if(!loaded){moreHistory.clear();inactiveHistory.clear();historyStart.clear()}
   for(const page of pages){
     if(!page)continue;
     moreHistory.set(page.id,page.hasMore);
+    if(!focus&&page.batch.length&&(older||!historyStart.has(page.id)))historyStart.set(page.id,page.batch[0].localSequence);
     for(const item of page.batch)secretaryMessages.set(item.sequence,item);
     if(!older){
       if(page.revision)inactiveHistory.set(page.id,page.revision);
@@ -466,21 +474,17 @@ async function refreshSecretary(showLoading=false){
     $('#secretary-counts').textContent='待处理 '+(state.counts.pending||0)+' · 已完成 '+(state.counts.completed||0);
     await loadConversation();
     updateComposer();
-    const signature=JSON.stringify([conversation.provider,state.threadId,state.turnId,state.requests]);
-    // 审批与接收消息的助手绑定，切换后按原会话重新获取。
-    if(!conversation.textOnly&&signature!==secretaryRequestSignature){
-      secretaryRequestSignature=signature;
-      const panel=$('#secretary-requests'),previous=requestPanels.get(conversation.provider);
-      panel.replaceChildren();
-      // 同一助手的同一请求才恢复已有表单。切出前已清空敏感输入。
-      if(previous?.signature===signature)panel.append(...previous.nodes);
-      else for(const request of state.requests)renderSecretaryRequest(request);
-      if(state.requests.length)requestPanels.set(conversation.provider,{signature,nodes:[...panel.children]});
-      else requestPanels.delete(conversation.provider);
+    if(state.conversation?.selection!==conversation.selection)return;
+    const panel=$('#secretary-requests');
+    panel.hidden=conversation.textOnly;
+    if(!conversation.textOnly){
+      const scope=[conversation.provider,state.threadId,state.turnId];
+      renderRequests(panel,scope,state.requests);
+      questionAnswers.get(conversation.provider)?.main.clear();
     }
-    $('#secretary-requests').hidden=conversation.textOnly;
     await refreshAgentRequests();
     await updateActivity();
+    refreshAttention();
   }catch(error){
     if(initial)$('#secretary-state').textContent='加载失败';
     showError('#secretary-status-error',error);
@@ -494,6 +498,7 @@ async function refreshSecretary(showLoading=false){
   }
 }
 function renderOperation(box,request,task=null){
+  const selection=conversation.selection;
   const p=request.params,meta=p?._meta,tool=meta?.tool_name;
   const isTool=(request.method==='workspace/toolApproval'&&tool)||request.method==='mcpServer/elicitation/request'&&p.mode==='form'&&
     p.serverName==='secretary_events'&&meta?.codex_approval_kind==='mcp_tool_call'&&tool&&
@@ -511,74 +516,127 @@ function renderOperation(box,request,task=null){
       return;
     }
   }
+  if(request.revoked)box.insertAdjacentHTML('beforeend','<p class="notice warn">授权已变更，请拒绝本次操作并重新核对。</p>');
   for(const [text,decision] of [['允许本次','accept'],['拒绝','decline']]){
+    if(request.revoked&&decision==='accept')continue;
     const button=document.createElement('button');button.type='button';button.textContent=text;
     button.onclick=()=>action(async()=>{
+      if(selection!==conversation.selection||!box.isConnected)throw Error('请求已变化，请重新核对。');
       const response=isTool?{threadId:p.threadId,turnId:p.turnId,tool,decision}:
         request.method==='item/permissions/requestApproval'?{permissions:decision==='accept'?p.permissions:{},scope:'turn'}:{decision};
       const buttons=box.querySelectorAll('button');
       buttons.forEach(b=>b.disabled=true);
       try{
         if(task){
-          await api('agent-tasks/respond',{taskId:task.taskId,requestId:String(request.id),...(isTool?{response}:{decision})});
+          await api('agent-tasks/respond',{taskId:task.taskId,cycle:task.cycle,selection:conversation.selection,requestId:String(request.id),...(isTool?{response}:{decision})});
           await refreshAgentRequests(true);
         }else{
           await api('secretary/respond',{id:request.id,response,selection:conversation.selection});
           await refreshSecretary();
         }
+        toast(decision==='accept'?'已允许本次操作，实际结果请看执行记录。':'已拒绝本次操作。');
+        refreshAttention(true);
       }finally{buttons.forEach(b=>b.disabled=false)}
     });
     box.append(button);
   }
 }
-function renderSecretaryRequest(request){
-  const box=document.createElement('div');box.className='secretary-request';
-  if(request.method==='item/tool/requestUserInput'){
-    box.innerHTML=requestDetails(request);
-    box.append(userQuestionForm(request,async values=>{
-      const answers=Object.fromEntries(Object.entries(values).map(([key,value])=>[key,{answers:[value]}]));
-      await api('secretary/respond',{id:request.id,response:{answers},selection:conversation.selection});await refreshSecretary();
-    }));
-  }else renderOperation(box,request);
-  $('#secretary-requests').append(box);
+// 切换助手只在本页内存保留普通问题的回答，不缓存审批表单或敏感字段。
+function stashQuestionAnswers(){
+  // 某一面板尚未加载成功时，保留它上次切出的答案，等对应请求成功刷新后再清理。
+  const saved=questionAnswers.get(conversation.provider)||{main:new Map(),tasks:new Map()};
+  for(const [panel,answers] of [[$('#secretary-requests'),saved.main],[$('#agent-confirmations'),saved.tasks]]){
+    for(const input of panel.querySelectorAll('[data-secret]'))input.value='';
+    for(const row of panel.querySelectorAll('.secretary-request')){
+      const values=[...row.querySelectorAll('textarea:not([data-secret])')].map(input=>input.value);
+      if(row.requestKey&&values.some(Boolean))answers.set(row.requestKey,values);
+    }
+    panel.replaceChildren();panel.hidden=true;
+  }
+  if(saved.main.size||saved.tasks.size)questionAnswers.set(conversation.provider,saved);
+  agentRequestsSignature='';
+}
+
+function renderRequests(panel,scope,requests,task=null){
+  const saved=questionAnswers.get(conversation.provider);
+  const drafts=task?saved?.tasks:saved?.main;
+  const old=new Map([...panel.children].filter(row=>row.requestKey).map(row=>[row.requestKey,row]));
+  const selected=conversation.selection;
+  for(const request of requests){
+    // 身份含助手、会话、接管周期、轮次和原始请求。另一问题或授权状态变化不替换此输入框。
+    const key=JSON.stringify([scope,request]);
+    if(old.delete(key))continue;
+    const row=document.createElement('div');row.className='secretary-request';
+    row.dataset.request=request.id;row.requestKey=key;
+    if(request.method==='item/tool/requestUserInput'){
+      if(!task)row.innerHTML=requestDetails(request);
+      row.append(userQuestionForm(request,async values=>{
+        if(selected!==conversation.selection||!row.isConnected)throw Error('请求已变化，请重新核对。');
+        if(task){
+          await api('agent-tasks/respond',{taskId:task.taskId,cycle:task.cycle,selection:selected,
+            requestId:String(request.id),answers:values});
+          await refreshAgentRequests(true);
+        }else{
+          const answers=Object.fromEntries(Object.entries(values).map(([k,value])=>[k,{answers:[value]}]));
+          await api('secretary/respond',{id:request.id,response:{answers},selection:selected});await refreshSecretary();
+        }
+      }));
+      const values=drafts?.get(key);
+      if(values)row.querySelectorAll('textarea:not([data-secret])').forEach((input,i)=>{
+        input.value=values[i]||'';input.dispatchEvent(new Event('input'));
+      });
+    }else renderOperation(row,request,task);
+    panel.append(row);
+  }
+  for(const stale of old.values())stale.remove();
 }
 async function refreshAgentRequests(force=false){
-  const tasks=(await api('agent-tasks?open=1')).filter(task=>task.requests.length||['failed','uncertain'].includes(task.status));
+  const selected=conversation.selection;
+  const data=await api('agent-tasks?open=1&selection='+encodeURIComponent(selected));
+  if(data.stale||selected!==conversation.selection)return;
+  const tasks=data.filter(task=>(!task.provider||task.provider===conversation.provider)&&
+      (task.requests.length||['failed','uncertain'].includes(task.status)));
   const signature=JSON.stringify(tasks);
-  if(!force&&$('#agent-confirmations').contains(document.activeElement))return;
-  if(signature===agentRequestsSignature)return;
+  if(!force&&signature===agentRequestsSignature)return;
   agentRequestsSignature=signature;
-  const panel=$('#agent-confirmations');panel.replaceChildren();
+  const panel=$('#agent-confirmations');
+  // 保留仍有效的独立表单。另一事项结束或新增时不要移动焦点或清空未提交的回答。
+  const previous=new Map([...panel.children].map(box=>[box.dataset.task,box]));
   panel.hidden=!tasks.length;
-  if(!tasks.length)return;
   for(const task of tasks){
-    const box=document.createElement('article');box.className='agent-task';
-    box.innerHTML='<div class="card-head"><strong>'+esc(task.title)+'</strong><span class="badge">'+esc(({waiting:'等待确认',pending:'等待执行',running:'执行中',completed:'本轮完成',failed:'失败',uncertain:'结果待确认',skipped:'已跳过',stopped:'已停止'})[task.status]||task.status)+'</span></div><div class="card-id">'+esc(task.taskId)+'</div>'+(task.threadId&&nativeProvider(task.provider)?'<a href="codex://threads/'+encodeURIComponent(task.threadId)+'">在 Codex 中打开</a>':'')+(task.error?'<p class="form-error">'+esc(task.error)+'</p>':'')+'<details><summary>会话输出</summary><pre>'+esc(task.result||'暂无输出')+'</pre></details>';
+    const prior=previous.get(task.taskId);
+    const identity=JSON.stringify([selected,task]);
+    if(prior?.taskSignature===identity){previous.delete(task.taskId);continue}
+    const box=prior||document.createElement('article');
+    previous.delete(task.taskId);
+    box.className='agent-task';box.taskSignature=identity;
+    Object.assign(box.dataset,{task:task.taskId,cycle:task.cycle,job:task.jobId,status:task.status,
+      attempt:JSON.stringify([task.turnId,task.queueVersion])});
+    const heading=document.createElement('div');
+    heading.innerHTML='<div class="card-head"><strong>'+esc(task.title)+'</strong><span class="badge">'+esc(({waiting:'等待确认',pending:'等待执行',running:'执行中',completed:'本轮完成',failed:'失败',uncertain:'结果待确认',skipped:'已跳过',stopped:'已停止'})[task.status]||task.status)+'</span></div><div class="card-id">'+esc(task.taskId)+'</div>'+(task.threadId&&nativeProvider(task.provider)?'<a href="codex://threads/'+encodeURIComponent(task.threadId)+'">在 Codex 中打开</a>':'')+(task.error?'<p class="form-error">'+esc(task.error)+'</p>':'')+'<details><summary>会话输出</summary><pre>'+esc(task.result||'暂无输出')+'</pre></details>';
     const detailsButton=document.createElement('button');detailsButton.type='button';detailsButton.className='quiet';detailsButton.dataset.runtime='';detailsButton.dataset.taskId=task.taskId;detailsButton.textContent='查看运行配置';
     const runtimeStatus=document.createElement('p');runtimeStatus.className='muted';runtimeStatus.textContent=configurationLabel(task.configuration);
-    box.append(runtimeStatus,detailsButton);
-    for(const request of task.requests){
-      const question=document.createElement('div');question.className='secretary-request';
-      const isQuestion=request.method==='item/tool/requestUserInput';
-      if(isQuestion){
-        question.append(userQuestionForm(request,async answers=>{
-          await api('agent-tasks/respond',{taskId:task.taskId,requestId:String(request.id),answers});
-          await refreshAgentRequests(true);
-        }));
-      }else renderOperation(question,request,task);
-      box.append(question);
-    }
+    heading.append(runtimeStatus,detailsButton);
+    if(prior)box.firstElementChild.replaceWith(heading);else box.prepend(heading);
+    box.querySelector(':scope > .card-actions')?.remove();
+    const scope=[conversation.provider,task.taskId,task.cycle,task.threadId,task.jobId,task.turnId,task.queueVersion];
+    renderRequests(box,scope,task.requests,task);
     if(['failed','uncertain'].includes(task.status)){
       const actions=document.createElement('div');actions.className='card-actions';
       for(const [label,actionName] of task.status==='failed'?[['重试','retry'],['跳过','skip']]:[['已核对原会话，跳过本轮','skip']]){
         const button=document.createElement('button');button.textContent=label;button.type='button';
         button.onclick=()=>action(async()=>{await api('agent-tasks/resolve',{taskId:task.taskId,jobId:task.jobId,action:actionName,
-          status:task.status,turnId:task.turnId,queueVersion:task.queueVersion});await refreshAgentRequests(true);});actions.append(button);
+          status:task.status,turnId:task.turnId,queueVersion:task.queueVersion,cycle:task.cycle,selection:selected});
+          await refreshAgentRequests(true);refreshAttention(true);});actions.append(button);
       }
       box.append(actions);
     }
-    panel.append(box);
+    if(!prior)panel.append(box);
   }
+  for(const stale of previous.values())stale.remove();
+  const saved=questionAnswers.get(conversation.provider);
+  if(saved?.main.size)saved.tasks.clear();
+  else questionAnswers.delete(conversation.provider);
 }
 secretaryEditor = new SessionSettingsForm($('#secretary-session-settings'),'secretary');
 $('#secretary-rebuild').onclick=()=>{

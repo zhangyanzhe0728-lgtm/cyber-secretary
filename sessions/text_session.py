@@ -1,4 +1,5 @@
 """按轮调用助手的持久队列。纯对话模式由运行层代查规则。"""
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
@@ -105,12 +106,12 @@ class LocalSession(SessionLog):
                 return 'interrupting'
         raise ValueError('消息已结束，请刷新查看')
 
-    def resolve_job(self, ident, action, turn, status):
+    def resolve_job(self, ident, action, turn, status, *, guard=None):
         if status not in ('failed', 'uncertain') or action not in ('retry', 'skip'):
             raise ValueError('请核对处理方式')
         if action == 'retry' and status != 'failed':
             raise ValueError('结果未知，不能重试')
-        with self.lock, self.db() as db:
+        with (guard or nullcontext()), self.lock, self.db() as db:
             changed = db.execute("""UPDATE jobs SET status=?,error='',queue_version=queue_version+?
                                     WHERE id=? AND turn_id=? AND status=?""",
                                  ('pending' if action == 'retry' else 'skipped', int(action=='retry'), ident, turn, status))

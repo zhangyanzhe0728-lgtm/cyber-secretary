@@ -42,6 +42,7 @@ module.exports=async({url,page,snap,get})=>{
   await snap('cb-delivered');
   await card.getByText('查看站内信').click();
   await page.waitForSelector('#mail-detail:has-text("请整理本周工作并写周报")');
+  await require('./open_settings.cjs')(page);
   await page.click('[data-view=secretary]');
   await page.waitForSelector('#automation-choices input[value=codebuddy]:checked');
   assert.ok(!await page.isVisible('#secretary-form [name=model]'));

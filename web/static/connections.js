@@ -219,9 +219,7 @@ const connections=(()=>{
         externalDraft=!!ownerText.value&&!own?.text&&expected!==next.selection;
       }else if(pendingOwner)pendingOwner.payload.selection=next.selection;
       setupReview=null;setupCard.remove();delete setupCard.dataset.signature;
-      const requests=$('#secretary-requests');
-      requests.hidden=true;
-      for(const input of requests.querySelectorAll('[data-secret]'))input.value='';
+      stashQuestionAnswers();
       secretaryThreadId=null;ownerTurn=null;ownerBacklog=0;
       showError('#owner-error',externalDraft?Error('当前助手已变化，请核对草稿接收方。'):null);
       $('#chat-scope').hidden=true;$('#chat-capabilities').setAttribute('aria-expanded','false');
@@ -233,6 +231,7 @@ const connections=(()=>{
       $('#secretary-jobs').replaceChildren();secretaryScrollToLatest=true;
     }
     conversation=next;loaded=true;
+    if(changed)document.dispatchEvent(new Event('assistant-changed'));
     if(changed||!picked)picked=next.provider;
     $('#chat-info .runtime-status')?.toggleAttribute('hidden',next.textOnly);
     savedRuns=runs;paintRuns();

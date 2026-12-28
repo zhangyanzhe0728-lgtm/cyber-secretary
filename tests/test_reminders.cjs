@@ -152,6 +152,7 @@ module.exports=async({url,page,snap,get,errors,buddy,scratch,modelPort})=>{
     const originalSub=saved.subscriptions.find(s=>s.match.sourceId===original.id);
     assert.equal(originalSub.noticePerEvent,true);
     assert.equal(Object.hasOwn(originalSub,'grants'),false);
+    await require('./open_settings.cjs')(page);
     await page.click('nav [data-view=subscriptions]');
     await page.click('#subscription-list [data-op=editSub][data-key="'+originalSub.id+'"]');
     const other=saved.sources.find(s=>s.kind!=='owner-chat'&&s.id!==original.id);
@@ -236,6 +237,7 @@ module.exports=async({url,page,snap,get,errors,buddy,scratch,modelPort})=>{
     const waitForJob=status=>page.waitForFunction(([id,expected])=>[...secretaryMessages.values()].some(
       row=>row.event.sourceId===id&&row.status===expected),[scheduled.match.sourceId,status]);
     await waitForJob('running');
+    await require('./open_settings.cjs')(page);
     await page.click('nav [data-view=subscriptions]');
     await page.click('#subscription-list [data-op=testSub][data-key="'+scheduled.id+'"]');
     await enable();
@@ -259,9 +261,11 @@ module.exports=async({url,page,snap,get,errors,buddy,scratch,modelPort})=>{
     await click('setupApply');
     await card.getByText(/已暂停订阅的工具授权不再生效/).waitFor();
     assert.equal((await byId(scheduled.id)).enabled,false);
+    await require('./open_settings.cjs')(page);
     await page.click('nav [data-view=subscriptions]');
     await page.waitForSelector('#subscription-list [data-timer-id]:has-text("已结束")');
     assert.match(await page.innerText('#subscription-list'),/16:30/);
+    await require('./open_settings.cjs')(page);
     await page.click('nav [data-view=sources]');
     await page.click('#add-source');
     await page.click('[data-op=kind][data-key=timer]');
@@ -289,11 +293,13 @@ module.exports=async({url,page,snap,get,errors,buddy,scratch,modelPort})=>{
     // 尚未启用任何订阅的来源没有运行时 nextTick。按原来源所在时区试配。
     const changeSourceTime=async time=>{
       await page.click('#wizard [data-op=keep]');
+      await require('./open_settings.cjs')(page);
       await page.click('nav [data-view=sources]');
       await openEdit();
       await form.locator('[name=time]').fill(time);
       await form.locator('.primary').click();
       await page.waitForSelector('#panel:not([open])',{state:'attached'});
+      await require('./open_settings.cjs')(page);
       await page.click('nav [data-view=subscriptions]');
       await page.click('#sub-filter [data-op=draft]');
       await page.waitForSelector('#sample');
@@ -350,6 +356,7 @@ module.exports=async({url,page,snap,get,errors,buddy,scratch,modelPort})=>{
     await checkSample(slot);
     await enable();
     assert.deepEqual(await byId(id),emptyLists);
+    await require('./open_settings.cjs')(page);
     await page.click('nav [data-view=sources]');
     await openEdit();await form.locator('[data-frequency]').selectOption('weekly');
     await form.locator('.primary').click();

@@ -14,6 +14,7 @@ async function start(){
   const python=process.env.PYTHON||'python';
   const groups=process.argv.includes('--group-watch'),guidance=process.argv.includes('--guidance');
   const buddy=process.argv.includes('--codebuddy');
+  const attention=process.argv.includes('--attention');
   const direct=process.argv.includes('--model-api');
   const reminders=process.argv.includes('--reminders');
   const workflows=process.argv.includes('--workflows');
@@ -25,10 +26,11 @@ async function start(){
   const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
     {cwd:root,stdio:['pipe','pipe','inherit'],windowsHide:true,env:{...process.env,
       SECRETARY_UI_CONTROL:'stdin',
-      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:direct?'empty':buddy?'codebuddy':reminders||workflows?'both':first,
+      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:direct?'empty':buddy?'codebuddy':reminders||workflows||attention?'both':first,
+      SECRETARY_UI_ATTENTION:attention?'1':'0',
       SECRETARY_UI_REMINDERS:reminders?'1':'0',
       SECRETARY_UI_WORKFLOWS:workflows?'1':'0',
-      SECRETARY_UI_TOOL_TASKS:buddy||direct?'1':'0',SECRETARY_UI_MODEL:direct?'1':'0',
+      SECRETARY_UI_TOOL_TASKS:buddy||direct||attention?'1':'0',SECRETARY_UI_MODEL:direct?'1':'0',
       SECRETARY_UI_GROUP_WATCH:groups||guidance?'1':'0',SECRETARY_UI_GUIDANCE:guidance?'1':'0'}});
   let browser;
   try{
@@ -58,6 +60,10 @@ async function start(){
       if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false,animations:'disabled'});
     };
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    if(attention){
+      await require('./test_attention.cjs')({url,page,snap,get,errors,scratch});
+      return;
+    }
     if(workflows){
       await require('./test_workflows.cjs')({url,page,snap,get,errors,buddy,scratch,modelPort});
       return;
@@ -204,6 +210,7 @@ async function start(){
         await page.click('#conversation-choices [data-assistant=codebuddy]');
         await page.click('#conversation-select');
         await page.waitForFunction(()=>conversation.provider==='codebuddy'&&!connections.busy()&&firstUse.mode()==='ready');
+        await require('./open_settings.cjs')(page);
         await page.click('nav [data-view=secretary]');
         await page.waitForSelector('#automation-choices input[value=codebuddy]:checked');
         await page.check('#automation-choices input[value=codex]');
@@ -329,6 +336,7 @@ async function start(){
     await snap('mobile');
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
     await page.setViewportSize({width:1366,height:900});
+    await require('./open_settings.cjs')(page);
     for(const view of ['subscriptions','event-types','tools','secretary','records','inbox','secretary-chat']){
       await page.click('nav [data-view="'+view+'"]');
       await page.waitForSelector('#view-'+view+':not([hidden])');
@@ -575,6 +583,7 @@ async function start(){
     await page.click('[data-op=setupConnect]');
     await page.waitForSelector('#adapter-form input[name=tokenEnv]');
     await page.click('#panel [data-close=panel]');
+    await require('./open_settings.cjs')(page);
     await page.click('nav [data-view=sources]');
     await page.click('#add-source');
     await page.click('[data-op=kind][data-key=manual]');

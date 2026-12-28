@@ -83,12 +83,19 @@ def validate(doc, sub):
                 or source.get('purpose') != purpose or not source.get('confirmLabel')):
             raise ValueError('查不到可核对的原订阅或确认选项')
     elif kind == 'event':
-        if (set(binding) != {'kind','purpose','confirmLabel'} or
+        if (set(binding) - {'kind','purpose','confirmLabel','feedback'} or
                 match['type'] in ('owner.message', RESPONDED, 'agent.report') or
                 field(binding.get('confirmLabel'), 30) != binding['confirmLabel']):
             raise ValueError('请为按事件创建的站内事项指定本人确认选项')
+        feedback = binding.get('feedback', [])
+        if (not isinstance(feedback, list) or len(feedback) > 3 or
+                any(field(text, 20) != text or not text.isprintable() for text in feedback) or
+                len(set(feedback)) != len(feedback) or binding['confirmLabel'] in feedback):
+            raise ValueError('请提供最多三条简短、不重复且区别于确认选项的反馈建议')
     elif kind == 'gitlab':
-        if (set(binding) - {'kind','purpose','sourceId','scope','startStates','finishStates','includeLogs','refType'}
+        if (set(binding) - {'kind','purpose','sourceId','scope','startStates','finishStates','includeLogs','refType','waitingFor'}
+                or 'waitingFor' in binding and (field(binding['waitingFor'], 24) != binding['waitingFor']
+                                                 or not binding['waitingFor'].isprintable())
                 or type(binding.get('includeLogs', False)) is not bool
                 or any(k in binding and not _allowed_states(binding[k]) for k in ('startStates','finishStates'))):
             raise ValueError('请核对项目读取和允许的状态')

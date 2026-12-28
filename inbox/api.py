@@ -1,5 +1,6 @@
 """本机工作台读写信件。只接受主人页面的操作，不对工具桥开放。"""
-from .storage import field, letter, one
+from .storage import digest, field, letter, one
+from .listing import classify
 
 
 TERMINAL = {'completed','failed','stopped','interrupted'}
@@ -17,11 +18,9 @@ def handle(config, secretary, args):
     def status(ident):
         session = chats.for_job(ident) if chats else secretary
         with session.db() as db:
-            return db.execute('SELECT status FROM jobs WHERE id=?', (ident,)).fetchone()
+            return db.execute('SELECT status,turn_id,queue_version FROM jobs WHERE id=?', (ident,)).fetchone()
 
     op = args.get('action')
-    if op in ('list', 'counts'):
-        return box.listing(op=='counts')
     if op in ('notifications', 'testNotification'):
         if not box.notifications:
             if op == 'notifications' and 'enabled' not in args:
@@ -38,11 +37,18 @@ def handle(config, secretary, args):
                     trace = journal.execute('SELECT state FROM inbox WHERE id=?', (entry['eventId'],)).fetchone()
                     if trace:
                         entry['delivery'] = trace[0]
+                    entry['unknownReceipt'] = config.journal.uncertain_receipt(journal, entry['eventId'])
                     job = status(entry['eventId'])
                     if job:
                         entry['processing'] = job[0]
+                        entry['attempt'] = digest([entry['eventId'], *job])
                         entry['canRetry'] = (entry is result['replies'][-1] and result['state'] == 'submitted'
-                                             and entry['delivery'] == 'queued' and _retryable(job[0], result['kind']))
+                                             and not entry['unknownReceipt'] and entry['delivery'] == 'queued'
+                                             and _retryable(job[0], result['kind']))
+        current = result['replies'][-1] if result['replies'] else {}
+        result['section'], result['reason'] = classify(result, current.get('delivery'), current.get('processing'))
+        if result['state']=='submitted' and current.get('unknownReceipt'):
+            result.update(section='mine', reason='receipt')
         return result
     if op=='attachment':
         with box.db() as db:
@@ -52,10 +58,13 @@ def handle(config, secretary, args):
     if op=='respond':
         return box.submit(args['response'], secretary.enqueue)
     if op=='redeliver':
+        field(args.get('eventId'))
         with box.db() as db:
             kind = letter(db, args.get('id'))['kind']
         def unhandled(ident):
             row = status(ident)
+            if args.get('attempt') != (digest([ident, *row]) if row else None):
+                raise ValueError('原助手已经更新处理结果，请刷新原信后再核对')
             return row and _retryable(row[0], kind)
         return box.redeliver(args, secretary.enqueue, unhandled=unhandled)
     raise ValueError('未知站内信操作')

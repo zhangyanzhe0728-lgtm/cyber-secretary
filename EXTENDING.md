@@ -49,6 +49,8 @@
 2. 需要写回时，用 `ext_local_update_case` 传本次取得的 `receipt`、`title`、`body` 和 `state`。状态有 `working`（待补充）、`attention`（待跟进或确认）、`done`（办结）。凭据限原事件、原订阅与核对时的配置版本，重新查询会替换旧凭据，最长一小时。工具成功时要核对 `messageId`、`version` 和 `status`。
 3. `event` 用事件标识建信，`response` 只能跟进同一原订阅、用途和当前原信的本人回执。只有点当前版本的 `confirmLabel` 才能定稿，保留被确认的正文。`gitlab` 绑定已配置项目。可用 `startStates` 和 `finishStates` 限制新建和办结。取证不全、版本变化或实际授权撤销都不能用旧凭据办结。工具只校验可验证的边界，结论仍须满足订阅。
 
+在原订阅的 `caseBinding` 中，可以为 `kind: "event"` 加上 `feedback`，最多三条不重复的简短建议，每条不超过 20 字，须与确认选项不同。按钮只填入反馈框。为 `kind: "gitlab"` 加上 `waitingFor` 可说明还在等谁或等什么，最多 24 字，页面会在前面加“等待”。这两个字段都可省略，不参与事件匹配、授权或办结判定。参见[文稿模板](guides/workflows/writing.json)和[流水线模板](guides/workflows/pipeline.json)。
+
 ## 要补什么依赖
 
 ### 模型 API

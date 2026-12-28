@@ -164,6 +164,24 @@ def bridge_call(session,name,**arguments):
     if turn:
         if not turn.confirm(name, arguments):
             raise Cancelled()
+        if name=='send_inbox_message' and os.environ.get('SECRETARY_UI_ATTENTION')=='1':
+            # 留出可重复的观察窗口，确认仅批准并未交付。
+            for _ in range(600):
+                if delivered.exists():
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError('没有放行模拟投递')
+            # 独立的多条消息交付。只写临时路由日志，核对时不能重发或替原会话做决定。
+            journal = session.config.journal
+            with journal.db() as db:
+                db.execute("""INSERT INTO inbox(id,source,type,received,state,trace,matches,revision)
+                      VALUES ('fixture-send','mock','manual.request',?,'queued','[]','[]',1)""",
+                           (time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),))
+            for i in range(1,5):
+                key = 'reply-0'+str(i)
+                journal.receipt('fixture-send', key, dict(requestKey=key, notice='合成记录 '+str(i),
+                                                           status='unknown' if i==4 else 'sent'))
         bridge = dict(bridge, token=turn.token)
     request = Request(bridge['url'], data=json.dumps(dict(name=name,arguments=arguments)).encode(),
                       headers={'Content-Type':'application/json','X-Event-Config':'1',
@@ -397,6 +415,7 @@ def respond(session, method, params, timeout=None):
             'threadId':session.thread_id,'turnId':turn,'serverName':'secretary_events','mode':'form',
             '_meta':dict(codex_approval_kind='mcp_tool_call',tool_name='send_inbox_message',tool_params=args,
                          tool_description='将本次进度发送给本人。'),'requestedSchema':dict(type='object',properties={})})
+        session.fixture_question=session.requests['0']['params']
         return dict(turn=dict(id=turn))
     assert event['type']=='owner.message'
     if os.environ.get('SECRETARY_UI_GUIDANCE')=='1':
@@ -407,6 +426,7 @@ def respond(session, method, params, timeout=None):
                     options=[dict(label='要点',description='便于浏览'),dict(label='段落',description='连续说明')]),
                     dict(id='note',header='补充',question='补充说明',options=None),
                     dict(id='local',header='本机',question='授权方式',isSecret=True)]})
+            session.fixture_question=session.requests['9']['params']
         else:
             finish(session,turn,simulate_guidance(session, event['data']['text']))
         return dict(turn=dict(id=turn))
@@ -427,13 +447,15 @@ def respond(session, method, params, timeout=None):
 
 
 def approve(session,message):
+    # 客户端持有发出的请求。工作台要在传输前消费请求，工具回调时仍需读取实际配置。
+    assert str(message['id']) not in session.requests
+    params=session.fixture_question
     if message['id']==9:
         assert message['result']['answers']=={'format':{'answers':['要点，最多三项']},'note':{'answers':['仅内部使用']},
                                              'local':{'answers':['本机处理']}}
-        finish(session,session.requests['9']['params']['turnId'],'已收到格式要求。')
+        finish(session,params['turnId'],'已收到格式要求。')
         return
     assert message['id']==0 and message['result']==dict(action='accept',content={})
-    params=session.requests['0']['params']
     result=bridge_call(session,'send_inbox_message',**params['_meta']['tool_params'])
     assert result['status']=='sent'
     finish(session,params['turnId'],'第一轮核对已委派，进度已发往站内信。')
@@ -505,6 +527,20 @@ if __name__ == '__main__':
         import events.adapters
         events.adapters.datetime = TestClock
     connections = os.environ.get('SECRETARY_UI_CONNECTIONS') == '1'
+    if os.environ.get('SECRETARY_UI_ATTENTION')=='1':
+        from types import SimpleNamespace
+        from inbox import threads
+        from inbox.service import Mailbox
+        path = Path(sys.argv[sys.argv.index('--config')+1])
+        delivered = path.parent/'allow-delivery'
+        box = Mailbox(SimpleNamespace(path=path))
+        for key, title, body, label in [
+            ('build', '流水线 #42 · 等待重试', '打包失败，同一条流水线重试后会在这里更新。', ''),
+            ('review', '合并请求 !83 · 等待复审', '还有两处问题，等待提交人再次请求评审。', ''),
+            ('draft', '周四分享会通知', '本周四下午 2 点，项目组将举行半小时的分享会，欢迎参加。', '确认定稿')]:
+            threads.write(box, 'test-'+key, 'event-'+key, '示例项目', purpose='example', case_key=key,
+                          request_key=key, title=title, state='attention', expected='', body=body,
+                          resource_version='1', confirm_label=label)
     first = os.environ.get('SECRETARY_UI_FIRST')
     if connections or first in ('both','slow','codexOnly','limited'):
         local_login.installed = local_login.logged_in = True

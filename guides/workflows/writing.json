@@ -182,7 +182,8 @@
         "caseBinding": {
           "kind": "event",
           "purpose": "document",
-          "confirmLabel": "确认定稿"
+          "confirmLabel": "确认定稿",
+          "feedback": ["再短一点", "语气更自然"]
         },
         "rules": [
           {

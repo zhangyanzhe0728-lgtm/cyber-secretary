@@ -1,41 +1,73 @@
 'use strict';
+let refreshAttention;
 (()=>{
 const request=(action,args={})=>ws('inbox',{action,...args});
 const narrow=()=>matchMedia('(max-width: 800px)').matches;
-const pane=$('#view-inbox'),list=$('#mail-list'),detail=$('#mail-detail');
-const labels={all:'全部',pending:'待处理',unread:'未读',done:'已处理'};
-const pending=m=>m.state!=='done'&&!(m.state==='pending'&&m.expired);
-const filters={all:()=>true,pending,unread:m=>m.unread,done:m=>m.state==='done'};
-const state=m=>m.kind==='notice'?(m.state==='done'?'已知悉':'待知悉'):
-  m.kind==='thread'?(m.canConfirm?'待确认':({submitted:'已提交',attention:'跟进中',working:'待补充',done:'已办结'}[m.state]||'待处理')):
-  m.state==='pending'&&m.expired?'已到期':({pending:'待回执',submitted:'已提交',draft:'待核对',attention:'待补充',done:'已处理'}[m.state]||'待处理');
-const tag=m=>pill(state(m),m.state==='done'?'ok':m.kind==='notice'?'info':pending(m)?'mail-wait':'');
+const pane=$('#view-inbox'),list=$('#mail-list'),detail=$('#mail-detail'),options=$('#mail-options');
+const labels={all:'全部',pending:'待我处理',unread:'未读'};
+const sections={mine:'待我处理',following:'跟进中',closed:'已结束'};
+const filters={all:()=>true,pending:m=>m.section==='mine',unread:m=>m.unread};
+const virtual=m=>m?.kind==='attention';
+function displayOptions(m){
+  if(m.kind!=='thread')return {};
+  const binding=subBy(m.originSubscriptionId)?.caseBinding;
+  return binding?.purpose===m.purpose?binding:{};
+}
+function state(m){
+  if(m.reason==='tracking'){
+    const waiting=m.state==='attention'&&displayOptions(m).waitingFor;
+    return waiting?'等待'+waiting:'跟进中';
+  }
+  return attention.state(m)||({
+    notice:'通知',acknowledged:'已知悉',expired:'已到期',done:'已办结',submitted:'已提交',
+    confirm:'等我确认',reply:'待回执',draft:'待核对',supplement:'待补充','check-result':'核对结果',
+    'delivery-expired':'记录已过期','delivery-dismissed':'未投递','delivery-unmatched':'核对订阅',
+    unverified:'待核实投递',checked:'交付已核对'
+  })[m.reason]||'待核对';
+}
+const tag=m=>pill(state(m),m.section==='mine'?'mail-wait':m.kind==='notice'?'info':m.section==='closed'?'ok':'');
 const day=stamp=>new Date(stamp).toLocaleDateString('zh-CN',{timeZone:'Asia/Shanghai'});
 const time=stamp=>new Date(stamp).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:'Asia/Shanghai'});
 const moment=stamp=>(day(stamp)===day(Date.now())?'今天':day(stamp))+' '+time(stamp);
 let items=[],filter='all',letter=null,counts=null,selected='',target='',loading=false,editing=false,receipt=null;
-let seq=0, busy=false, loadingLetter=false, loadedCounts=null;
+let seq=0,busy=false,loadingLetter=false,loadedCounts=null,lastPoll=0;
 const icon='<svg width="36" height="36" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3" y="6" width="26" height="20" rx="4"/><path d="m4 9 10 8q2 1.5 4 0l10-8"/></svg>';
 function badges(next,notify=false){
   if(notify&&counts&&next.unread>counts.unread)toast('站内信有新消息 · 点击侧栏查看');
   counts=next;
-  $('#mail-count').textContent=next.pending;
-  $('#mail-count').hidden=!next.pending;
-  $('#mail-dot').hidden=!next.unread;
-  $('#mail-summary').textContent=next.pending?next.pending+' 件待处理':'';
+  const n=next?.pending,unknown=n==null,summary=unknown?'暂时无法核对待办':n+' 件待我处理';
+  const badge=$('#mail-count'),chat=$('#inbox');
+  badge.textContent=unknown?'?':n;
+  badge.hidden=n===0;
+  badge.setAttribute('aria-label',summary);badge.title=summary;
+  if(!unknown)$('#mail-dot').hidden=!next.unread;
+  chat.textContent=unknown?'待办待核对':'待我处理 '+n;
+  chat.classList.toggle('attention',unknown||n>0);
+  pane.classList.toggle('mail-offline',unknown);
+  $('#mail-error').hidden=!unknown;
+}
+function rowHtml(m){
+  const other=virtual(m),title=other?attention.title(m):m.title;
+  const summary=[other?attention.owner(m):'',state(m),m.unread?'未读':''].filter(Boolean).join(' · ');
+  return `<button class="mail-row" data-op="${other?'mailAttention':'mailOpen'}" data-key="${esc(m.id)}" aria-pressed="${selected===m.id}">
+    <strong>${m.unread?'<i aria-hidden="true"></i>':''}${esc(title)}</strong>
+    <span class="mail-snip">${esc(summary)}</span>
+    ${m.updated?`<time datetime="${esc(m.updated)}">${moment(m.updated)}</time>`:''}</button>`;
 }
 function renderList(){
-  $('#mail-tabs').innerHTML=Object.entries(labels).map(([id,name])=>
-    `<button data-op="mailFilter" data-key="${id}" aria-pressed="${id===filter}">${name}<span>${items.filter(filters[id]).length}</span></button>`).join('');
   const shown=items.filter(filters[filter]);
-  list.innerHTML=shown.map(m=>`<button class="mail-row" data-op="mailOpen" data-key="${esc(m.id)}" aria-pressed="${selected===m.id}">
-    <span class="mail-meta">${tag(m)}<time>${moment(m.updated)}</time></span>
-    <strong>${m.unread?'<i aria-label="未读"></i>':''}${esc(m.title)}</strong>
-    <span class="mail-snip">${m.expired&&m.state==='pending'?'参考时段已过，仍可补交回执':esc(m.preview)}</span>
-    <small>${esc(m.source)}</small></button>`).join('')||
-    `<div class="mail-empty">${icon}<strong>${items.length?'当前筛选下没有信件':'暂无站内信'}</strong>
-    <p>${items.length?'切换筛选查看其他来信':'秘书发来的通知与待办会保存在这里。'}</p></div>`;
-  pane.classList.toggle('mail-blank', !items.length);
+  const tabs=Object.entries(labels).map(([id,name])=>
+    `<button data-op="mailFilter" data-key="${id}" aria-pressed="${id===filter}">${name}${id==='unread'?'<span>'+items.filter(filters.unread).length+'</span>':''}</button>`).join('');
+  if($('#mail-tabs').dataset.render!==tabs){$('#mail-tabs').innerHTML=tabs;$('#mail-tabs').dataset.render=tabs}
+  const html=Object.entries(sections).map(([key,name])=>{
+    const rows=shown.filter(m=>m.section===key);
+    if(!rows.length&&(key!=='mine'||filter==='unread'||!items.length))return '';
+    return `<section class="mail-section" data-section="${key}"><h2>${name}<span>${rows.length}</span></h2>
+      ${rows.map(rowHtml).join('')||'<p class="mail-clear">现在没有需要你处理的事</p>'}</section>`;
+  }).join('');
+  list.innerHTML=html||`<div class="mail-empty">${icon}<strong>${filter==='unread'?'没有未读信件':filter==='pending'?'现在没有需要你处理的事':'暂无站内信'}</strong>
+    <p>${items.length?'切换筛选查看其他记录':'秘书发来的通知、待办和需要核对的请求会出现在这里。'}</p></div>`;
+  pane.classList.toggle('mail-blank',!items.length||(!shown.length&&!letter));
 }
 const resultLabel=r=>{
   if(r.canRetry&&r.processing==='skipped')return '本轮已跳过，原信尚未更新。核实后可重新投递。';
@@ -61,7 +93,8 @@ function historyHtml(m,archived=false){
   const replies=m.replies.map(r=>{
     const description=r.action==='revise'?'已提交修改':r.action==='confirm'?'已确认当前版本':r.choice||'已提交回执';
     const edition=m.kind==='thread'?'第 '+esc(editions.get(r.id)||m.sequence)+' 版 · ':'';
-    const canRetry=!archived&&r===last&&!['pending','running','uncertain'].includes(r.processing)&&
+    const canRetry=!archived&&r===last&&!r.unknownReceipt&&!['receipt','unverified','uncertain'].includes(m.reason)&&
+      !['pending','running','uncertain'].includes(r.processing)&&
       (r.canRetry||['unmatched','failed'].includes(r.delivery));
     const label=resultLabel(archived?{...r,canRetry:false}:r);
     return {at:r.created,html:`<div class="mail-entry mine"><div class="mail-meta"><strong>我 · ${edition}${esc(description)}</strong><time>${moment(r.created)}</time></div>
@@ -87,10 +120,13 @@ function threadHtml(m){
 }
 function threadReply(m){
   if(!m.confirmLabel||m.state==='done'||m.state==='submitted')return '';
+  const binding=displayOptions(m);
+  const feedback=m.canConfirm&&binding.confirmLabel===m.confirmLabel?binding.feedback||[]:[];
   return `<form id="mail-compose">
     <label for="mail-note">${m.needsInfo?'补充信息':'反馈意见'}</label>
     <textarea id="mail-note" rows="3" maxlength="6000" placeholder="${m.needsInfo?'填写需要补充的内容':'有修改意见可以直接告诉秘书'}"></textarea>
     <div class="line">
+      ${feedback.map(text=>`<button type="button" class="mail-suggestion" title="填入反馈意见">${esc(text)}</button>`).join('')}
       <button type="submit" disabled>提交反馈</button>
       ${m.canConfirm?`<button type="button" class="primary" id="mail-thread-confirm">${esc(m.confirmLabel)}</button>`:''}
     </div>
@@ -131,17 +167,21 @@ function renderDetail(){
   const m=letter;
   pane.classList.toggle('has-letter',!!m);
   if(!m){
-    detail.innerHTML='<div class="mail-empty">'+icon+'<p>选择左侧来信查看详情</p></div>';return;
+    detail.innerHTML='<div class="mail-empty">'+icon+'<p>选择左侧事项查看详情</p></div>';return;
   }
+  const back='<button type="button" class="quiet mail-back" data-op="mailBack">← 返回列表</button>';
+  if(virtual(m)){detail.innerHTML=back+attention.detail(m);return}
   const deadline=m.expiresAt?`<div class="mail-hint">${m.expired?'参考时段已结束，仍可补交实际结果。':'参考时段截至 '+moment(m.expiresAt)+'（上海时间），之后仍可补交回执。'}</div>`:'';
   const thread=m.kind==='thread';
   const body=thread?threadHtml(m):`<div class="mail-text">${bodyText(m.body)}</div>${table(m.card)}${deadline}
     ${historyHtml(m)}${m.drafts.map(draftHtml).join('')}`;
   const reply=thread?threadReply(m):replyBox(m);
-  detail.innerHTML=`<button type="button" class="quiet mail-back" data-op="mailBack">← 返回列表</button>
+  detail.innerHTML=`${back}
     <div class="mail-meta"><div class="line">${pill(thread?'事项':m.kind==='notice'?'通知':'待办')}<small>${esc(m.source)}</small></div><time>${moment(m.created)}</time></div>
     <div class="mail-meta mail-title"><h2>${esc(m.title)}</h2>${tag(m)}</div>
-    ${body}${reply?`<div class="mail-reply">${reply}</div>`:''}
+    ${body}
+    ${m.target?`<div class="line mail-review">${attention.link(m)}</div>`:''}
+    ${reply?`<div class="mail-reply">${reply}</div>`:''}
     <footer class="line">${cmd('查看来源 ↗','mailTrace',m.originEventId,'quiet')}
       ${m.relatedEventIds.map((v,i)=>cmd('关联事件 '+(i+1)+' ↗','mailTrace',v,'quiet')).join('')}
       ${cmd('原订阅','mailSource',m.originSubscriptionId,'quiet')}
@@ -175,7 +215,13 @@ function bind(m){
       editing=!!note.value;
       feedback.disabled=!note.value.trim();
       if(approve)approve.disabled=editing;
+      compose.querySelectorAll('.mail-suggestion').forEach(button=>button.hidden=editing);
+      feedback.hidden=!!approve&&!editing;
     };
+    for(const button of compose.querySelectorAll('.mail-suggestion'))button.onclick=()=>{
+      if(!note.value){note.value=button.textContent;update();note.focus()}
+    };
+    update();
     const send=content=>action(async()=>{
       if(!compose.isConnected||m.id!==selected)return;
       try{await submitReply({version:m.version,...content})}
@@ -231,10 +277,11 @@ function leave(){
 }
 async function submitReply(content){
   if(busy||!selected)return;
+  if(!counts)throw Error('暂时无法核对待办，请刷新后再提交。');
   const id=selected,hash=JSON.stringify([id,content]);
   if(receipt?.hash!==hash)receipt={hash,key:crypto.randomUUID()};
   busy=true;
-  const buttons=detail.querySelectorAll('button,input,textarea,select');buttons.forEach(el=>el.disabled=true);
+  const buttons=detail.querySelectorAll('button:enabled,input:enabled,textarea:enabled,select:enabled');buttons.forEach(el=>el.disabled=true);
   try{
     const out=await request('respond',{response:{id,...content,requestKey:receipt.key}});
     editing=false;receipt=null;
@@ -243,50 +290,86 @@ async function submitReply(content){
 }
 async function load(id=selected,mark=false,initial=false){
   const ticket=++seq;
-  // 轮询不能在读取列表与打开指定来信之间抢走选择。显式操作仍可切换到另一封信。
+  // 轮询不能抢走显式选择或覆盖刚开始编辑的反馈。
   loadingLetter=true;
   try{await loadLetter(ticket,id,mark,initial)}
+  catch(error){if(ticket===seq)badges(null);throw error}
   finally{if(ticket===seq)loadingLetter=false}
 }
 async function loadLetter(ticket,id,mark,initial){
   const data=await request('list');
   if(ticket!==seq)return;
-  items=data.items;badges(data);
-  if(id&&!items.some(item=>item.id===id)){
-    toast('这封站内信已不存在，请在列表中查看其他来信。',true);
-    id='';initial=false;
+  if(id&&!data.items.some(item=>item.id===id)){
+    if(mark)toast('这项记录已经变化，请核对最新列表。',true);
+    id='';initial=false;mark=false;
   }
-  if(initial&&!id&&!narrow()&&filter==='all')id=items[0]?.id||'';
-  const m=id?await request(mark?'open':'view',{id}):null;
+  if(initial&&!id&&!narrow())id=data.items.find(filters[filter])?.id||'';
+  const item=data.items.find(m=>m.id===id);
+  const m=!item?null:virtual(item)?item:await request(mark?'open':'view',{id});
   if(ticket!==seq)return;
-  if(!mark&&editing&&id===selected&&letter?.kind==='thread')return;
-  if(m&&mark){
-    const item=items.find(v=>v.id===id);
-    if(item?.unread){item.unread=false;badges({...data,unread:Math.max(0,data.unread-1)})}
+  if(!mark&&editing&&id===selected)return;
+  if(m&&!virtual(m)&&m.updated===item.updated){
+    // 路由日志和各助手的处理状态由汇总补齐，不能把旧版的操作放到新正文上。
+    if(m.state===item.state)Object.assign(m,{target:item.target,section:item.section,reason:item.reason});
+    if(item.unread&&!m.unread){item.unread=false;data.unread=Math.max(0,data.unread-1)}
   }
+  items=data.items;badges(data);
   const changed=selected!==id||JSON.stringify(letter)!==JSON.stringify(m);
   selected=id;letter=m;loadedCounts=counts;
   renderList();
-  if(changed||!detail.hasChildNodes()||mark||busy)renderDetail();
+  if(changed||!detail.hasChildNodes()||mark||busy||initial)renderDetail();
   if(mark&&m){detail.focus({preventScroll:true});if(narrow())window.scrollTo(0,0)}
 }
-async function pulse(){
+async function pulse(force=false){
   if(loading||loadingLetter||document.hidden||busy)return;
-  loading=true;
+  if(force!==true&&Date.now()-lastPoll<1200)return;
+  loading=true;lastPoll=Date.now();
   try{
-    // 编辑期间角标可以更新，列表和正文仍以最后实际渲染的快照为准。
     const before=loadedCounts,ticket=seq;
     const next=await request('counts');
     if(ticket!==seq)return;
+    const reconnecting=!counts;
     badges(next,true);
-    if(!pane.hidden&&!editing&&!busy&&(next.changed!==before?.changed||next.total!==before?.total||
-        next.unread!==before?.unread||next.pending!==before?.pending||letter?.state==='submitted')){
+    if(!pane.hidden&&!editing&&!busy&&(reconnecting||next.revision!==before?.revision||
+        next.changed!==before?.changed||next.total!==before?.total||next.unread!==before?.unread||
+        next.pending!==before?.pending)){
       await load();
     }
-  }catch{/* 下一次轮询会重新连接，手动刷新可查看错误 */}
+  }catch{badges(null)}
   finally{loading=false}
 }
+refreshAttention=pulse;
+document.addEventListener('assistant-changed',()=>{
+  if(!pane.hidden&&letter?.target&&!editing&&!busy)renderDetail();
+});
+actions.showAttention=()=>{
+  if(!leave())return;
+  filter=counts?.pending?'pending':'all';selected='';target='';
+  navigate('inbox');
+};
 actions.mailOpen=id=>{if(leave())return load(id,true)};
+actions.mailAttention=actions.mailOpen;
+actions.mailReview=async id=>{
+  if(!letter?.target||id!==selected||!leave())return;
+  const expected=letter.target;
+  busy=true;
+  try{
+    const next=await request('list');
+    const item=next.items.find(row=>row.id===id);
+    if(pane.hidden||id!==selected)return;
+    if(!item||JSON.stringify(item.target)!==JSON.stringify(expected)){
+      await load();
+      throw Error('这项请求已经变化，请核对最新列表。');
+    }
+    await attention.review(expected);
+  }finally{busy=false}
+};
+document.addEventListener('click',e=>{
+  if(!options.contains(e.target)||e.target.closest('button'))options.open=false;
+});
+options.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){options.open=false;options.querySelector('summary').focus()}
+});
 actions.mailBack=()=>{if(leave())return load('')};
 actions.mailFilter=name=>{if(!leave())return;filter=name;return load('')};
 actions.mailRefresh=()=>{if(leave()){letter=null;return load(selected,false,true)}};
@@ -302,7 +385,7 @@ actions.mailRetry=async responseId=>{
   if(latest.canRetry&&!confirm('上次投递尚无处理结果。请先核实处理记录，确认用同一回执重新匹配当前订阅？'))return;
   busy=true;
   try{
-    const r=await request('redeliver',{id:selected,responseId,eventId:latest.eventId,requestKey:crypto.randomUUID()});
+    const r=await request('redeliver',{id:selected,responseId,eventId:latest.eventId,attempt:latest.attempt,requestKey:crypto.randomUUID()});
     toast(resultLabel(r));await load();
   }finally{busy=false}
 };
@@ -357,8 +440,8 @@ inputRenderers.set('inbox.responded',d=>[esc(d.title),esc(d.choice||d.text||
   cmd('查看原信','mailLink',d.messageId,'quiet')].join(' · '));
 viewHandlers.set('inbox',()=>{
   if(editing&&!target)return;
-  const id=target||selected;target='';
-  action(()=>load(id,!!id,true));
+  const id=target||selected,mark=!!target;target='';
+  action(()=>load(id,mark,true));
 });
 const direct=()=>{
   const match=location.hash.match(/^#inbox(?:\/([a-f0-9]{32}))?$/);
@@ -371,6 +454,6 @@ const direct=()=>{
 };
 window.addEventListener('DOMContentLoaded',direct);
 window.addEventListener('hashchange',direct);
-document.addEventListener('visibilitychange',pulse);
-pulse();setInterval(pulse,6500);
+document.addEventListener('visibilitychange',()=>pulse(true));
+pulse();setInterval(()=>{if(!$('#view-secretary-chat').hidden&&Date.now()-lastPoll<4000)return;pulse()},3000);
 })();

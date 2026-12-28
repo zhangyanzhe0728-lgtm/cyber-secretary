@@ -70,7 +70,9 @@ class LetterThreads(TestCase):
         reopened = self.write('four', expected=done['version'], state='attention', body='少一把')
         self.assertEqual(reopened['messageId'], ident)
         self.assertEqual(self.box.listing()['total'], 1)
-        self.assertEqual(self.box.listing()['pending'], 1)
+        self.assertEqual(self.box.listing()['pending'], 0)
+        self.assertEqual(self.box.listing()['items'][0]['section'], 'following')
+        self.assertEqual(self.box.listing()['items'][0]['state'], 'attention')
         self.assertEqual(self.box.detail(ident)['body'], '少一把')
         self.assertEqual(self.read()['originEventId'], 'one')
         self.assertEqual(self.read()['latestEventId'], 'four')
@@ -305,6 +307,7 @@ class LetterThreads(TestCase):
                     self.assertEqual(replies[-1]['processing'], 'skipped')
                     self.assertEqual(replies[-1]['attempts'], 1)
                     self.assertTrue(replies[-1]['canRetry'])
+                    retry['attempt'] = replies[-1]['attempt']
                     if len(replies) > 1:
                         self.assertFalse(replies[0]['canRetry'])
                         with self.assertRaises(ValueError):

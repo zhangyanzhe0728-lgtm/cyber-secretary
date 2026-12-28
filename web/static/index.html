@@ -4,10 +4,12 @@
 <body>
 <aside id="sidebar">
 <div class="brand"><span class="brand-mark">S</span><div>赛博秘书</div></div>
-<nav aria-label="会话"><button data-view="secretary-chat" class="active"><span class="nav-icon">◎</span>秘书会话</button><button data-view="inbox"><span class="nav-icon" aria-hidden="true">✉</span>站内信<i id="mail-dot" hidden aria-label="有未读信件"></i><span class="nav-count" id="mail-count" hidden></span></button><button data-view="records"><span class="nav-icon">▤</span>知识记录</button></nav>
+<nav aria-label="会话"><button data-view="secretary-chat" class="active"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 16a8 8 0 0 1 6-13h4a8 8 0 0 1 0 16h-4l-6 3 1-5Z"/><path d="M8 11h.3m3.5 0h.3m3.5 0h.3"/></svg></span>秘书会话</button><button data-view="inbox"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 6 9 7 9-7"/></svg></span>站内信<i id="mail-dot" hidden aria-label="有未读信件"></i><span class="nav-count" id="mail-count" hidden></span></button></nav>
+<details id="workspace-settings"><summary><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 6h4m5 0h11M2 18h12m5 0h3"/><circle cx="8.5" cy="6" r="2.5"/><circle cx="16.5" cy="18" r="2.5"/></svg></span>工作台设置</summary>
+<nav aria-label="更多功能"><button data-view="records"><span class="nav-icon">▤</span>知识记录</button></nav>
 <div class="nav-label config-nav-label">配置</div>
 <nav aria-label="配置"><button data-view="subscriptions"><span class="nav-icon">⇢</span>事件订阅<span class="nav-count" id="subscription-count">0</span></button><button data-view="sources"><span class="nav-icon">◈</span>事件源<span class="nav-count" id="source-count">0</span></button><button data-view="event-types"><span class="nav-icon">◇</span>事件类型<span class="nav-count" id="event-type-count">0</span></button><button data-view="tools"><span class="nav-icon">⚒</span>工具与授权</button><button data-view="secretary"><span class="nav-icon">⚙</span>秘书配置</button></nav>
-<button class="history-link" id="history-link">◷　配置历史</button></aside>
+<button class="history-link" id="history-link">◷　配置历史</button></details></aside>
 <main>
 <div class="topline"><button id="menu" aria-label="切换导航" aria-controls="sidebar">☰</button><span>工作空间 <span class="divider">/</span> <span id="breadcrumb">秘书会话</span></span><span id="draft" hidden></span><span class="connection" id="connection">正在连接</span>
 <div id="assistant-picker" hidden>
@@ -16,9 +18,12 @@
 <div id="assistant-list"></div><p id="assistant-hint"></p>
 <div class="assistant-menu-actions"><button id="assistant-refresh" type="button" class="quiet">重新检测</button><button type="button" class="quiet" data-model-open>连接模型 API</button><button id="chat-settings" type="button" class="quiet">连接设置</button></div></div></div></div>
 <section id="view-inbox" hidden>
-<div class="heading"><div class="line"><h1>站内信</h1><span id="mail-summary" class="muted"></span></div>
-<div class="line"><button data-op="mailNotifications">系统通知</button><button data-op="mailRules">回执订阅</button><button data-op="mailRefresh">刷新</button></div></div>
-<div id="mail-tabs" class="source-tabs" role="group" aria-label="筛选站内信"></div>
+<div class="heading"><h1>站内信</h1>
+<div class="line mail-controls"><div id="mail-tabs" role="group" aria-label="筛选站内信"></div>
+<button class="mail-refresh" data-op="mailRefresh" aria-label="刷新站内信" title="刷新站内信"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-1 5M20 4v7h-7"/></svg></button>
+<details id="mail-options"><summary aria-label="站内信设置" title="站内信设置">···</summary><div><button data-op="mailNotifications">系统通知</button><button data-op="mailRules">回执订阅</button></div></details>
+</div></div>
+<p id="mail-error" role="status" hidden>暂时无法核对待办。已显示的是上次读取的内容，请刷新后再操作。</p>
 <div class="mail-grid"><div id="mail-list" aria-label="信件列表"></div>
 <article class="mail-sheet" id="mail-detail" aria-label="信件详情" tabindex="-1"></article></div>
 </section>
@@ -52,7 +57,7 @@
 <div class="heading"><h1>秘书会话</h1><div class="card-actions"><button id="manual-request" data-op="manual" class="primary" hidden>发起请求</button><button id="secretary-rebuild" hidden disabled>归档并重建</button></div></div>
 <div id="activity-bar">
 <p class="muted" id="primary-waiting" hidden>原助手有待处理的请求。<button class="quiet" type="button" id="review-primary">切回处理</button></p>
-<div class="line"><div id="tabs" class="seg"><button data-tab="feed" class="on">会话动态</button><button data-tab="tasks">事项</button><button data-tab="log">事件记录</button></div><button id="inbox">待确认</button></div>
+<div class="line"><div id="tabs" class="seg"><button data-tab="feed" class="on">会话动态</button><button data-tab="tasks">事项</button><button data-tab="log">事件记录</button></div><button id="inbox">查看待办</button></div>
 <div class="chat-status"><span id="secretary-loading" class="loading-spinner" role="status" aria-label="正在加载"></span><span id="secretary-state" aria-live="polite">加载中…</span><span id="secretary-counts" class="muted"></span><button id="secretary-refresh" class="quiet">刷新</button></div>
 <div id="filters" class="line"></div></div>
 <div id="other-feed" hidden></div><div id="timeline">
@@ -345,4 +350,4 @@
 <dialog id="wizard" aria-labelledby="wizard-title"></dialog>
 <div id="toast" role="status" hidden></div><script src="/connectors.js"></script><script src="/app.js"></script><script src="/runtime.js"></script><script src="/session-settings.js"></script><script src="/reports.js"></script><script src="/secretary.js"></script><script src="/tools.js"></script>
 <script src="/workspace.js"></script><script src="/business.js"></script><script src="/activity.js"></script>
-<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/schedule.js"></script><script src="/workflows.js"></script><script src="/inbox.js"></script></body></html>
+<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/schedule.js"></script><script src="/workflows.js"></script><script src="/attention.js"></script><script src="/inbox.js"></script></body></html>

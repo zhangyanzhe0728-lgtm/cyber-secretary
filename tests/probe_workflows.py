@@ -92,6 +92,13 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
     cfg.save(doc)
     initial = cfg.mailbox.listing()['total']
 
+    def pending():
+        items = click(op='inbox', action='list')
+        counts = click(op='inbox', action='counts')
+        assert counts == {k:v for k,v in items.items() if k!='items'}
+        assert counts['pending'] == sum(row['section']=='mine' for row in items['items'])
+        return items['items']
+
     def run(kind, send, *actions, decline=False):
         # 让每个模拟模型从真实工具响应取 baseRevision / receipt，不走测试捷径。
         steps = [('get_event_definition', dict(type=kind)), *actions]
@@ -141,6 +148,8 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
         assert opening['status'] == 'workflow_preview'
         card = cfg.setup.visible(session)
         assert card['mode'] == 'workflow' and card['workflow'] == key and card['answers'] == prefill
+        original = [m for m in pending() if m.get('target', {}).get('kind')=='setup']
+        assert len(original)==1 and original[0]['section']=='mine'
         fields = next(item['fields'] for item in card['workflows'] if item['id'] == key)
         for f in fields:
             if f['kind'] == 'select':
@@ -152,6 +161,8 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
         review = cfg.setup.visible(session)
         assert review['mode'] == 'create' and review['state'] == 'ready' and not review['blockers'], review['blockers']
         assert review['id'] == updated['id'] != card['id'] and review['answers'] == answers
+        changed = [m for m in pending() if m.get('target', {}).get('kind')=='setup']
+        assert len(changed)==1 and changed[0]['id'] != original[0]['id']
         assert {item['matched'] for item in review['samples']} == {True, False}
         assert cfg.read() == base and cfg.mailbox.listing()['total'] == initial + seq - 1
         args.update(id=updated['id'], action='apply')
@@ -160,6 +171,7 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
         doc = cfg.read()
         runtime.apply(doc)
         assert cfg.setup.visible(session)['state'] == 'saved'
+        assert not any(m.get('target', {}).get('kind')=='setup' for m in pending())
         assert doc['subscriptions'][:len(before)] == before
         selected = doc['subscriptions'][len(before):]
         assert len(selected) == len(review['subscriptions'])
@@ -188,6 +200,10 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
         assert sent['status'] == state
         letter = click(op='inbox', action='view', id=sent['messageId'])
         assert letter['version'] == sent['version'] and letter['state'] == state
+        matches = [m for m in pending() if m['id']==letter['id']]
+        assert len(matches)==1 and matches[0]['version']==letter['version']
+        expected = 'closed' if state=='done' else 'mine' if letter['confirmLabel'] else 'following'
+        assert matches[0]['section']==expected and letter['section']==expected
         if previous:
             assert letter['id'] == previous['id'] and letter['sequence'] == previous['sequence'] + 1
             assert letter['posts'][-1]['body'] == previous['body']

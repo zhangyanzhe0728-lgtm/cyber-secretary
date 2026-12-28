@@ -91,6 +91,7 @@ module.exports=async({url,page,snap,get,errors,modelPort})=>{
     assert.equal((await state()).modelUsage.used,11);
     await page.reload();
     await page.waitForFunction(()=>connections.current()?.modelApi&&!connections.busy());
+    await require('./open_settings.cjs')(page);
     await page.click('nav [data-view=secretary]');
     await page.waitForSelector('#automation-choices input[value="'+first.provider+'"]:checked');
     // 已重载配置，但会话快照和单选框可能尚未更新。只改指令必须保留配置里的助手。
@@ -119,6 +120,7 @@ module.exports=async({url,page,snap,get,errors,modelPort})=>{
     peer.on('pageerror',e=>errors.push(e.message));
     await peer.goto(url);
     await peer.waitForFunction(()=>connections.current()?.modelApi&&!secretaryLoading&&!connections.busy());
+    await require('./open_settings.cjs')(peer);
     await peer.click('nav [data-view=secretary]');
     await peer.waitForFunction(()=>secretarySettingsLoaded&&!secretaryLoading);
     let histories=0,modelHistories=0;

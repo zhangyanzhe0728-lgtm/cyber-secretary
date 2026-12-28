@@ -128,9 +128,11 @@ class Mailbox(Storage):
             entry = one(db, 'SELECT * FROM outbox WHERE response=? ORDER BY rowid DESC LIMIT 1', response)
             if entry['request'] != key and args.get('eventId', entry['id']) != entry['id']:
                 raise ValueError('回执已重新投递，请刷新后核对最新结果')
+            self.config.journal.check_delivery(entry['id'])
             state = self._thread_delivery(db, entry) if info['kind'] == 'thread' else entry['state']
             # 投递回写失败也可能已产生任务。只有查不到任务或已核实结束时才允许补投。
-            if info['kind'] == 'thread' and state == 'failed' and unhandled and unhandled(entry['id']) is False:
+            if (entry['request'] != key and state in ('failed', 'unmatched', 'saved')
+                    and unhandled and unhandled(entry['id']) is False):
                 raise ValueError('请先在原助手核对这一轮的处理结果')
             if entry['request'] == key or state in ('saved', 'failed'):
                 event_id = entry['id']

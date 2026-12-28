@@ -7,7 +7,7 @@ const option=(key,label,value)=>`<option value="${esc(key)}"${key===value?' sele
 const button=(action,label,primary=false,disabled=false)=>`<button type="button" data-op="guideStep" data-key="${esc(action)}" class="${primary?'primary':'quiet'}"${disabled?' disabled':''}>${esc(label)}</button>`;
 const splitWords=value=>[...new Set(value.split(/[，,、\n]/).map(w=>w.trim()).filter(Boolean))];
 const current=d=>d&&d===draft&&setupReview?.id===d.id&&setupReview.state==='ready';
-const request=(r,action,params={})=>ws('setupConnection',{threadId:secretaryThreadId,id:r.id,action,...params});
+const request=(r,action,params={})=>ws('setupConnection',{threadId:secretaryThreadId,assistantSelection:conversation.selection,id:r.id,action,...params});
 const fields=d=>d.form.sections.flatMap(part=>part.fields);
 const visible=(d,f)=>Object.entries(f.when||{}).every(([key,list])=>list.includes(d.values[key]));
 const parts=d=>d.form.sections.map(p=>({...p,fields:p.fields.filter(f=>!d.folded.has(f.name))}))

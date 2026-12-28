@@ -167,6 +167,7 @@
         "caseBinding": {
           "kind": "gitlab",
           "purpose": "changes",
+          "waitingFor": "新的复审请求",
           "sourceId": "{{project}}",
           "includeLogs": false
         },

@@ -87,6 +87,7 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     await form.locator('[name=project]').selectOption({index:1});
   };
   const adjust=async(id,restore=false)=>{
+    await require('./open_settings.cjs')(page);
     await page.click('nav [data-view=tools]');
     await page.click('[data-tools-view=access]');
     const list=page.locator('#grant-scopes');
@@ -329,7 +330,17 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     await state('attention');
     assert.ok((await mail.innerText()).includes('周三上午'));
     const id=await row.getAttribute('data-key');
+    const mine=async n=>page.waitForFunction(n=>document.querySelector('#mail-count').textContent===String(n),n);
+    await mine(1);
+    assert.equal(await row.evaluate(el=>el.closest('section').dataset.section),'mine');
+    const quick=mail.locator('.mail-suggestion').first();
+    const suggestion=await quick.innerText();
+    await quick.click();
+    assert.equal(await mail.locator('#mail-note').inputValue(),suggestion);
+    assert.equal(await mail.locator('#mail-thread-confirm').isDisabled(),true);
+    await state('attention');await mine(1);
     await feedback('改到下午');await state('working');
+    await mine(1);
     assert.equal(await mail.locator('#mail-thread-confirm').count(),0);
     await feedback('三点');await state('attention');
     assert.ok((await mail.innerText()).includes('周三下午三点'));
@@ -338,6 +349,8 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     await snap(prefix+'history');
     await mail.locator('#mail-thread-confirm').click();
     await state('done');
+    await mine(0);
+    assert.equal(await row.evaluate(el=>el.closest('section').dataset.section),'closed');
     assert.equal(await row.getAttribute('data-key'),id);
     assert.equal(await mail.locator('#mail-compose').count(),0);
     assert.ok((await mail.locator('.mail-thread-body').first().innerText()).includes('周三下午三点'));

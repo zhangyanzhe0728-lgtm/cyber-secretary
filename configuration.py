@@ -327,6 +327,21 @@ class ConfigStore:
         # save 在写入成功后整体替换快照。出站前只取这个开关，避免等待配置锁或复制整份配置。
         return self._pending_version is None and self._document['secretary']['enabled']
 
+    @property
+    def published_revision(self):
+        """纯查询不触发配置写入恢复。遇到未提交的版本，留待工作台重新核对。"""
+        with self.lock:
+            if self._pending_version is not None:
+                raise ConfigurationPending('配置版本尚未写入，等待重试')
+            return self._document['revision']
+
+    def published_snapshot(self):
+        """核对界面上的有效请求，不重试任何待保存版本。"""
+        with self.lock:
+            if self._pending_version is not None:
+                raise ConfigurationPending('配置版本尚未写入，等待重试')
+            return deepcopy(self._document)
+
     def _finish_version(self, published=None):
         """文件已替换时，先补齐同一版本及采集起点，才能读取、接收事件或继续保存。"""
         version = published or self._pending_version

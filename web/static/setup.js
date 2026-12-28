@@ -139,7 +139,7 @@ function setupBody(r){
 function renderSetupReview(){
   const r=setupReview;
   if(!r){setupCard.remove();return}
-  const job=[...secretaryMessages.values()].find(item=>item.id===r.eventId&&item.event.type==='owner.message');
+  const job=[...secretaryMessages.values()].find(item=>item.provider===conversation.provider&&item.id===r.eventId&&item.event.type==='owner.message');
   const row=job&&document.getElementById('secretary-turn-'+job.sequence);
   if(!row){setupCard.remove();return}
   const channel=r.mode==='guided'?status.sources?.[r.subscriptions[0].match.sourceId]?.state:null;
@@ -213,7 +213,7 @@ async function decideSetup(id,action,subscriptionId,scheduleConfig,workflow){
   if(fields)fields.disabled=true;
   setupMutation++;setupBusy=true;updateComposer();
   try{
-    const result=await ws('setupDecision',{id,action,threadId,subscriptionId,config:scheduleConfig,
+    const result=await ws('setupDecision',{id,action,threadId,assistantSelection:selection,subscriptionId,config:scheduleConfig,
       workflow:workflow?.id,answers:workflow?.answers});
     if(active()){
       // 变更方案后重读后端核对的范围、应用版本和送达凭据。

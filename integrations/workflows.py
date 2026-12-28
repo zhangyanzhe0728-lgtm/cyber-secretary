@@ -316,13 +316,18 @@ def _restore(sub, old, notes):
     def without(obj, keys):
         return {k:v for k,v in obj.items() if k not in keys}
     editable = ('enabled','grants','rules','name','autoTools','caseBinding','match','workflowDefaults')
-    access = ('scope', 'includeLogs')
+    display = ('waitingFor', 'feedback')
+    editable_binding = ('scope', 'includeLogs', *display)
     previous, binding = old.get('caseBinding', {}), sub['caseBinding']
     if (without(old, editable) != without(sub, editable) or old.get('grants')
-            or without(previous, access) != without(binding, access)
+            or without(previous, editable_binding) != without(binding, editable_binding)
             or not _constraints(sub) <= _constraints(old)):
         raise ValueError('已有订阅的条件不同，请先在事件订阅中核对。可直接在原订阅的授权页关闭日志读取。')
     name = old.get('name') or old['id']
+    # 展示提示不改变匹配和授权。保留当前订阅已设置的提示，兼容没有这些字段的旧模板。
+    for key in display:
+        if key in previous:
+            binding[key] = previous[key]
     if old['match'] != sub['match']:
         notes.append('「' + name + '」保留已保存的筛选条件。')
         sub['match'] = old['match']

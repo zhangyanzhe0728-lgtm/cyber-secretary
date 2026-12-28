@@ -189,6 +189,25 @@ class SetupReviews:
             return {row[0] for row in db.execute(
                 "SELECT thread FROM setup_reviews WHERE state IN ('ready','saving','recheck')")}
 
+    def attention(self, secretary):
+        """不调用 _load 的写入恢复，不读取试配内容。实际决定仍须在原会话逐项复核。"""
+        with secretary.lock, self.config.lock:
+            if not secretary.thread_id or secretary.rebuild_state['state'] in ('pending', 'running'):
+                return None
+            with self.config.journal.db() as db:
+                row = db.execute("""SELECT id,event,state,revision,json_extract(preview,'$.mode') AS mode
+                    FROM setup_reviews WHERE thread=? AND state IN ('ready','recheck','saving')""",
+                    (secretary.thread_id,)).fetchone()
+            if not row or self._owner_version(secretary, row['event'], 'completed') is None:
+                return None
+            # 中断在保存前，可由原卡片重新核对。已发布的版本留待原会话恢复凭据。
+            current = self.config.published_revision
+            if row['state'] == 'saving' and current != row['revision']:
+                return None
+            if current != row['revision'] and row['mode'] != 'connect':
+                return None
+            return dict(id=row['id'], event=row['event'], question=row['mode']=='ask')
+
     def _load(self, thread):
         with self.config.journal.db() as db:
             row = db.execute('SELECT * FROM setup_reviews WHERE thread=?',(thread,)).fetchone()

@@ -233,6 +233,32 @@ class Workflows(WorkflowCase):
         self.assertEqual(self.store.mailbox.detail(first['messageId'])['body'],'一号会议室开会')
         self.assertEqual(self.store.mailbox.listing()['pending'],0)
 
+    def test_optional_feedback_respects_previous_choices_and_never_confirms(self):
+        self.enable('writing')
+        original = self.store.read()
+        def options(doc):
+            return next(s['caseBinding'] for s in doc['subscriptions']
+                        if s.get('caseBinding', {}).get('kind')=='event')
+        label = options(original)['confirmLabel']
+        self.assertTrue(options(original).pop('feedback'))
+        # 已安装的旧模板可以继续使用，没有提示也不会偷偷改写订阅。
+        self.store.save(original)
+        self.assertNotIn('feedback', options(self.store.read()))
+        for invalid in ([label], ['重复', '重复'], ['a','b','c','d'], ['a\nb'], None, '填入意见'):
+            trial = self.store.read()
+            options(trial)['feedback'] = invalid
+            with self.assertRaises(ValueError):
+                validate_config(trial)
+        doc = self.store.read()
+        options(doc)['feedback'] = ['补充数量']
+        for sub in doc['subscriptions']:
+            if sub.get('caseBinding'):
+                sub['enabled'] = False
+        self.store.save(doc)
+        self.open('writing')
+        new = self.prepare('writing')
+        self.assertEqual(options(new)['feedback'], ['补充数量'])
+
     def test_custom_template_reuses_capabilities_without_code_or_automatic_updates(self):
         local = self.directory / 'guides' / 'workflows'
         local.mkdir(parents=True)

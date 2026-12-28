@@ -166,6 +166,7 @@
         "caseBinding": {
           "kind": "gitlab",
           "purpose": "checks",
+          "waitingFor": "原流水线更新",
           "sourceId": "{{project}}",
           "includeLogs": "{{logs.setting}}",
           "refType": "branch",

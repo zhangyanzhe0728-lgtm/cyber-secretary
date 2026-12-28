@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 import guide
 from configuration import ConfigurationConflict
 from events import adapters
+from sessions import task_lifecycle
 from sessions.agent_cli import ConnectionIssue
 from sessions.codebuddy import CodeBuddy, PREFIX, ToolExchange
 from sessions.text_session import TextSession
@@ -212,12 +213,19 @@ class Tasks(unittest.TestCase):
         self.cfg.journal.route(doc, event, self.app.main.enqueue)
         question, = until(lambda: self.chat.snapshot()['requests'])
         self.assertFalse(self.cfg.mailbox.listing()['unread'])
+        summary = self.app.click(op='inbox', action='list')
+        self.assertEqual(summary['pending'], 1)
+        item, = summary['items']
+        self.assertEqual((item['reason'], item['target']['provider']), ('authorize', self.chat.provider))
+        self.assertNotIn(question['id'], json.dumps(item))
+        self.assertFalse(self.cfg.mailbox.listing()['total'])
         response = dict(threadId=self.chat.thread_id, turnId=self.chat.turn_id, tool=name, decision='accept')
         for change in (dict(threadId='other'), dict(turnId='next'), dict(tool='x'), dict(decision='always')):
             with self.assertRaises(ValueError):
                 self.chat.respond(question['id'], dict(response, **change))
         self.chat.respond(question['id'], response)
         self.row(event.id)
+        self.assertEqual(self.app.click(op='inbox', action='counts')['pending'], 0)
         self.assertEqual(self.history[-1]['history'], [])
         self.assertEqual(self.cfg.mailbox.listing()['unread'], 1)
         self.assertNotIn(self.turn.token, self.app.agents.turn_bridges)
@@ -226,6 +234,57 @@ class Tasks(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.chat.respond(question['id'], response)
         self.assertFalse(self.app.main.history()['items'])
+
+    def test_revoked_request_can_only_be_declined(self):
+        doc, event, args = self.timer(manual=True)
+        def send(turn, event):
+            self.assertFalse(turn.confirm('send_inbox_message', args))
+            return '未授权'
+        self.action = send
+        self.cfg.journal.route(doc, event, self.app.main.enqueue)
+        question, = until(lambda: self.chat.snapshot()['requests'])
+        self.assertEqual(self.app.click(op='inbox', action='counts')['pending'], 1)
+        doc['subscriptions'][-1]['enabled'] = False
+        self.cfg.save(doc)
+        data = self.app.click(op='inbox', action='list')
+        self.assertEqual(data['pending'], 0)
+        item, = data['items']
+        self.assertEqual((item['section'], item['reason']), ('following', 'revoked'))
+        response = dict(threadId=self.chat.thread_id, turnId=self.chat.turn_id,
+                        tool='send_inbox_message', decision='accept')
+        old = dict(id=question['id'], response=response, selection=self.hub.selection)
+        with self.assertRaisesRegex(AssertionError, '403'):
+            self.app.post('secretary/respond', old)
+        self.assertEqual(self.chat.snapshot()['requests'][0]['id'], question['id'])
+        response['decision'] = 'decline'
+        self.app.post('secretary/respond', old)
+        self.assertEqual(self.row(event.id)['timeline'][1]['status'], 'declined')
+        self.assertEqual(self.cfg.mailbox.listing()['total'], 0)
+
+    def test_other_subscription_cannot_approve_a_request_for_a_revoked_subscription(self):
+        doc, event, args = self.timer(manual=True)
+        args['subscriptionId'] = doc['subscriptions'][-1]['id']
+        doc['subscriptions'].append(dict(doc['subscriptions'][-1], id='also', name='另一条规则'))
+        doc = self.cfg.save(doc)
+        def send(turn, event):
+            self.assertFalse(turn.confirm('send_inbox_message', args))
+            return '未授权'
+        self.action = send
+        self.cfg.journal.route(doc, event, self.app.main.enqueue)
+        question, = until(lambda: self.chat.snapshot()['requests'])
+        self.assertEqual(self.app.click(op='inbox', action='counts')['pending'], 1)
+        doc['subscriptions'][-2]['enabled'] = False
+        self.cfg.save(doc)
+        self.assertEqual(self.app.click(op='inbox', action='counts')['pending'], 0)
+        response = dict(threadId=self.chat.thread_id, turnId=self.chat.turn_id,
+                        tool='send_inbox_message', decision='accept')
+        old = dict(id=question['id'], response=response, selection=self.hub.selection)
+        with self.assertRaisesRegex(AssertionError, '403'):
+            self.app.post('secretary/respond', old)
+        response['decision'] = 'decline'
+        self.app.post('secretary/respond', old)
+        self.assertEqual(self.row(event.id)['timeline'][1]['status'], 'declined')
+        self.assertFalse(self.cfg.mailbox.listing()['total'])
 
     def test_declined_operation_and_no_agent_on_replay(self):
         doc, event, args = self.timer(manual=True)
@@ -363,6 +422,36 @@ class Tasks(unittest.TestCase):
         self.row(self.app.submit('fixture-delegate', '核对会议材料'))
         return delegation(self.app, self)
 
+    def test_failed_task_cannot_restart_after_a_later_message_in_the_same_cycle(self):
+        task = self.delegate()['taskId']
+        child = self.app.agents.sessions[task]
+        report = self.history[-1]['event']
+        with patch.object(CodeBuddy, 'run_turn', side_effect=ConnectionIssue('launch')):
+            self.app.click(op='continueReport', id=report['id'], message='继续核实')
+            until(lambda: self.app.agents.list()[0]['status']=='failed')
+        first, = self.app.agents.list()
+        old = {k:first[k] for k in ('taskId','jobId','status','turnId','queueVersion','cycle')}
+        def send(turn, event):
+            if turn.caller=='secretary':
+                self.chat.agents.call('send_agent_message', dict(taskId=task, requestKey='new', message='新材料'))
+            return '已完成新一轮'
+        self.action = send
+        receipt = self.app.click(op='manualRequest', sourceId='inspect-notes', requestKey='new-request', text='新增材料')
+        self.row(receipt['id'])
+        until(lambda: self.app.agents.list()[0]['status']=='completed')
+        current, = self.app.agents.list()
+        self.assertNotEqual(first['jobId'], current['jobId'])
+        self.assertEqual(first['cycle'], current['cycle'])
+        with self.assertRaisesRegex(AssertionError, '400'):
+            self.app.post('agent-tasks/resolve', dict(old, action='retry', selection=self.hub.selection))
+        binding = {k:current[k] for k in task_lifecycle.KEYS}
+        self.app.click(op='confirmTask', **binding)
+        self.assertFalse(lock_held(child.path))
+        self.app.click(op='reopenTask', **binding)
+        with child.db() as db:
+            self.assertEqual(db.execute('SELECT status FROM jobs WHERE id=?',(first['jobId'],)).fetchone()[0], 'failed')
+        self.assertTrue(lock_held(child.path))
+
     def test_old_delegated_task_controls_cannot_target_a_new_attempt(self):
         task = self.delegate()['taskId']
         child = self.app.agents.sessions[task]
@@ -384,12 +473,35 @@ class Tasks(unittest.TestCase):
             return until(read)
         def resolve(item, action):
             body = {k:item[k] for k in ('taskId','jobId','status','turnId','queueVersion')}
-            return self.app.post('agent-tasks/resolve', dict(body, action=action))
+            return self.app.post('agent-tasks/resolve', dict(body, action=action, cycle=item['cycle'],
+                                                            selection=self.hub.selection))
+
+        def attention():
+            rows = self.app.click(op='inbox', action='list')['items']
+            return [m for m in rows if m.get('target', {}).get('task')==task]
 
         with patch.object(CodeBuddy, 'run_turn', side_effect=execute):
             self.app.click(op='continueReport', id=report['id'], message='继续核实')
             first = status('failed')
             self.assertTrue(paused.is_set() and first['turnId'])
+            problem, = attention()
+            target = problem['target']
+            self.assertEqual((target['provider'], target['job'], target['cycle']),
+                             (self.chat.provider, first['jobId'], first['cycle']))
+            with self.assertRaisesRegex(AssertionError, '409'):
+                resolve(dict(first, cycle=first['cycle']+1), 'retry')
+            doc = self.cfg.read()
+            rule = next(s for s in doc['subscriptions'] if s['id']=='review')
+            rule['enabled'] = False
+            self.cfg.save(doc)
+            with self.assertRaisesRegex(AssertionError, '403'):
+                resolve(first, 'retry')
+            self.assertEqual(status('failed')['jobId'], first['jobId'])
+            self.assertTrue(lock_held(child.path))
+            doc = self.cfg.read()
+            next(s for s in doc['subscriptions'] if s['id']=='review')['enabled'] = True
+            self.cfg.save(doc)
+            self.assertEqual(attention(), [problem])
             with patch.object(child, '_claim', return_value=None):
                 resolve(first, 'retry')
                 with self.assertRaisesRegex(AssertionError, '409'):
@@ -403,6 +515,9 @@ class Tasks(unittest.TestCase):
             self.assertFalse(child.active[1].is_set())
             release.set()
             newer = status('uncertain')
+            pending, = attention()
+            self.assertNotEqual(pending['id'], problem['id'])
+            self.assertEqual(pending['reason'], 'uncertain')
             with self.assertRaisesRegex(AssertionError, '400'):
                 resolve(first, 'skip')
             with self.assertRaisesRegex(AssertionError, '400'):
@@ -410,6 +525,7 @@ class Tasks(unittest.TestCase):
             self.assertEqual(status('uncertain')['turnId'], newer['turnId'])
             resolve(newer, 'skip')
             status('skipped')
+            self.assertEqual(attention(), [])
         self.assertTrue(lock_held(child.path))
 
     def test_delegated_reports_keep_original_assistant_and_lock(self):

@@ -28,6 +28,7 @@ function panel(title,body){
   $('#panel').scrollTop=0;
 }
 function workspaceEnter(view){
+  if($('#workspace-settings').querySelector('button.active'))$('#workspace-settings').open=true;
   if(viewHandlers.has(view)||viewHandlers.has(location.hash.slice(1)))history.replaceState(null,'',location.pathname+location.search+(viewHandlers.has(view)?'#'+view:''));
   document.body.classList.remove('expanded');
   window.scrollTo(0,0);

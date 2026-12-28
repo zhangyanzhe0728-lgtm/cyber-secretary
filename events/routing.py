@@ -58,6 +58,8 @@ class Journal:
               WHERE matches<>'[]';
             CREATE INDEX IF NOT EXISTS pending_delivery ON inbox(source,type,target)
               WHERE state IN ('pending','failed');
+            CREATE INDEX IF NOT EXISTS review_delivery ON inbox(state)
+              WHERE state IN ('held','failed');
             CREATE TABLE IF NOT EXISTS claims(id TEXT PRIMARY KEY, sha TEXT);
             CREATE TABLE IF NOT EXISTS lookups(id TEXT, revision INTEGER, value TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE INDEX IF NOT EXISTS by_event ON lookups(id);
@@ -65,6 +67,8 @@ class Journal:
             CREATE TABLE IF NOT EXISTS versions(revision INTEGER PRIMARY KEY, document TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS receipts(id TEXT, part INTEGER, detail TEXT, PRIMARY KEY(id,part));
             CREATE INDEX IF NOT EXISTS by_receipt_message ON receipts(CAST(json_extract(detail,'$.messageId') AS TEXT));
+            CREATE INDEX IF NOT EXISTS review_receipts ON receipts(id)
+              WHERE json_extract(detail,'$.status') IN ('unknown','failed','rejected');
             CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, task TEXT, job TEXT);
             CREATE TABLE IF NOT EXISTS attempts(id TEXT, name TEXT, state TEXT, detail TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
             ''')
@@ -73,7 +77,18 @@ class Journal:
             db.execute("DELETE FROM claims WHERE id IN (SELECT id FROM inbox WHERE created<unixepoch()-600)")
             db.execute("DELETE FROM reports WHERE id IN (SELECT id FROM inbox WHERE created<unixepoch()-7776000)")
             db.execute("DELETE FROM attempts WHERE at<datetime('now','-90 days')")
-            db.execute("DELETE FROM receipts WHERE id IN (SELECT id FROM inbox WHERE created<unixepoch()-7776000 AND state IN ('queued','historical'))")
+            # 清理交付详情和请求号，未知结果只留一条无正文的核对标记。重启不能因此放开重发。
+            db.execute("""INSERT OR REPLACE INTO receipts(id,part,detail)
+                SELECT r.id,0,CASE WHEN count(json_extract(r.detail,'$.reviewedAt'))=count(*)
+                  THEN json_set('{"status":"unknown","historical":true}', '$.reviewedAt',
+                                max(json_extract(r.detail,'$.reviewedAt')))
+                  ELSE '{"status":"unknown","historical":true}' END
+                FROM receipts r JOIN inbox i ON i.id=r.id
+                WHERE i.created<unixepoch()-7776000 AND i.state IN ('queued','historical')
+                  AND json_extract(r.detail,'$.status')='unknown' GROUP BY r.id""")
+            db.execute("""DELETE FROM receipts WHERE id IN
+                (SELECT id FROM inbox WHERE created<unixepoch()-7776000 AND state IN ('queued','historical'))
+                AND NOT (part=0 AND coalesce(json_extract(detail,'$.historical'),0)=1)""")
             db.execute("""UPDATE inbox SET trace='[]',matches='[]',relation='',error='',state='expired'
                           WHERE created<unixepoch()-7776000 AND state IN ('unmatched','queued','linked','dismissed','historical')""")
 
@@ -331,11 +346,65 @@ class Journal:
         with self.db() as db:
             return dict(db.execute("SELECT source,max(received) FROM inbox GROUP BY source"))
 
+    @staticmethod
+    def uncertain_receipt(db, ident):
+        return bool(db.execute("""SELECT 1 FROM receipts WHERE id=? AND
+                               json_extract(detail,'$.status')='unknown' LIMIT 1""", (ident,)).fetchone())
+
+    def check_delivery(self, ident):
+        with self.db() as db:
+            if self.uncertain_receipt(db, ident):
+                raise ValueError('有交付结果尚未核实，请先查看原目标和事件链路，避免重复发送')
+
+    @staticmethod
+    def receipt_rows(db, ids):
+        # 分条按序号，独立请求按写入顺序。旧库数字形式的普通请求号也可能被存成整数。
+        marks = ','.join('?' for _ in ids)
+        return db.execute(f"""SELECT id,part,detail,rowid FROM receipts WHERE id IN ({marks})
+            ORDER BY CASE WHEN typeof(part)='integer' AND part IS NOT json_extract(detail,'$.requestKey')
+                          THEN part END, rowid""", tuple(ids))
+
+    def delivery_view(self, db, ident):
+        rows = list(self.receipt_rows(db, [ident]))
+        details = [dict(part=r['part'], **json.loads(r['detail'])) for r in rows]
+        version = None
+        if any(r.get('status') in ('unknown','failed','rejected') and not r.get('reviewedAt') for r in details):
+            version = hashlib.sha256(dump([tuple(r) for r in rows]).encode()).hexdigest()
+        return details, version
+
+    def acknowledge_delivery(self, ident, version):
+        """本人核对的是本次看到的整组交付记录。只消除提醒，不更改交付状态或重试权限。"""
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            _, current = self.delivery_view(db, ident)
+            if not current or version != current:
+                raise ValueError('交付记录已更新或已核对，请重新查看回执')
+            db.execute("""UPDATE receipts SET detail=json_set(detail,'$.reviewedAt',CURRENT_TIMESTAMP)
+                WHERE id=? AND json_extract(detail,'$.status') IN ('unknown','failed','rejected')
+                AND json_extract(detail,'$.reviewedAt') IS NULL""", (ident,))
+
     def receipt(self, ident, index, result):
         safe = {k: result[k] for k in ('status','messageId','notice','requestKey','error','errorCode','retryAt',
-                                       'sentAt','replyToMessageId','conversationId','atAll') if k in result}
+                                       'attemptedAt','sentAt','replyToMessageId','conversationId','atAll') if k in result}
         with self.db() as db:
-            db.execute('INSERT OR REPLACE INTO receipts VALUES (?,?,?)', (ident, index, dump(safe)))
+            db.execute('BEGIN IMMEDIATE')
+            if isinstance(index, str):
+                # 分条序号是整数，按请求号交付则保留字符串身份。否则 SQLite 会把 01 与 1 视作同一项。
+                stored = 'key:' + hashlib.sha256(index.encode()).hexdigest()
+                db.execute("""UPDATE OR IGNORE receipts SET part=? WHERE id=? AND part=?
+                              AND json_extract(detail,'$.requestKey')=?""", (stored, ident, index, index))
+                index = stored
+            # 重读相同凭据不改变排列顺序，不撤销本人对该凭据的核对。
+            previous = db.execute('SELECT detail FROM receipts WHERE id=? AND part=?', (ident,index)).fetchone()
+            if previous:
+                prior = json.loads(previous[0])
+                prior.pop('reviewedAt', None)
+                # 去重回放会隐藏首次错误详情。相同尝试的提示文案变化不产生新提醒。
+                if prior == safe or (result.get('deduplicated') is True and safe.get('requestKey')
+                                     and dict(prior, error=None) == dict(safe, error=None)):
+                    return
+            db.execute("""INSERT INTO receipts VALUES (?,?,?)
+                          ON CONFLICT(id,part) DO UPDATE SET detail=excluded.detail""", (ident, index, dump(safe)))
 
 
 class DurableBus:

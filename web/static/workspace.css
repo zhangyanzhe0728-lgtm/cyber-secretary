@@ -14,6 +14,21 @@ aside#sidebar{position:fixed;inset:0 auto 0 0;display:flex;flex-direction:column
 #sidebar nav button:is(.active,:hover),.history-link:hover{background:#ffffff1c;color:white}
 #sidebar .nav-label{margin:14px 0;color:#90b2a3}
 #sidebar .nav-count{background:#ffffff14;color:#d7e9dc}
+#sidebar .brand-mark{color:#ffdf87;border-color:#edc976}
+#sidebar .nav-icon svg,.mail-refresh svg{stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;fill:none;width:19px;height:19px}
+#sidebar #mail-count{background:#f9da82;color:#16382f;border-radius:7px;font-size:12px;line-height:20px;font-weight:650;min-width:20px;padding:0 6px;text-align:center}
+#workspace-settings{margin-top:auto}
+#workspace-settings summary{display:flex;align-items:center;gap:10px;color:#cee2da;list-style:none;font-size:14px;padding:12px 13px;cursor:pointer;border-radius:9px}
+#workspace-settings summary::-webkit-details-marker{display:none}
+#workspace-settings summary:after{content:"";margin:4px 2px 0 auto;transform:rotate(-135deg);width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0}
+#workspace-settings[open] summary:after{transform:rotate(45deg);margin-top:-4px}
+#workspace-settings[open] summary,#workspace-settings summary:hover{background:#ffffff0e;color:white}
+#workspace-settings nav{margin:6px 0}
+#workspace-settings nav button{padding:9px 13px;font-size:13px}
+#workspace-settings .nav-label{margin:14px 0 8px}
+#workspace-settings .history-link{width:100%;font-size:13px}
+#activity-bar .line:has(#inbox){justify-content:space-between}
+.secretary-request:focus,.agent-task:focus,#setup-review:focus,.chat-turn:focus{outline:3px solid #6bab92;outline-offset:3px}
 .history-link{margin-top:auto}
 main{margin:0 auto 0 214px;max-width:1490px;padding:24px clamp(18px,3.6vw,62px) 50px}
 .topline{gap:12px;margin:0 0 23px;font-size:12px}

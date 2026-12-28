@@ -90,8 +90,8 @@
 main:has(#view-secretary-chat:not([hidden])) .topline{position:sticky;top:0;z-index:7;min-height:52px;background:var(--paper)}
 #view-secretary-chat #activity-bar{top:51px}
 #assistant-picker{position:relative;z-index:9;flex:none;margin-left:auto}
-main:not(:has(#view-secretary-chat:not([hidden]))) #assistant-picker{display:none}
-main:has(#view-secretary-chat:not([hidden])) .topline #connection:not(.error):not(.pending){display:none}
+main:not(:has(:is(#view-secretary-chat,#view-inbox):not([hidden]))) #assistant-picker{display:none}
+main:has(:is(#view-secretary-chat,#view-inbox):not([hidden])) .topline #connection:not(.error):not(.pending){display:none}
 #first-flag{display:inline-flex;align-items:center;justify-content:center;gap:10px;border-radius:25px;min-height:38px;background:var(--first-panel,white);border:1px solid var(--edge);color:var(--ink);font-weight:600;font-size:14px;padding:7px 15px}
 #first-flag:before{content:"";width:7px;height:7px;border-radius:50%;background:#85988c}
 #first-flag[data-tone=ready]:before{background:#3eaf7e}
@@ -141,7 +141,7 @@ main:has(#view-secretary-chat:not([hidden])) .topline #connection:not(.error):no
   #assistant-plan{display:none}
   #first-flag{padding:6px 11px;gap:6px;font-size:12px;min-height:38px}
   .topline:has(#assistant-picker) .connection:is(.pending,.error){order:3;flex-basis:100%}
-  main:has(#view-secretary-chat:not([hidden])) .topline{flex-wrap:wrap}
+  main:has(:is(#view-secretary-chat,#view-inbox):not([hidden])) .topline{flex-wrap:wrap}
   #assistant-start button{padding:13px 11px;gap:9px}
   #assistant-start strong{font-size:14px}
   .assistant-next{font-size:12px}

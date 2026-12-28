@@ -1,4 +1,5 @@
 """按轮启动的工具助手。工作台持久保存逻辑会话，助手只接收当轮上下文。"""
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
@@ -169,11 +170,12 @@ class ToolSession(WorkspaceSession, LocalSession):
             finally:
                 self.active_turn = None
 
-    def respond(self, ident, response):
+    def respond(self, ident, response, *, guard=None):
         turn = self.active_turn
         if not turn or not isinstance(ident, str):
             raise ValueError('本次请求已结束')
-        turn.respond(ident, response)
+        with self.lock, guard or nullcontext():
+            turn.respond(ident, response)
 
     def configuration_state(self):
         settings = self.settings()
@@ -184,9 +186,9 @@ class ToolSession(WorkspaceSession, LocalSession):
     def snapshot(self):
         state = super().snapshot()
         with self.lock, self.db() as db:
-            jobs = [dict(row) for row in db.execute("""SELECT id,status,answer,error,turn_id,created_at FROM jobs
+            jobs = [dict(row) for row in db.execute("""SELECT id,status,answer,error,turn_id,created_at,queue_version FROM jobs
                                                        ORDER BY rowid DESC LIMIT 20""")]
-            blocked = db.execute("SELECT id,status,answer,error,turn_id FROM jobs WHERE status='uncertain' ORDER BY rowid LIMIT 1").fetchone()
+            blocked = db.execute("SELECT id,status,answer,error,turn_id,queue_version FROM jobs WHERE status='uncertain' ORDER BY rowid LIMIT 1").fetchone()
             state.update(reviewConnection=not self.meta('toolsConfirmed'),
                          jobs=jobs, blockedJob=dict(blocked) if blocked else None, turnId=self.turn_id,
                          requests=[dict(deepcopy(v), id=k) for k, v in self.requests.items()],

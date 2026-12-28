@@ -63,6 +63,9 @@ CREATE TABLE IF NOT EXISTS sends(
 CREATE TABLE IF NOT EXISTS posts(
  id TEXT PRIMARY KEY, letter TEXT, created TEXT, body TEXT, response TEXT, state TEXT);
 CREATE INDEX IF NOT EXISTS by_subscription ON letters(subscription);
+CREATE INDEX IF NOT EXISTS letter_origin ON letters(origin);
+CREATE INDEX IF NOT EXISTS letter_counts ON letters(unread,updated);
+CREATE INDEX IF NOT EXISTS letter_actions ON letters(id) WHERE state!='done' AND kind!='notice';
 CREATE INDEX IF NOT EXISTS by_letter ON posts(letter);
 CREATE TABLE IF NOT EXISTS responses(
  id TEXT PRIMARY KEY, letter TEXT, created TEXT, request TEXT UNIQUE, signature TEXT,
@@ -147,6 +150,36 @@ class Storage:
         with self.db(True) as db:
             db.execute("DELETE FROM images WHERE unixepoch(created) <= unixepoch()-7*86400")
 
+    @staticmethod
+    def _superseded(db, candidates):
+        # 每个回复可能重投多次，同一封信也可能有新回复。不能只按当前的事件 ID 关联。
+        return {r[0] for r in db.execute("""SELECT o.id FROM outbox o
+            JOIN responses r ON r.id=o.response JOIN letters l ON l.id=r.letter
+            WHERE o.id IN (SELECT value FROM json_each(?)) AND
+              (l.state!='submitted' OR EXISTS
+               (SELECT 1 FROM responses WHERE letter=l.id AND rowid>r.rowid) OR EXISTS
+               (SELECT 1 FROM outbox WHERE response=o.response AND rowid>o.rowid))""",
+            (encode(list(candidates)),))}
+
+    def superseded(self, candidates):
+        if not candidates:
+            return set()
+        with self.db() as db:
+            return self._superseded(db, candidates)
+
+    @contextmanager
+    def guard_retry(self, event_id):
+        """原会话重试和原信重新投递互斥。仅在有对应回执时占用信件写事务。"""
+        with self.db() as db:
+            found = db.execute('SELECT 1 FROM outbox WHERE id=?', (event_id,)).fetchone()
+        if not found:
+            yield
+            return
+        with self.db(True) as db:
+            if self._superseded(db, [event_id]):
+                raise ValueError('原信已处理或回执已重新投递，请核对最新版本')
+            yield
+
     def links(self, event_id):
         with self.db() as db:
             rows = db.execute("""SELECT id,title FROM letters WHERE origin=? OR EXISTS
@@ -230,16 +263,9 @@ class Storage:
         return dict(messageId=ident, status=status)
 
     def listing(self, counts=False):
-        with self.db() as db:
-            row = db.execute("""SELECT count(*) AS total,coalesce(sum(unread),0) AS unread,
-                count(*) FILTER (WHERE state!='done' AND (state!='pending' OR expires='' OR expires>?))
-                AS pending,max(updated) AS changed FROM letters""", (stamp(),)).fetchone()
-            result = dict(row)
-            if not counts:
-                result['items'] = [summary(r) for r in db.execute("""SELECT * FROM letters
-                    ORDER BY state='done',CASE WHEN state IN ('pending','attention','draft')
-                    AND expires>? THEN expires ELSE 'z' END,updated DESC""", (stamp(),))]
-            return result
+        """仅本机信件。工作台还会按原投递目标核对处理状态和独立的会话请求。"""
+        from .listing import read, finish
+        return finish(*read(self, counts), counts)
 
     def detail(self, ident, mark=False, acknowledge=False):
         with self.db(mark or acknowledge) as db:
