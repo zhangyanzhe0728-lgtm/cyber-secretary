@@ -102,7 +102,7 @@ function historyHtml(m,archived=false){
       ${r.attachment?(r.available?cmd('查看截图','mailImage',r.id,'quiet'):'<small>截图已清理</small>'):''}
       <div class="line"><small>${esc(label)}</small>${canRetry?cmd('重新投递','mailRetry',r.id):''}${cmd('查看链路','mailTrace',r.eventId,'quiet')}</div></div>`};
   });
-  const posts=m.posts.map(p=>({at:p.created,html:`<div class="mail-entry${p.sequence?' mail-thread-edition':''}"><div class="mail-meta"><strong>秘书${p.sequence?' · 第 '+esc(p.sequence)+' 版 · '+esc(p.title):''}</strong><time>${moment(p.created)}</time></div><p class="mail-text">${esc(p.body)}</p></div>`}));
+  const posts=m.posts.map(p=>({at:p.created,html:`<div class="mail-entry${p.sequence?' mail-thread-edition':''}" data-edition="${esc(p.sequence)}"><div class="mail-meta"><strong>秘书${p.sequence?' · 第 '+esc(p.sequence)+' 版 · '+esc(p.title):''}</strong><time>${moment(p.created)}</time></div><p class="mail-text">${esc(p.body)}</p></div>`}));
   return [...replies,...posts].sort((a,b)=>a.at.localeCompare(b.at)).map(r=>r.html).join('');
 }
 function threadHtml(m){
@@ -112,7 +112,7 @@ function threadHtml(m){
   const history=historyHtml({...m,replies:pending?m.replies.slice(0,-1):m.replies},true);
   return `<section class="mail-thread" data-thread-version="${esc(m.version)}" data-thread-state="${esc(m.state)}">
     <div class="mail-meta"><strong>第 ${esc(sequence)} 版${confirmed?' · 本人已确认':''}</strong><time>${moment(m.updated)}</time></div>
-    <div class="mail-text mail-thread-body">${bodyText(m.body)}</div>
+    <div class="mail-text mail-thread-body" data-edition="${esc(sequence)}">${bodyText(m.body)}</div>
     ${m.result?`<div class="mail-text mail-thread-result"><strong>办结说明</strong>　${esc(m.result)}</div>`:''}
     ${pending?historyHtml({...m,posts:[],replies:[pending]}):''}
     ${history?`<details id="mail-thread-history"><summary>处理记录</summary>${history}</details>`:''}
@@ -182,7 +182,8 @@ function renderDetail(){
     ${body}
     ${m.target?`<div class="line mail-review">${attention.link(m)}</div>`:''}
     ${reply?`<div class="mail-reply">${reply}</div>`:''}
-    <footer class="line">${cmd('查看来源 ↗','mailTrace',m.originEventId,'quiet')}
+    <footer class="line">${cmd('送达记录','checkEvent',m.latestEventId||m.originEventId,'quiet')}
+      ${cmd('查看来源 ↗','mailTrace',m.originEventId,'quiet')}
       ${m.relatedEventIds.map((v,i)=>cmd('关联事件 '+(i+1)+' ↗','mailTrace',v,'quiet')).join('')}
       ${cmd('原订阅','mailSource',m.originSubscriptionId,'quiet')}
       <details><summary>事项标识</summary><small>${esc(m.caseKey)}</small></details>
@@ -435,8 +436,26 @@ actions.mailNotifications=async()=>{
   test.onclick=()=>update(true);
 };
 actions.mailRules=()=>filterBy('inbox',{source:config.sources.find(s=>s.kind==='inbox')?.id||'',type:'inbox.responded'});
-actions.mailLink=id=>{
+let requestedEdition;
+function locateEdition(id,edition){
+  if(!edition||pane.hidden||selected!==id||letter?.id!==id)return;
+  const entry=[...detail.querySelectorAll('[data-edition]')].find(el=>el.dataset.edition===edition);
+  if(!entry)return toast('未找到对应版次，请核对原信的处理记录。',true);
+  const history=entry.closest('details');
+  if(history)history.open=true;
+  entry.tabIndex=-1;
+  entry.focus({preventScroll:true});
+  entry.scrollIntoView({block:'center'});
+}
+actions.mailLink=(id,b)=>{
+  const edition=b?.closest('[data-mail-version]')?.dataset.mailVersion;
+  if(b?.closest('.delivery-check')&&!$('#view-inbox').hidden&&id===selected&&letter?.id===id){
+    $('#panel').close();
+    locateEdition(id,edition);
+    return;
+  }
   if(!leave())return;
+  requestedEdition=edition;
   $('#panel').close();target=id;filter='all';navigate('inbox');
 };
 inputRenderers.set('inbox.responded',d=>[esc(d.title),esc(d.choice||d.text||
@@ -444,8 +463,9 @@ inputRenderers.set('inbox.responded',d=>[esc(d.title),esc(d.choice||d.text||
   cmd('查看原信','mailLink',d.messageId,'quiet')].join(' · '));
 viewHandlers.set('inbox',()=>{
   if(editing&&!target)return;
-  const id=target||selected,mark=!!target;target='';
-  action(()=>load(id,mark,true));
+  const id=target||selected,mark=!!target,edition=requestedEdition;
+  target='';requestedEdition=undefined;
+  action(async()=>{await load(id,mark,true);locateEdition(id,edition)});
 });
 const direct=()=>{
   const match=location.hash.match(/^#inbox(?:\/([a-f0-9]{32}))?$/);

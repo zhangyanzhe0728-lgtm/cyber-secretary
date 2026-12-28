@@ -107,7 +107,7 @@ def _receipt(ident, version, status):
 
 
 def write(box, subscription, origin, source, *, purpose, case_key, request_key, title, body, state, expected,
-          resource_version='', confirm_label='', event=None):
+          resource_version='', confirm_label='', event=None, writer=None):
     """首次创建或以已读取的版本追加一次。重试返回原写入凭据，不重复发信。"""
     subscription, origin, source = field(subscription), field(origin, 500), field(source, 500)
     purpose, case_key, request_key = field(purpose, 80), field(case_key, 500), field(request_key, 500)
@@ -167,6 +167,9 @@ def write(box, subscription, origin, source, *, purpose, case_key, request_key, 
                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                    (ident, seq, version, origin, request_key, resource_version, confirm_label, title,
                     body, state, now, result))
+        # 反馈可以命中另一条订阅。归属原信的版本和实际执行写入的订阅需分别记录。
+        if writer and writer != subscription:
+            db.execute('INSERT INTO update_receipts VALUES (?,?,?,?,?)', (origin, ident, now, writer, version))
         db.execute('INSERT INTO sends VALUES (?,?,?,?)', (subscription, request_key, signature, ident))
     box.notify(ident, now)
     return _receipt(ident, version, state)

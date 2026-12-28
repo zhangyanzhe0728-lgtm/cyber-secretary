@@ -243,6 +243,50 @@ class ConversationCase(WorkspaceCase):
 
 
 class ConversationSetup(ConversationCase):
+    def test_new_job_uses_tools_saved_while_maintaining_the_connection(self):
+        doc=self.store.read()
+        doc['secretary']['enabled']=True
+        self.store.save(doc)
+        self.session.thread_id=None
+        seen=[]
+
+        def maintain(settings):
+            self.assertNotIn(INBOX, str(settings['mcpServers']))
+            self.store.save(prepare(self.store.read(),example()))
+            self.assertEqual(self.manual()['state'],'queued')
+
+        def receive(job,settings):
+            seen.extend(t['name'] for t in settings['mcpServers']['events']['_extensions'])
+            self.session.stopping.set()
+
+        with patch.object(self.session,'maintain_thread',side_effect=maintain), \
+                patch.object(self.session,'process_job',side_effect=receive), \
+                patch.object(self.session.wakeup,'wait',side_effect=lambda _: self.session.stopping.set()):
+            self.session.run()
+        self.assertIn(INBOX,seen)
+
+    def test_disable_during_maintenance_keeps_new_job_pending(self):
+        doc=prepare(self.store.read(),example())
+        doc['secretary']['enabled']=True
+        self.store.save(doc)
+        self.session.thread_id=None
+        received=[]
+
+        def disable(settings):
+            received.append(self.manual()['id'])
+            current=self.store.read()
+            current['secretary']['enabled']=False
+            self.store.save(current)
+
+        with patch.object(self.session,'maintain_thread',side_effect=disable), \
+                patch.object(self.session,'process_job',side_effect=lambda *_: self.session.stopping.set()) as send, \
+                patch.object(self.session.wakeup,'wait',side_effect=lambda _: self.session.stopping.set()):
+            self.session.run()
+        send.assert_not_called()
+        self.assertEqual(len(received),1)
+        with self.session.db() as db:
+            self.assertEqual(db.execute('SELECT status FROM jobs WHERE id=?',received).fetchone()[0],'pending')
+
     def test_capability_guide_is_owner_only_and_does_not_create_drafts(self):
         self.turn()
         before=self.store.read()

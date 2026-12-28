@@ -197,6 +197,8 @@ class AgentTasks:
                     session = engine.open_session(config, self.directory / task['id'])
                 else:
                     session = self.session_factory(config, self.directory / task['id'])
+                    # 模板保留受托会话的连接和原生写锁，接单则服从发起工作台的实时开关。
+                    session.workspace_config = self.config
                 session.caller_context = {'taskId': task['id'], 'callerTaskId': task['caller_id'],
                                           'callerThreadId': task['caller_thread_id'], 'callerJobId': task['caller_job_id']}
                 session.identity_task_id = task['id']

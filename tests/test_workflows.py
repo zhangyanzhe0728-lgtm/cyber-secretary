@@ -231,6 +231,17 @@ class Workflows(WorkflowCase):
         done = self.write(confirmed, '替换正文', state='done')
         self.assertEqual(done['messageId'], first['messageId'])
         self.assertEqual(self.store.mailbox.detail(first['messageId'])['body'],'一号会议室开会')
+        box = self.store.mailbox
+        ident = box.detail(first['messageId'])['latestEventId']
+        matched = [s['id'] for s in self.store.journal.matched(ident)]
+        latest, = box.deliveries(ident, matched)
+        self.assertTrue(latest['confirmed'])
+        self.assertEqual(latest['seq'], 4)
+        # 旧版保存请求键与本人回执，但没有单独的执行订阅列。
+        with box.db(True) as db:
+            db.execute('DELETE FROM update_receipts WHERE event=?',(ident,))
+        self.assertEqual(box.deliveries(ident, ['other', *matched]), [latest])
+        self.assertIsNone(box.deliveries(ident, ['other'])[0]['subscription'])
         self.assertEqual(self.store.mailbox.listing()['pending'],0)
 
     def test_optional_feedback_respects_previous_choices_and_never_confirms(self):

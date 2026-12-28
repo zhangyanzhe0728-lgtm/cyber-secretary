@@ -345,6 +345,10 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     await capture('saved');
     await click('setupSubs');
     const source=subs.find(s=>s.match.type==='manual.request');
+    const deliveryToggle=page.locator(`#subscription-list [data-op=checkSub][data-key="${source.id}"]`);
+    await deliveryToggle.click();
+    await page.getByText('这段时间没查到接收记录',{exact:true}).waitFor();
+    await deliveryToggle.click();
     const edit=page.locator(`#subscription-list [data-op=editSub][data-key="${source.id}"]`);
     await edit.click();
     assert.ok(await page.locator('#wizard #origin').isDisabled());
@@ -385,6 +389,13 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     await state('attention');
     assert.ok((await mail.innerText()).includes('周三上午'));
     const id=await row.getAttribute('data-key');
+    await mail.locator('[data-op=checkEvent]').click();
+    const progress=page.locator('#panel .delivery-check');
+    await progress.getByText('已送达你的站内信',{exact:true}).waitFor();
+    assert.equal(await progress.locator('[data-op=mailLink]').getAttribute('data-key'),id);
+    await progress.locator('.check-records summary').click();
+    assert.match(await progress.innerText(),/第 1 版/);
+    await page.click('#panel [data-close=panel]');
     const mine=async n=>page.waitForFunction(n=>document.querySelector('#mail-count').textContent===String(n),n);
     await mine(1);
     assert.equal(await row.evaluate(el=>el.closest('section').dataset.section),'mine');
@@ -399,6 +410,10 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     assert.equal(await mail.locator('#mail-thread-confirm').count(),0);
     await feedback('三点');await state('attention');
     assert.ok((await mail.innerText()).includes('周三下午三点'));
+    await mail.locator('[data-op=checkEvent]').click();
+    await progress.locator('[data-op=mailLink]').waitFor();
+    assert.match(await progress.innerText(),/第 3 版/);
+    await page.click('#panel [data-close=panel]');
     await mail.locator('#mail-thread-history summary').first().click();
     assert.ok((await mail.innerText()).includes('周三上午'));
     await snap(prefix+'history');
@@ -409,6 +424,18 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     assert.equal(await row.getAttribute('data-key'),id);
     assert.equal(await mail.locator('#mail-compose').count(),0);
     assert.ok((await mail.locator('.mail-thread-body').first().innerText()).includes('周三下午三点'));
+    await mail.locator('[data-op=checkEvent]').click();
+    await progress.getByText('已送达你的站内信',{exact:true}).waitFor();
+    assert.match(await progress.innerText(),/第 3 版 · 本人已确认/);
+    assert.doesNotMatch(await progress.innerText(),/第 4 版/);
+    await progress.locator('[data-op=mailLink]').click();
+    await page.waitForSelector('#panel',{state:'hidden'});
+    // 从初次收件回看第一稿。办结记录仍指向本人确认的第三稿。
+    await mail.locator('footer [data-op=mailTrace]').first().click();
+    await page.locator('#panel [data-op=checkEvent]').first().click();
+    await progress.locator('[data-op=mailLink]').click();
+    await page.waitForFunction(()=>document.activeElement?.dataset.edition==='1');
+    assert.match(await mail.locator('[data-edition="1"]').first().innerText(),/周三上午/);
     await page.click('nav [data-view=secretary-chat]');
     await click('workflowPause');
     await click('workflowBack');

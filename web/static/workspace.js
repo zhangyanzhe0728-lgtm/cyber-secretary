@@ -106,7 +106,7 @@ function renderSources(){
       {'接收会话':c.conversations.map(x=>x.name||x.id).join('、'),'账号':accountName(config.dingtalk.accounts.find(a=>a.id===c.accountId)),'接收方式':'实时推送'+(conn?.channels?.user_im_message_reaction_group?' · 表情回应'+({connected:'正常',error:'异常'}[conn.channels.user_im_message_reaction_group]||'连接中'):'')}:
       s.kind==='timer'?schedules.details(c):
       Object.fromEntries(Object.entries(c).map(([k,v])=>[registry.sources[s.kind]?.settings[k]?.[0]||k,v]));
-    return `<article class="sheet"><header><div><h2>${esc(s.name)}</h2><small>${esc(s.id)}${cmd('复制标识','copy',s.id,'quiet')}</small></div>
+    return `<article class="sheet" data-source-id="${esc(s.id)}"><header><div><h2>${esc(s.name)}</h2><small>${esc(s.id)}${cmd('复制标识','copy',s.id,'quiet')}</small></div>
     ${pill(builtin?'内置':s.kind==='manual'?'手动请求':s.kind==='timer'&&schedules.finished(s)?'已结束':conn?.state==='connected'?'连接正常':conn?.state==='paused'?'订阅已暂停':conn?.state==='error'?'连接异常':'连接中',conn?.error?'error':'ok')}</header>
     <div class="columns">${Object.entries(fields).map(([k,v])=>`<div><small>${esc(k)}</small>${esc(v)}</div>`).join('')}</div>
     ${conn?.error?`<p class="form-error">${esc(conn.error)}</p>`:''}

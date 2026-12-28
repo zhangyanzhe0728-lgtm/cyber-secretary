@@ -14,6 +14,7 @@ from events.routing import conflict
 from integrations.external import invoke
 from inbox import api as inbox_api
 from .attention import overview
+from .delivery import delivery_check, task_origin
 from sessions.dispatch import dispatch, mask
 from integrations.dingtalk_images import verified_download
 from configuration import ConfigurationConflict, validate_config, assess_sample, missing_tools
@@ -151,7 +152,7 @@ def activity(config, secretary, agents, closed_limit=100):
     return dict(events=rows,jobs=jobs,tasks=tasks,moreClosed=more)
 
 
-def detail(journal, ident, secretary):
+def detail(journal, ident, secretary, agents=None):
     with journal.db() as db:
         item = db.execute("""SELECT trace,id,source,type,revision,state,received,error,origin,target
                              FROM inbox WHERE id=?""",(ident,)).fetchone()
@@ -168,6 +169,10 @@ def detail(journal, ident, secretary):
         target = event.pop('target') or 'secretary'
         chats = getattr(secretary, 'conversations', None)
         session = chats.sessions.get(target[5:]) if chats and target.startswith('chat/') else secretary
+        if event['type'] == 'agent.report' and target != 'secretary' and not target.startswith('chat/'):
+            # 下级回报的来源是上级事项内的局部轮次，先定位到事件日志中的原消息。
+            event['origin'] = task_origin(agents, target, event['origin'])
+            session = None
         status = None
         if session:
             with session.db() as db:
@@ -407,6 +412,9 @@ def workspace(data, config, secretary, agents, messenger):
         task=agents.task(data['taskId'])
         info=agents.snapshot(task,read_only=True)
         info['rounds']=task_rounds(agents,dict(task,confirmed=bool(task['completion'])))
+        if task['caller_id'] != 'secretary':
+            info['rounds'] = [dict(r, origin=task_origin(agents, task['caller_id'], r['origin']))
+                              for r in info['rounds']]
         return info
     if method in ('confirmTask','reopenTask'):
         from sessions import task_lifecycle
@@ -491,8 +499,10 @@ def workspace(data, config, secretary, agents, messenger):
         return simulate(config,data)
     if method == 'activity':
         return activity(config,secretary,agents,data.get('closedLimit',100))
+    if method == 'deliveryCheck':
+        return delivery_check(config, secretary, data, agents)
     if method == 'trace':
-        return dict(detail(journal,data['id'],secretary), letters=config.mailbox.links(data['id']))
+        return dict(detail(journal,data['id'],secretary,agents), letters=config.mailbox.links(data['id']))
     if method == 'acknowledgeDelivery':
         if set(data) != {'op','id','version'} or not isinstance(data['id'], str):
             raise ValueError('需要核对原事件及当前交付记录')

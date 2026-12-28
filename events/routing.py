@@ -54,6 +54,9 @@ class Journal:
               state TEXT, trace TEXT, matches TEXT, payload TEXT, error TEXT, origin TEXT,
               relation TEXT, target TEXT, fingerprint TEXT, created INTEGER DEFAULT (unixepoch()));
             CREATE INDEX IF NOT EXISTS relations ON inbox(relation,created);
+            CREATE INDEX IF NOT EXISTS delivery_window ON inbox(source,type,julianday(received),id)
+              WHERE state!='expired';
+            CREATE INDEX IF NOT EXISTS delivery_origin ON inbox(origin) WHERE origin IS NOT NULL;
             CREATE INDEX IF NOT EXISTS matched_source_revision ON inbox(source,revision,type)
               WHERE matches<>'[]';
             CREATE INDEX IF NOT EXISTS pending_delivery ON inbox(source,type,target)
@@ -71,6 +74,7 @@ class Journal:
               WHERE json_extract(detail,'$.status') IN ('unknown','failed','rejected');
             CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, task TEXT, job TEXT);
             CREATE TABLE IF NOT EXISTS attempts(id TEXT, name TEXT, state TEXT, detail TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
+            CREATE INDEX IF NOT EXISTS attempts_by_event ON attempts(id);
             ''')
             # 删除过期的处理明细，保留最小去重键和在途记录。
             db.execute("DELETE FROM lookups WHERE at<datetime('now','-90 days')")
@@ -383,7 +387,7 @@ class Journal:
                 WHERE id=? AND json_extract(detail,'$.status') IN ('unknown','failed','rejected')
                 AND json_extract(detail,'$.reviewedAt') IS NULL""", (ident,))
 
-    def receipt(self, ident, index, result):
+    def receipt(self, ident, index, result, *, total_parts=None):
         safe = {k: result[k] for k in ('status','messageId','notice','requestKey','error','errorCode','retryAt',
                                        'attemptedAt','sentAt','replyToMessageId','conversationId','atAll') if k in result}
         with self.db() as db:
@@ -399,10 +403,14 @@ class Journal:
             if previous:
                 prior = json.loads(previous[0])
                 prior.pop('reviewedAt', None)
+                prior.pop('totalParts', None)
                 # 去重回放会隐藏首次错误详情。相同尝试的提示文案变化不产生新提醒。
                 if prior == safe or (result.get('deduplicated') is True and safe.get('requestKey')
                                      and dict(prior, error=None) == dict(safe, error=None)):
                     return
+            # 只使用实际发送器的分条计划。第一条之后中断也能区分部分与完整交付。
+            if total_parts is not None:
+                safe['totalParts'] = total_parts
             db.execute("""INSERT INTO receipts VALUES (?,?,?)
                           ON CONFLICT(id,part) DO UPDATE SET detail=excluded.detail""", (ident, index, dump(safe)))
 

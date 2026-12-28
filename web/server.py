@@ -291,6 +291,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                          '/connections.js': ('connections.js', 'text/javascript'),
                          '/session-settings.js': ('session-settings.js', 'text/javascript'),
                          '/runtime.js': ('runtime.js', 'text/javascript'),
+                         '/delivery.js': ('delivery.js', 'text/javascript'),
                          '/style.css': ('style.css', 'text/css')}
                 for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','attention.js','inbox.js','reports.js','connectors.js','choices.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css','model-api.js','model-api.css','schedule.js','schedule.css','workflows.js','workflows.css','examples.js','examples.css'):
                     files['/'+name]=(name, 'text/css' if name.endswith('.css') else 'text/javascript')
@@ -329,7 +330,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 if not isinstance(document, dict):
                     raise ValueError('请求正文必须为对象')
                 if (path in ('/api/model-api','/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond','/api/agent-tasks/resolve') or (path == '/api/workspace'
-                        and document.get('op') in ('inbox', 'acknowledgeDelivery', 'connections', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask', 'stop'))):
+                        and document.get('op') in ('inbox', 'deliveryCheck', 'acknowledgeDelivery', 'connections', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask', 'stop'))):
                     if (self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')
                             or self.headers.get('Sec-Fetch-Site') != 'same-origin'):
                         raise PermissionError('仅允许从本机工作台提交')

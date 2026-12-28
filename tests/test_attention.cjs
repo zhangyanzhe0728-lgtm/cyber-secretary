@@ -175,6 +175,11 @@ module.exports=async({url,page,snap,get,errors,scratch})=>{
     const panel=page.locator('#panel');
     const checked=panel.getByText('我已核对，不再提醒',{exact:true});
     await checked.waitFor();
+    await panel.locator('[data-op=checkEvent]').click();
+    await panel.getByText('暂时无法确认是否送达',{exact:true}).waitFor();
+    assert.doesNotMatch(await panel.innerText(),/重新发送|重试入队|重试未发送/);
+    await panel.locator('.check-links [data-op=mailTrace]').click();
+    await checked.waitFor();
     assert.match(await panel.innerText(),/第 4 条[^\n]*合成记录 4/);
     assert.doesNotMatch(await panel.innerText(),/重试入队|重试未发送/);
     page.once('dialog',d=>d.dismiss());await checked.click();

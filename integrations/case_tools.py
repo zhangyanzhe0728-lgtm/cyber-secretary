@@ -314,4 +314,4 @@ def update_case(context, args):
             purpose=binding['purpose'], case_key=key, request_key=digest([sub['id'], key, stable]),
             title=field(args['title'], 120), body=field(args['body'], 16000), state=args['state'],
             expected=facts['expected'], resource_version=version,
-            confirm_label=facts['confirmLabel'], event=reply)
+            confirm_label=facts['confirmLabel'], event=reply, writer=sub['id'])

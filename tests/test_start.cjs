@@ -15,6 +15,7 @@ async function start(){
   const groups=process.argv.includes('--group-watch'),guidance=process.argv.includes('--guidance');
   const buddy=process.argv.includes('--codebuddy');
   const attention=process.argv.includes('--attention');
+  const delivery=process.argv.includes('--delivery');
   const direct=process.argv.includes('--model-api');
   const reminders=process.argv.includes('--reminders');
   const workflows=process.argv.includes('--workflows');
@@ -27,7 +28,8 @@ async function start(){
   const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
     {cwd:root,stdio:['pipe','pipe','inherit'],windowsHide:true,env:{...process.env,
       SECRETARY_UI_CONTROL:'stdin',
-      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:direct?'empty':buddy?'codebuddy':reminders||workflows||attention?'both':first,
+      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:direct?'empty':buddy?'codebuddy':reminders||workflows||attention||delivery?'both':first,
+      SECRETARY_UI_DELIVERY:delivery?'1':'0',
       SECRETARY_UI_ATTENTION:attention?'1':'0',
       SECRETARY_UI_REMINDERS:reminders?'1':'0',
       SECRETARY_UI_WORKFLOWS:workflows?'1':'0',
@@ -61,6 +63,10 @@ async function start(){
       if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false,animations:'disabled'});
     };
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    if(delivery){
+      await require('./test_delivery.cjs')({url,page,snap,get,errors});
+      return;
+    }
     if(examples){
       await require('./test_examples.cjs')({url,page,snap,get,errors,first,guidance,modelPort});
       return;
@@ -630,6 +636,12 @@ async function start(){
     await page.waitForSelector('#secretary-requests button');
     assert.ok(await page.locator('#owner-steer').isHidden());
     assert.match(await page.innerText('#secretary-requests'),/写入本机站内信/);
+    await require('./open_settings.cjs')(page);
+    await page.click('nav [data-view=subscriptions]');
+    await page.click('[data-op=checkSub][data-key=check-doc]');
+    await page.getByText('正在等你确认',{exact:true}).waitFor();
+    await page.click('.delivery-check [data-op=checkJob]');
+    await page.waitForFunction(()=>document.activeElement?.classList.contains('secretary-request'));
     await page.locator('#secretary-requests button').filter({hasText:'允许本次'}).click();
     await page.waitForSelector('#secretary-turn-13 .chat-answer');
     await page.click('[data-tab=tasks]');

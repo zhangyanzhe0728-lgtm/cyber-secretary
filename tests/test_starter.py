@@ -33,16 +33,19 @@ def example(name='minutes'):
 class PlanTests(unittest.TestCase):
     def test_all_examples_are_offline_and_additive(self):
         base = initial_config()
-        for name in ('minutes', 'weekly', 'pipeline'):
+        paths = sorted((guide.ROOT / 'examples').glob('*.json'))
+        self.assertTrue(paths)
+        for path in paths:
             before = deepcopy(base)
-            plan = example(name)
+            plan = example(path.stem)
             doc = guide.prepare(base, plan)
             self.assertEqual(base, before)
+            self.assertEqual([s['id'] for s in doc['subscriptions']],
+                             [s['id'] for s in before['subscriptions'] + plan['subscriptions']])
             self.assertEqual(doc, guide.prepare(doc, plan))
             result = guide.inspect_plan(doc, plan)
             self.assertEqual(len(result['samples']), len(plan['samples']))
             base = doc
-        self.assertEqual(len(base['subscriptions']), 5)
         self.assertFalse(base['secretary']['enabled'])
 
     def test_bad_samples_and_missing_tools(self):

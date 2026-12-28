@@ -222,7 +222,7 @@ class Mailbox(Storage):
                 return dict(messageId=msg['id'], status='existing')
             if msg['state'] in ('draft','done') or row['confirmation']:
                 raise ValueError('请先处理当前草稿或查看本次确认结果')
-            updated = post(db, msg['id'], row['id'], body, state)
+            updated = post(db, msg['id'], row['id'], body, state, event_id=event['id'], subscription=subscription)
             db.execute('INSERT INTO sends VALUES (?,?,?,?)', (subscription, key, signature, msg['id']))
         self.notify(msg['id'], updated)
         return dict(messageId=msg['id'], status=state)

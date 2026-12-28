@@ -154,7 +154,7 @@ class DingTalkMessages:
                     messageId=message_id,content=part,requestKey=f"origin:{origin['eventId']}:{index}"),
                     'secretary', doc['secretary']['availableTools'], origin['accountId'], retry=retry)
             receipts.append(result)
-            self.config.journal.receipt(ident,index,result)
+            self.config.journal.receipt(ident,index,result,total_parts=len(parts))
             if result['status'] not in ('delivered','sent','success'):
                 break
         return dict(total=len(parts),receipts=receipts)

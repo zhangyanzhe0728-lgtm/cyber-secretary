@@ -87,6 +87,10 @@ CREATE TABLE IF NOT EXISTS thread_versions(
  body TEXT NOT NULL, state TEXT NOT NULL, created TEXT NOT NULL, result TEXT NOT NULL, reply TEXT UNIQUE,
  PRIMARY KEY(letter,seq), UNIQUE(letter,request));
 CREATE INDEX IF NOT EXISTS thread_origin ON thread_versions(origin);
+CREATE TABLE IF NOT EXISTS update_receipts(
+ event TEXT NOT NULL, letter TEXT NOT NULL, created TEXT NOT NULL, subscription TEXT, version TEXT);
+CREATE INDEX IF NOT EXISTS event_updates ON update_receipts(event,letter,version);
+CREATE INDEX IF NOT EXISTS letter_updates ON update_receipts(letter);
 """
 
 
@@ -105,10 +109,11 @@ def latest(db, message):
     return one(db, 'SELECT * FROM responses WHERE letter=? ORDER BY rowid DESC LIMIT 1', message)
 
 
-def post(db, message, response, body, state):
+def post(db, message, response, body, state, *, event_id, subscription=None):
     now = stamp()
     db.execute('INSERT INTO posts VALUES (?,?,?,?,?,?)', (uid(), message, now, body, response, state))
     db.execute('UPDATE letters SET updated=?,unread=1,state=? WHERE id=?', (now, state, message))
+    db.execute('INSERT INTO update_receipts VALUES (?,?,?,?,NULL)', (event_id, message, now, subscription))
     return now
 
 
@@ -190,6 +195,33 @@ class Storage:
                 (event_id,event_id,event_id,event_id))
             return [dict(row) for row in rows]
 
+    def deliveries(self, event_id, matches=()):
+        """只认本次写信或更新原信的事务凭据。提及、关联、提交回执均不代表已交付。"""
+        with self.db() as db:
+            rows = db.execute("""
+                SELECT id,subscription,created,0 AS seq,0 AS confirmed,NULL AS request,NULL AS case_key,
+                       NULL AS reply,0 AS position FROM letters WHERE origin=? AND kind!='thread'
+                UNION ALL
+                SELECT l.id,coalesce(u.subscription,CASE WHEN p.reply IS NULL THEN l.subscription END),
+                       v.created,v.seq,v.state='done' AND v.label!='',v.request,l.case_key,p.reply,v.seq
+                    FROM thread_versions v
+                    LEFT JOIN thread_versions p ON p.letter=v.letter AND p.seq=v.seq-1
+                    LEFT JOIN update_receipts u ON u.event=v.origin AND u.letter=v.letter AND u.version=v.version
+                    JOIN letters l ON l.id=v.letter WHERE v.origin=?
+                UNION ALL
+                SELECT l.id,u.subscription,u.created,NULL,0,NULL,NULL,NULL,u.rowid FROM update_receipts u
+                    JOIN letters l ON l.id=u.letter WHERE u.event=? AND u.version IS NULL
+                ORDER BY created DESC,position DESC""", (event_id, event_id, event_id))
+            result = []
+            for row in rows:
+                receipt = {k: row[k] for k in ('id','subscription','created','seq','confirmed')}
+                if row['reply'] and not receipt['subscription']:
+                    # 旧版只保存了版本请求键，不能把反馈轮的交付算给原信创建者。
+                    receipt['subscription'] = next((sid for sid in matches
+                        if digest([sid, row['case_key'], row['reply']]) == row['request']), None)
+                result.append(receipt)
+            return result
+
     def attachment(self, db, ident):
         row = db.execute("""SELECT * FROM images WHERE id=? AND
                            unixepoch(created)>unixepoch()-7*86400""", (ident,)).fetchone()
@@ -249,6 +281,7 @@ class Storage:
                                       related=? WHERE id=?""", (title, body + '\n\n【此前提醒】\n', now,
                                                                encode([*related, origin]), ident))
                         status = 'updated'
+                        db.execute('INSERT INTO update_receipts VALUES (?,?,?,?,NULL)', (origin, ident, now, subscription))
             else:
                 if deadline and deadline <= now:
                     raise ValueError('行动时段已结束，不能创建过期待办')
@@ -298,4 +331,9 @@ class Storage:
             if info['kind'] == 'thread':
                 from .threads import add_detail
                 add_detail(db, item)
+            else:
+                last = db.execute('SELECT event FROM update_receipts WHERE letter=? ORDER BY rowid DESC LIMIT 1',
+                                  (ident,)).fetchone()
+                if last:
+                    item['latestEventId'] = last[0]
             return item

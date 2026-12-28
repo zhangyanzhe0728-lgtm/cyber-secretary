@@ -311,6 +311,7 @@ class CodexConnection:
 class CodexSession(CodexConnection, WorkspaceSession):
     def __init__(self, config, directory):
         super().__init__(config)
+        self.workspace_config = config
         self.initialize_log(directory)
         self.first_use = FirstUse(CodexConnection(config, self.stopping))
         self.thread_id = self.meta('threadId')
@@ -707,6 +708,10 @@ class CodexSession(CodexConnection, WorkspaceSession):
             if not db.execute('UPDATE jobs SET status="running",steps="[]",timeline="[]",answer="",execution_config=? WHERE id=? AND status="pending"',
                               (json.dumps(request, ensure_ascii=False), job['id'])).rowcount:
                 return
+            # 连接、账号核对或获取队列写锁期间仍可能停用。提交前原样保留排队记录。
+            if not self.workspace_config.secretary_enabled:
+                db.rollback()
+                return
         result = self.rpc('turn/start', params)
         self.turn_id = result['turn']['id']
         request['acceptedTurnId'] = self.turn_id
@@ -837,12 +842,18 @@ class CodexSession(CodexConnection, WorkspaceSession):
                 uncertain = db.execute('SELECT 1 FROM jobs WHERE status="uncertain" LIMIT 1').fetchone()
             if uncertain:
                 self.state, self.error = 'error', '存在结果待确认的事件，已暂停提交后续事件；请检查秘书原会话'
-            if not settings['enabled'] or job is None or uncertain:
+            if not settings['enabled'] or job is None or uncertain or not self.workspace_config.secretary_enabled:
                 self.wakeup.wait(0.5)
                 self.wakeup.clear()
                 continue
-            self.state, self.error = 'working', ''
             try:
+                # 维护连接期间可能刚刚启用了新配置并收到第一条事件。
+                # 取到任务后再读一次，使本轮工具和开关至少包含入队前的变更。
+                settings = self.settings()
+                if not settings['enabled']:
+                    self.state = 'idle'
+                    continue
+                self.state, self.error = 'working', ''
                 self.process_job(job, settings)
                 self.state = 'idle'
             except ConfigurationPending as exc:

@@ -426,9 +426,12 @@ def respond(session, method, params, timeout=None):
         return dict(turn=dict(id=turn))
     if event['type']=='manual.request':
         bridge_call(session,'get_event_definition',type='manual.request')
-        bridge_call(session,'inspect_note',callerTaskId='secretary',callerThreadId=session.thread_id,
-                    message='核对项目交付清单',requestKey='task-'+turn)
-        args=dict(kind='notice',purpose='note',title='核对进度',caseKey=turn,requestKey=turn,body='已提交清单核对任务。')
+        if os.environ.get('SECRETARY_UI_DELIVERY')=='1':
+            args=dict(kind='notice',purpose='fixture',title='事件通知',caseKey=turn,requestKey=turn,body=event['data']['text'])
+        else:
+            bridge_call(session,'inspect_note',callerTaskId='secretary',callerThreadId=session.thread_id,
+                        message='核对项目交付清单',requestKey='task-'+turn)
+            args=dict(kind='notice',purpose='note',title='核对进度',caseKey=turn,requestKey=turn,body='已提交清单核对任务。')
         session.requests['0']=dict(id=0,method='mcpServer/elicitation/request',params={
             'threadId':session.thread_id,'turnId':turn,'serverName':'secretary_events','mode':'form',
             '_meta':dict(codex_approval_kind='mcp_tool_call',tool_name='send_inbox_message',tool_params=args,
@@ -476,7 +479,8 @@ def approve(session,message):
     assert message['id']==0 and message['result']==dict(action='accept',content={})
     result=bridge_call(session,'send_inbox_message',**params['_meta']['tool_params'])
     assert result['status']=='sent'
-    finish(session,params['turnId'],'第一轮核对已委派，进度已发往站内信。')
+    finish(session,params['turnId'],'已发往站内信。' if os.environ.get('SECRETARY_UI_DELIVERY')=='1'
+           else '第一轮核对已委派，进度已发往站内信。')
 
 
 def finish(session,turn,text):
@@ -545,6 +549,14 @@ if __name__ == '__main__':
         import events.adapters
         events.adapters.datetime = TestClock
     connections = os.environ.get('SECRETARY_UI_CONNECTIONS') == '1'
+    if os.environ.get('SECRETARY_UI_DELIVERY')=='1':
+        import guide
+        from configuration import ConfigStore
+        cfg=ConfigStore(Path(sys.argv[sys.argv.index('--config')+1]))
+        plan=json.loads((guide.ROOT/'examples/delivery.json').read_text('utf-8'))
+        doc=guide.prepare(cfg.read(),plan)
+        doc['secretary']['enabled']=True
+        cfg.save(doc)
     if os.environ.get('SECRETARY_UI_ATTENTION')=='1':
         from types import SimpleNamespace
         from inbox import threads

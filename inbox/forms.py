@@ -37,14 +37,15 @@ def present(box, event, tool, submission, *, title, label, fields, values, instr
         db.execute('INSERT INTO drafts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                    (version, msg['id'], response['id'], submission['attachment'], tool, title,
                     label, encode(fields), encode(values), 'active', stamp(), ''))
-        updated = post(db, msg['id'], response['id'], instruction, 'draft')
+        updated = post(db, msg['id'], response['id'], instruction, 'draft', event_id=event['id'])
     box.notify(msg['id'], updated)
     return version
 
 
 class Confirmation:
-    def __init__(self, db, row, draft):
+    def __init__(self, db, row, draft, event_id):
         self.db, self.row, self.draft = db, row, draft
+        self.event_id = event_id
         self.updated = None
         self.values = json.loads(draft['vals'])
         self.result = json.loads(draft['result']) if draft['result'] else None
@@ -58,7 +59,7 @@ class Confirmation:
             self.db.execute('INSERT OR REPLACE INTO cards VALUES (?,?)', (self.row['letter'], encode(card)))
         if accepted and self.draft['attachment']:
             self.db.execute('DELETE FROM images WHERE id=?', (self.draft['attachment'],))
-        self.updated = post(self.db, self.row['letter'], self.row['id'], description, state)
+        self.updated = post(self.db, self.row['letter'], self.row['id'], description, state, event_id=self.event_id)
         self.result = result
 
 
@@ -73,7 +74,7 @@ def confirmed(box, event, tool):
                     msg['id'], row['draft'], tool)
         if draft['state'] not in ('confirmed','accepted','rejected'):
             raise PermissionError('草稿版本已失效')
-        confirmation = Confirmation(db, row, draft)
+        confirmation = Confirmation(db, row, draft, event['id'])
         yield confirmation
     if confirmation.updated:
         box.notify(row['letter'], confirmation.updated)

@@ -1,0 +1,28 @@
+{
+  "sources": [
+    {"id": "release-note", "name": "版本进度", "kind": "manual", "config": {}}
+  ],
+  "local": ["send_inbox_message"],
+  "subscriptions": [
+    {
+      "id": "release-notice",
+      "name": "版本上线提醒",
+      "match": {"sourceId": "release-note", "type": "manual.request", "data.text": "版本已上线"},
+      "delivery": "internal",
+      "tools": ["send_inbox_message"],
+      "rules": [
+        {
+          "title": "收到上线消息后提醒本人",
+          "rules": [
+            "收到匹配事件后只发一封站内信。用 send_inbox_message，kind 为 notice，purpose 为 release，caseKey 和 requestKey 均用本次事件顶层 id，标题写上线提醒，正文使用 data.text。",
+            "按本机授权等待本人确认。拒绝后停止。核对 messageId 与发送状态，结果未知时先核对原信，不改键重发，不向外部发送。"
+          ]
+        }
+      ]
+    }
+  ],
+  "samples": [
+    {"event": {"sourceId": "release-note", "type": "manual.request", "data": {"text": "版本已上线"}}, "hits": ["release-notice"]},
+    {"event": {"sourceId": "release-note", "type": "manual.request", "data": {"text": "版本待上线"}}, "hits": []}
+  ]
+}

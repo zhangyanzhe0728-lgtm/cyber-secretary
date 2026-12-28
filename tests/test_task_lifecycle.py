@@ -67,6 +67,45 @@ class TaskLifecycleTests(WorkspaceCase):
         self.addCleanup(self.agents.close)
         self.agents.start()
 
+    def test_workspace_pause_stops_delegated_submissions_without_changing_the_task_template(self):
+        def pause(_settings):
+            doc=self.store.read()
+            doc['secretary']['enabled']=False
+            self.store.save(doc)
+
+        child=self.child
+        with patch.object(child,'maintain_thread',side_effect=pause), \
+                patch.object(child,'restore_history_timeline'), \
+                patch.object(child,'process_job',side_effect=lambda *_: child.stopping.set()) as submit, \
+                patch.object(child.wakeup,'wait',side_effect=lambda _:child.stopping.set()):
+            child.run()
+        submit.assert_not_called()
+        self.assertTrue(child.settings()['enabled'])
+        self.assertFalse(self.store.secretary_enabled)
+        self.assertEqual(child.history()['items'][0]['status'],'pending')
+
+    def test_pause_while_preparing_a_turn_prevents_submission_on_both_queues(self):
+        def pause(_settings):
+            active=self.store.read()
+            active['secretary']['enabled']=False
+            self.store.save(active)
+
+        next_event=self.action('manualRequest',dict(sourceId='notes',text='下一条',requestKey='pause-test'))['id']
+        for session,ident in ((self.session,next_event),(self.child,self.agents.initial_job_id)):
+            with self.subTest(task=session.identity_task_id):
+                doc=self.store.read()
+                doc['secretary']['enabled']=True
+                self.store.save(doc)
+                with session.db() as db:
+                    job=db.execute("SELECT * FROM jobs WHERE id=? AND status='pending'",(ident,)).fetchone()
+                with patch.object(session,'prepare_thread',side_effect=pause), \
+                        patch.object(session,'rpc',return_value={'turn':{'id':'unexpected'}}) as rpc, \
+                        patch.object(session,'collect_turn'):
+                    session.process_job(job,session.settings())
+                rpc.assert_not_called()
+                with session.db() as db:
+                    self.assertEqual(db.execute('SELECT status FROM jobs WHERE id=?',(ident,)).fetchone()[0],'pending')
+
     def test_one_round_and_free_text_never_finish_the_task(self):
         for answer in ('仍有 2 处问题，等修复','已清零','明确结束','本次任务已完成'):
             self.update(answer=answer)
@@ -435,6 +474,19 @@ class TaskLifecycleTests(WorkspaceCase):
         with worker.db() as db:
             db.execute("UPDATE jobs SET status='completed'")
         self.update('running')
+        # 上级是省略 _provider 的主队列事项。只应定位本轮、当前会话中的请求。
+        with patch.object(self.session,'conversations',create=True) as chats:
+            chats.primary_key='codex'
+            self.child.requests['old']=dict(method='item/tool/requestUserInput',params=dict(turnId='other'))
+            self.child.requests['other']=dict(method='item/tool/requestUserInput',params=dict(threadId='other'))
+            for method,reason in [('item/tool/requestUserInput','answer'),('mcpServer/elicitation/request','authorize')]:
+                self.child.requests['current']=dict(method=method,params=dict(threadId='assistant-a'))
+                check=self.action('deliveryCheck',dict(id=receipt['reportId']))
+                self.assertEqual(check['result'],reason)
+                link=check['job']['link']
+                self.assertEqual((link['provider'],link['task'],link['cycle']),('codex',self.task_id,self.child.task_cycle))
+            self.child.requests.clear()
+        self.assertEqual(self.action('trace',dict(id=receipt['reportId']))['event']['origin'],origin)
         result=child_call('get_agent_result',taskId=nested)
         child_call('complete_agent_task',**{k:result[k] for k in task_lifecycle.KEYS},reason='下级已交付')
         self.assertNotIn(nested,self.agents.sessions)
@@ -457,6 +509,15 @@ class TaskLifecycleTests(WorkspaceCase):
         self.control('complete_agent_task',**{k:verified[k] for k in task_lifecycle.KEYS},reason='已核实上级与下级的实际结果')
         self.assertEqual(self.starts.call_count,starts)
         self.assertNotIn(nested,self.agents.sessions)
+        detail = self.action('taskDetail', dict(taskId=nested))
+        self.assertEqual(detail['rounds'][0]['origin'],origin)
+        checked = self.action('deliveryCheck', dict(id=receipt['reportId']))
+        self.assertEqual(checked['job']['task'],self.task_id)
+        self.assertEqual(checked['job']['status'],'completed')
+        self.assertEqual(checked['result'],'finished')
+        self.assertEqual(self.starts.call_count,starts)
+        self.assertNotIn(nested,self.agents.sessions)
+        self.assertNotIn(self.task_id,self.agents.sessions)
 
     def test_replaying_an_unmatched_report_returns_the_original_receipt(self):
         doc=self.store.read()

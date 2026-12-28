@@ -300,6 +300,7 @@ class Tasks(unittest.TestCase):
                                              tool='send_inbox_message', decision='decline'))
         self.assertEqual(self.row(event.id)['timeline'][1]['status'], 'declined')
         self.cfg.journal.route(doc, event, self.app.main.enqueue)
+        self.assertEqual(self.app.click(op='deliveryCheck',id=event.id)['result'], 'declined')
         self.assertFalse(self.cfg.mailbox.listing()['unread'])
         self.assertEqual(len(self.chat.history()['items']), 2)
 

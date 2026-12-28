@@ -31,6 +31,15 @@ function noticeLabel(t){
   return (targets[targetIndex(t,targets)]?.label||'未绑定有效群聊')+(t?.atAll?' · @所有人':'')+
     (t?.reportAgent?' · 等待 '+(reporter?.displayName||t.reportAgent)+' 回报':'');
 }
+function matchDescription(path,v){
+  if(v?.op==='between')return {how:'介于',text:v.min+' 至 '+v.max};
+  if(path==='data.content'){
+    if(v?.op==='regex')return {how:'符合正则',text:v.pattern};
+    if(['contains_any','contains_all'].includes(v?.op)&&Array.isArray(v.keywords))
+      return {how:v.op==='contains_any'?'包含任一':'同时包含',text:v.keywords.join('、')};
+  }
+  return {how:'等于',text:JSON.stringify(v)};
+}
 function renderSubscriptions(){
   $('#subscription-count').textContent=config.subscriptions.length;
   const list=config.subscriptions.filter(s=>(!subFilter.source||subFilter.source===s.match.sourceId)&&(!subFilter.type||s.match.type===subFilter.type));
@@ -49,8 +58,11 @@ function renderSubscriptions(){
     const schedule=source?.kind==='timer'?`<small>${esc(schedules.summary(source.config))}</small>`:'';
     const enabled=schedule&&s.enabled?`<span data-timer-id="${esc(source.id)}" class="badge ok">${schedules.subscriptionState(source)}</span>`:pill(s.enabled?'已启用':'已停用',s.enabled?'ok':'');
     return `<article class="sheet"><header><div><h2>${esc(s.name||s.id)}　${enabled}</h2><small>${esc(source?.name)}　→　${esc(eventType(m.type)?.name)}</small>${schedule}</div>
-    <div class="line">${cmd('编辑','editSub',s.id)}${cmd('试配','testSub',s.id)}${cmd('复制','copySub',s.id)}</div></header>
-    <div class="columns"><div><small>匹配条件</small>${groups.length?groups.map(g=>esc(g.rows.map(r=>{const val=r.value;return (eventType(m.type).fields.find(f=>f.path===r.path)?.name||r.path)+' '+(val?.keywords?.join('、')||val?.pattern||(val?.op==='between'?val.min+' 至 '+val.max:JSON.stringify(val)))}).join(g.mode==='all'?' 且 ':' 或 '))).join('<br>且 '):'接收该来源的全部此类事件'}</div>
+    <div class="line"><button type="button" class="delivery-toggle" data-op="checkSub" data-key="${esc(s.id)}" aria-expanded="false">为什么没收到？</button>${cmd('编辑','editSub',s.id)}${cmd('试配','testSub',s.id)}${cmd('复制','copySub',s.id)}</div></header>
+    <section class="delivery-check" aria-label="核对收件和交付" hidden></section>
+    <div class="columns"><div><small>匹配条件</small>${groups.length?groups.map(g=>esc(g.rows.map(r=>
+      (eventType(m.type).fields.find(f=>f.path===r.path)?.name||r.path)+' '+matchDescription(r.path,r.value).text
+    ).join(g.mode==='all'?' 且 ':' 或 '))).join('<br>且 '):'接收该来源的全部此类事件'}</div>
     <div><small>业务规则 · ${s.rules?.length||0} 组</small>${esc(s.rules?.map(g=>g.title).join(' · ')||'遵循事件通用规则')}</div>
     <div><small>工具与交付</small>${esc(s.caseBinding?caseAuthorizations(s):s.tools?.join('、')||'会话可用工具')} · ${esc(policies[s.delivery||'ask'])}
     ${s.caseBinding?caseLogs(s.caseBinding)+caseScope(s.caseBinding):''}

@@ -39,6 +39,12 @@ const attention=(()=>{
     return [...new Uint8Array(raw)].map(b=>b.toString(16).padStart(2,'0')).join('');
   }
   async function locate(t){
+    // 从一次收件定位时，请求号还要属于同一事件、同一次执行。新会话可能复用原请求号。
+    if(t.kind==='request'&&t.event){
+      if(!messages().some(j=>j.provider===t.provider&&j.id===t.event))await loadConversation(false,t);
+      const job=messages().find(j=>j.provider===t.provider&&j.id===t.event&&j.localSequence===t.sequence);
+      if(!job||job.status!=='running'||await token([job.turn_id,job.queue_version])!==t.attempt)return;
+    }
     if(t.kind==='request'||t.kind==='task'){
       const root=t.task?[...document.querySelectorAll('#agent-confirmations article')].find(a=>
         a.dataset.task===t.task&&a.dataset.cycle===String(t.cycle)):$('#secretary-requests');
@@ -64,7 +70,7 @@ const attention=(()=>{
       return document.getElementById('secretary-turn-'+job.sequence);
     }
   }
-  async function review(t){
+  async function review(t,origin=null){
     if(t.kind==='trace')return actions.mailTrace(t.event);
     if(connections.busy()||sendingOwner||checkingReceipt||setupBusy)throw Error('正在核对当前操作，请稍后再试。');
     if(!connections.entries().some(p=>p.id===t.provider))await refreshSecretary(true);
@@ -73,7 +79,10 @@ const attention=(()=>{
     if(!follow&&conversation.provider!==t.provider)await connections.review(t.provider);
     else await refreshSecretary(true);
     if((!follow&&conversation.provider!==t.provider)||connections.busy())throw Error('无法切到原助手，请刷新后核对。');
-    if($('#view-inbox').hidden)return;
+    if(origin){
+      if(!origin.isConnected||origin.closest('[hidden],dialog:not([open])'))return;
+      origin.closest('dialog')?.close();
+    }else if($('#view-inbox').hidden)return;
     actions.clear();navigate('secretary-chat');
     const row=await locate(t);
     if($('#view-secretary-chat').hidden)return;

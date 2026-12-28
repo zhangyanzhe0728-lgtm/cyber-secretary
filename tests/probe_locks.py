@@ -42,6 +42,7 @@ def main():
                 os.environ.pop(key)
         cfg=ConfigStore(root/'data'/'config.json')
         doc=cfg.read()
+        doc['secretary']['enabled']=True
         doc['secretary']['availableTools'].append('proof')
         doc['agentTools']=[dict(session_defaults(),id='proof',name='proof_child',displayName='模拟委派',
                enabled=True,description='只处理合成文字',projects=[],modelProvider='echo',model='gpt-5.1-codex')]
@@ -119,9 +120,20 @@ def main():
             wait_for(lambda: child.active_settings and child.thread_id==tid)
             assert not try_second(child) and len(model.received)==1
             print('OK: open task recovered after restart without replay',flush=True)
+            paused=cfg.read()
+            paused['secretary']['enabled']=False
+            cfg.save(paused)
             agents.call('send_agent_message',dict(taskId=ident,message='Synthetic follow-up',requestKey='next'))
+            wait_for(lambda: agents.call('get_agent_result',args)['status']=='pending')
+            assert not try_second(child)
+            assert len(model.received)==1 and agents.call('get_agent_result',args)['status']=='pending'
+            assert child.thread_id==tid
+            resumed=cfg.read()
+            resumed['secretary']['enabled']=True
+            cfg.save(resumed)
             wait_for(completed)
             assert child.thread_id==tid and len(model.received)==2
+            print('OK: paused task kept its writer, resumed the same pending message once',flush=True)
             state=agents.call('get_agent_result',args)
             key={k:state[k] for k in task_lifecycle.KEYS}
             receipt=task_lifecycle.confirm(agents,key)

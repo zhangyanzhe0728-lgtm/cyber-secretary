@@ -90,6 +90,7 @@ class Completion:
         self.cancel, self.deadline = cancel, deadline
         self.reserve, self.before_send = reserve, before_send
         self.sent = 0
+        self._tls = None
 
     def guard(self):
         if self.cancel.is_set():
@@ -105,7 +106,11 @@ class Completion:
     async def _request(self, data):
         headers = {'Authorization': 'Bearer ' + self._secret, 'Content-Type': 'application/json',
                    'Accept': 'application/json', 'Accept-Encoding': 'identity'}
-        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=90) as client:
+        # 同一轮串行回填工具结果，只加载一次 HTTPX 默认信任库。
+        # 每个请求仍使用独立客户端，每次新对话轮次或连接检测重新加载。
+        if self._tls is None:
+            self._tls = httpx.create_ssl_context(trust_env=False)
+        async with httpx.AsyncClient(verify=self._tls, trust_env=False, follow_redirects=False, timeout=90) as client:
             self.guard()
             if not self.sent and self.before_send:
                 # 将本次凭据版本和额度校验放在本地队列的提交边界内。锁不跨网络请求。

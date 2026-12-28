@@ -1,5 +1,6 @@
 """内置流程的隔离联调。运行本文件验证纯模型 API，另两种助手通过各自探针的 --workflows 运行。"""
 from datetime import datetime, timezone
+import json
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,6 +14,7 @@ else:
     from test_gitlab_reader import gitlab_stub, source as project, update
     from test_stream import document
 
+import guide
 from events import adapters
 from events.impl.dingtalk import DingTalkAccount, DingTalkSource
 from integrations import workflows
@@ -202,6 +204,11 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
         assert sent['status'] == state
         letter = click(op='inbox', action='view', id=sent['messageId'])
         assert letter['version'] == sent['version'] and letter['state'] == state
+        receipt = click(op='deliveryCheck', id=letter['latestEventId'])
+        assert receipt['result'] == 'inbox', receipt['result']
+        assert receipt['letters'][0]['id'] == letter['id']
+        assert receipt['letters'][0]['seq'] == letter['sequence']
+        assert bool(receipt['letters'][0]['confirmed']) == bool(state=='done' and letter['confirmLabel'])
         matches = [m for m in pending() if m['id']==letter['id']]
         assert len(matches)==1 and matches[0]['version']==letter['version']
         expected = 'closed' if state=='done' else 'mine' if letter['confirmLabel'] else 'following'
@@ -275,6 +282,10 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
                 assert request['method'] in ('mcpServer/elicitation/request', 'workspace/toolApproval')
                 assert params['threadId'] == session.thread_id and params['turnId'] == session.turn_id
                 assert meta['tool_name'] == name, (name, meta['tool_name'], len(calls))
+                progress = click(op='deliveryCheck', id=ident)
+                assert progress['result'] == 'authorize', progress['result']
+                assert progress['job']['link']['kind'] == 'request'
+                assert 'tool_params' not in str(progress)
                 assert cfg.mailbox.listing()['total'] == total
                 if name == READ:
                     assert not calls, '审批前已经读取 GitLab'
@@ -422,6 +433,55 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
         assert click(op='inbox',action='view',id=final['id'])['body']==final['body']
         print('通过 · 临时整理、明确复用、查阅知识、试配、确认、两份独立提交、原信补充和办结', flush=True)
 
+    def delivery_example():
+        plan = json.loads((guide.ROOT/'examples/delivery.json').read_text('utf-8'))
+        doc = cfg.save(guide.prepare(cfg.read(), plan))
+        runtime.apply(doc)
+        sub, = plan['subscriptions']
+        scope = dict(op='deliveryCheck',subscriptionId=sub['id'],revision=doc['revision'])
+        assert click(**scope)['result']=='empty'
+        total = cfg.mailbox.listing()['total']
+        hit, miss = [next(s['event'] for s in plan['samples'] if bool(s['hits'])==flag) for flag in (True,False)]
+
+        def arrive(sample,key):
+            return click(op='manualRequest',sourceId=sample['sourceId'],text=sample['data']['text'],requestKey=key)
+
+        ignored = arrive(miss,'sample-ignored')
+        assert ignored['state']=='unmatched' and click(**scope,id=ignored['id'])['result']=='miss'
+        tool, = sub['tools']
+
+        def send():
+            queued = arrive(hit,'sample-matched')
+            ident = queued['id']
+            assert queued['state']=='queued' and queued['matches']==[sub['id']]
+            def pending():
+                state = session.snapshot()
+                job = next(row for row in state['jobs'] if row['id'] == ident)
+                assert job['status'] in ('pending', 'running'), job['status']
+                return state['requests']
+            request, = cases.wait(pending)
+            approval = click(**scope, id=ident)
+            assert approval['result']=='authorize' and approval['job']['link']['kind']=='request'
+            assert cfg.mailbox.listing()['total']==total
+            assert request['params']['_meta']['tool_name']==tool
+            answer = dict(threadId=session.thread_id,turnId=request['params']['turnId'],tool=tool,decision='accept')
+            assert respond(id=request['id'],response=answer)['ok']
+            return ident
+
+        def args(rules):
+            ident, = rules['matchedVersions']
+            return dict(kind='notice',purpose='release',caseKey=ident,requestKey=ident,
+                        title=sub['name'],body=hit['data']['text'])
+
+        _, sent = run(hit['type'],send,(tool,args))
+        assert sent['status']=='sent'
+        duplicate = arrive(hit,'sample-matched')
+        result = click(**scope,id=duplicate['id'])
+        assert result['result']=='inbox' and result['letters'][0]['id']==sent['messageId']
+        assert cfg.mailbox.detail(sent['messageId'])['body']==hit['data']['text']
+        assert cfg.mailbox.listing()['total']==total+1 and cfg.read()==doc
+        print('通过 · 公开配置样本、未匹配、真实队列、原请求批准、单封交付和重复投递', flush=True)
+
     # 不启动轮询器或钉钉进程。未被合成项目响应拦截的查询直接失败。
     with (patch('integrations.setup_plan.installed', return_value=True),
           patch('integrations.gitlab_reader._client', side_effect=AssertionError('不访问外部项目')),
@@ -431,6 +491,7 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
         writing()
         approvals(*manual)
         reuse()
+        delivery_example()
 
 
 if __name__ == '__main__':

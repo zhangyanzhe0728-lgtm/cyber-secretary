@@ -75,6 +75,7 @@ function applyFeed(){
         (task?cmd('事项 · '+taskLabel(task),'task',task.taskId):'')+
         (delivery(meta?.receipts)||delivery(report?.receipts)||(warning?pill('回复失败','error'):''))
         +(job.event.type==='owner.message'&&!job.textOnly?'<button class="quiet" data-runtime data-job-id="'+esc(job.id)+'">执行配置</button>':'')
+        +(job.event.type==='owner.message'?'':cmd('为什么没收到？','checkEvent',job.id,'quiet'))
         +cmd('查看链路','trace',job.id,'quiet')+(control?cmd(queued?'取消排队':'停止本轮','stop',JSON.stringify(['',job.id,control]),'danger'):'');
       if(line.dataset.html!==html){line.dataset.html=html;line.innerHTML=html}
     }
@@ -136,7 +137,7 @@ actions.task=async id=>{
       r.status==='running'&&r.turnId?{turnId:r.turnId}:null;
     const reports=Object.entries(activity.jobs).filter(([,v])=>v.type==='agent.report'&&v.task===id&&v.job===r.id);
     return `<div class="box"><div class="line"><h3>第 ${i+1} 轮</h3>${r.status==='completed'?pill('本轮结束'):stateTag(r.status)}<small>${friendly(r.at)}</small></div>
-    ${j?.conversation?'<small>'+esc(j.conversation)+'</small> ':''}${r.origin?cmd('原消息 · '+(j?.sender||j?.conversation||'查看'),'trace',r.origin):'旧记录未保存原消息'}
+    ${j?.conversation?'<small>'+esc(j.conversation)+'</small> ':''}${r.origin?cmd('原消息 · '+(j?.sender||j?.conversation||'查看'),'trace',r.origin)+cmd('为什么没收到？','checkEvent',r.origin,'quiet'):'旧记录未保存原消息'}
     ${control?cmd('停止本轮','stop',JSON.stringify([id,r.id,control]),'danger'):''}
     ${(t.reports||[]).filter(p=>p.job===r.id&&!activity.jobs[p.id]).map(p=>cmd('回报 · '+(stateNames[p.state]||p.state),'trace',p.id)).join('')}${reports.map(([key,x])=>`<div>${cmd('子任务回报','trace',key)}　秘书 ${stateTag(x.status)}${receiptList(x,key)}</div>`).join('')||'<small>暂无投递到秘书的回报</small>'}</div>`;
   }).join('');
@@ -166,7 +167,7 @@ actions.trace=async id=>{
     <small>${esc(id)}</small>
     ${(d.letters||[]).map(m=>cmd('站内信 · '+m.title,'mailLink',m.id,'quiet')).join('')}
     <div class="line">${row?.revision?stateTag(row.state)+pill('收件 v'+row.revision):pill('历史记录 · 无匹配快照')}${j?.status?pill('秘书 · '+stateNames[j.status]):''}${taskBy(j?.task)?cmd('关联事项','task',j.task):''}
-    ${row?.origin?cmd('查看关联来源','trace',row.origin):''}</div>
+    ${row?.origin?cmd('查看关联来源','trace',row.origin):''}${row?.revision?cmd('核对交付','checkEvent',id):''}</div>
     ${row?.state==='held'?`<p class="notice warn">多条订阅的外发范围冲突。仅内部处理将禁用本次对外回复。</p>${cmd('仅内部处理','resolve',JSON.stringify([id,'internal']))}${cmd('忽略','resolve',JSON.stringify([id,'dismiss']))}`:''}
     ${row?.state==='failed'?esc(row.error)+(j?.receipts?.some(r=>r.status==='unknown')?'':cmd('重试入队','resolve',JSON.stringify([id,'retry']))):''}
     ${msg?`<details><summary>原始内容</summary>${pretty({...msg.event.data,raw:undefined})}</details>`:''}

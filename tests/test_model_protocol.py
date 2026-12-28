@@ -1,6 +1,7 @@
 """仅使用内存 HTTP 传输，验证模型协议、能力探测和单轮调用边界。"""
 import json
 import secrets
+import ssl
 import threading
 import time
 import unittest
@@ -109,6 +110,21 @@ class ProtocolCase(unittest.TestCase):
                 self.assertEqual([item['role'] for item in body.pop('messages')], ['system', 'user'])
                 self.assertEqual(body, dict(model=model, stream=False, **options))
                 self.assertFalse(self.factory.call_args.kwargs['trust_env'])
+
+    def test_one_verified_context_per_turn_and_separate_requests(self):
+        with patch.object(httpx, 'create_ssl_context', wraps=httpx.create_ssl_context) as create:
+            first = self.client(reply('第一次'), reply('第二次'))
+            first.ask([])
+            first.ask([])
+            self.client(reply('下一轮')).ask([])
+        self.assertEqual(create.call_args_list, [call(trust_env=False)] * 2)
+        contexts = [c.kwargs['verify'] for c in self.factory.call_args_list]
+        self.assertIs(contexts[0], contexts[1])
+        self.assertIsNot(contexts[1], contexts[2])
+        for ctx in contexts:
+            self.assertTrue(ctx.check_hostname)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(self.trace, ['reserve','start','post','reserve','post','reserve','start','post'])
 
     def test_probe_requires_actual_synthetic_call_and_tool_result_roundtrip(self):
         sample = reply(None, function('probe-1', 'connection_test'))
