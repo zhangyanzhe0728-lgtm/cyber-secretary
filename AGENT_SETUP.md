@@ -17,6 +17,7 @@
 | 了解现状 | `inspect_setup` 返回已配置的来源、订阅、工具、版本，以及 `knowledge` 场景目录、`workflows` 流程和 `connectionGuides` 可用接入。用 `subscriptionId` 单独核对已有任务。 |
 | 查看或使用流程 | 先读本机目录。调用 `propose_setup`，传当前 `baseRevision` 和 `mode=workflow`，可指定目录中的 `workflow` 标识。仅把用户已说明的普通偏好放到 `answers`。由本人选择范围、检查示例、核对授权并确认启用。 |
 | 查询参考资料 | `inspect_setup(topic="minutes")` 读取一份会议纪要笔记。条目标识来自 `knowledge`。资料不会增加权限。 |
+| 沿用本次整理方式 | 一次性整理和修改只在会话中完成。本人明确要求复用时，先核对当前入口和订阅。按对应的知识条目，用 `mode=workflow` 传入最后明确的选项值。不要把材料、示例内容和自由文本存成偏好。检查后由本人确认，勿重交旧材料。 |
 | 缺一个关键选择 | `propose_setup` 传当前 `baseRevision`、`mode=ask`、`question` 和 `options`，例如「需要哪些内容？」和 `["决定事项","负责人","截止时间"]`。可选 `multiple=true`。返回 `awaiting_answer` 后结束本轮，点击选项仅编辑草稿。 |
 | 给本人设一次或按周重复的站内信提醒 | 查看 [提醒笔记](guides/knowledge/reminder.md)。使用 `inspect_setup` 的发送时刻和时区，缺什么问什么。用 `propose_setup` 传当前 `baseRevision`、`mode=schedule` 和 `schedule`，时间明确后让本人核对日期和权限。单次只传 `date`，按星期重复只传 `days`。 |
 | 新建任务 | `inspect_setup` 获取版本、事件字段、授权和可用来源，可取 `weekly`、`minutes`、`pipeline` 合成示例。信息足够时 `propose_setup` 传 `mode=create`、`baseRevision` 和 `plan`。 |
@@ -88,7 +89,7 @@ python -B -X utf8 guide.py catalog
 
 ## 3　生成本机草案并试配
 
-在 `.local/` 新建自己的方案，例如 `.local/plan.json`。参考 [会议纪要与回执](examples/minutes.json)、[定时提醒](examples/weekly.json) 或 [流水线失败](examples/pipeline.json)。保留示例原件。草案是增量 JSON，可以组合多条订阅，没有秘书全量设置、数据库和密钥。只写需要增加的项。
+在 `.local/` 新建自己的方案，例如 `.local/plan.json`。参考 [会议纪要与回执](examples/minutes.json)、[定时提醒](examples/weekly.json) 或 [流水线失败](examples/pipeline.json)。保留示例原件。草案是增量 JSON，可以组合多条订阅，没有秘书全量设置、数据库和密钥。只写需要增加的项。已有「会议待办」时不要再导入旧的会议纪要增量样例。需要在原信核对版本时优先使用[可复用流程](guides/workflows/minutes.json)。
 
 | 数组 | 写法 |
 | --- | --- |

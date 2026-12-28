@@ -121,6 +121,16 @@ def completed_job(live, ident, on_request=None):
     return job
 
 
+def tool_result(output):
+    """从原生工具回执中读取结构化结果，兼容文本数组及 MCP 文本封装。"""
+    if isinstance(output, list):
+        output = '\n'.join(part.get('text', '') for part in output)
+    value, _ = json.JSONDecoder().raw_decode(output[output.index('{'):])
+    if 'text' in value and value.get('type') == 'text':
+        return json.loads(value['text'])
+    return value
+
+
 def check_choices(model,live,server,cfg):
     """在原生会话中查资料、展示问题、回复，再走一次实际工具桥。"""
     before=cfg.read()
@@ -131,8 +141,11 @@ def check_choices(model,live,server,cfg):
     completed(live,submit(server,cfg,live,8,text='我想调整会议纪要的内容。'))
     question=cfg.setup.visible(live)
     assert question and question['mode']=='ask' and question['multiple']
-    context=json.dumps(model.received[-1]['input'],ensure_ascii=False)
-    assert 'awaiting_answer' in context and '手动提交后提取待办' in context
+    outputs = [m['output'] for m in model.received[-1]['input'] if m.get('type') == 'function_call_output']
+    knowledge, pending = map(tool_result, outputs[-2:])
+    reference = (ROOT / 'guides/knowledge/minutes.md').read_bytes().decode('utf-8-sig').strip()
+    assert knowledge == dict(topic='minutes', reference=reference)
+    assert pending['status'] == 'awaiting_answer'
     model.calls=[('get_event_definition',dict(type='owner.message')),('inspect_setup',{})]
     response=submit(server,cfg,live,9,answerTo=question['id'],text='负责人、截止时间')
     completed(live,response)

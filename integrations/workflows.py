@@ -6,6 +6,7 @@ import re
 import unicodedata
 
 from events.event_bus import Subscription
+from events.registry import ToolRefused
 from events.routing import evaluate
 from guide import unique_objects
 from inbox.storage import digest
@@ -82,7 +83,30 @@ def _validate_display(doc):
     require(isinstance(fields, list) and 1 <= len(fields) <= 10)
     names = {f['name'] for f in fields}
     require(len(names) == len(fields) and not names.intersection({'id', 'inbox', 'constructor', 'prototype'}))
-    require(isinstance(doc['identity'], list) and doc['identity'] and set(doc['identity']) <= names)
+    require(isinstance(doc['identity'], list) and set(doc['identity']) <= names)
+    if 'reuse' in doc:
+        # 每份此类模板只保留一个手动入口。不能把用户正文、自由文本或授权用作偏好。
+        spec = doc['reuse']
+        require(not doc['identity'] and isinstance(spec, dict) and not spec.keys() - {'previousEntries'})
+        aliases = spec.get('previousEntries', [])
+        require(isinstance(aliases, list) and len(aliases) <= 12 and all(
+            isinstance(a, dict) and set(a) == {'id','name'} and _plain(a['id']) and _plain(a['name']) for a in aliases))
+        sources = doc['plan'].get('sources')
+        require(isinstance(sources, list) and len(sources) == 1 and sources[0]['kind'] == 'manual'
+                and _plain(sources[0]['name']) and '{{' not in sources[0]['name'])
+        subscriptions = doc['plan']['subscriptions']
+        require(isinstance(subscriptions, list) and subscriptions)
+        # 偏好只能改变展示和处理规则，不能改变入口、匹配条件、工具、授权或事项绑定。
+        require(all(re.fullmatch(r'\{\{id\}\}(?:-[a-z0-9_-]+)?', item['id']) for item in sources + subscriptions))
+        fixed = [sources, [{k: v for k, v in sub.items() if k not in ('name', 'rules')} for sub in subscriptions]]
+        require(set(TOKEN.findall(json.dumps(fixed))) <= {'id', 'inbox'})
+        require(any(s['caseBinding']['kind'] == 'event' for s in subscriptions))
+        require(all((s['caseBinding']['kind'] == 'event' and s['match']['sourceId'] == sources[0]['id'])
+                    or (s['caseBinding']['kind'] == 'response' and s['match']['sourceId'] == '{{inbox}}')
+                    for s in subscriptions))
+        require(all(f['kind'] == 'select' and not any('setting' in o for o in f['options']) for f in fields))
+    else:
+        require(doc['identity'])
     for f in fields:
         require(FIELD.fullmatch(f['name']) and _plain(f['label'], 60))
         for key in ('hint', 'placeholder', 'default'):
@@ -121,6 +145,8 @@ def _example(doc):
             return None
         if view.get('keep') and view.get('showLast'):
             return None  # 引用上一步成果的提示不能再成为后续步骤的成果。
+        if any(k in view and not _plain(view[k], limit) for k, limit in (('surface', 24), ('intent', 360))):
+            return None
         actions = []
         for action in item['actions']:
             opts = action.get('preview', {})
@@ -134,6 +160,7 @@ def _example(doc):
             return None
         actions.sort(key=lambda a: not a['primary'])
         steps[item['id']] = dict(id=item['id'], **{k: item[k] for k in DEMO_TEXT}, actions=actions,
+                                 **{k: view[k] for k in ('surface','intent') if k in view},
                                  keep=view.get('keep', False), showLast=view.get('showLast', False))
 
     # 每条分支都能结束。合流时分别验证有、无保留内容的路径。
@@ -171,7 +198,7 @@ def examples():
 
 def library(config):
     builtin = _paths(LIBRARY)
-    local = _paths(config.path.parent / 'guides' / 'workflows', builtin)
+    local = _paths(config.path.parent / 'guides' / 'workflows', builtin) if config is not None else {}
     items = []
     for key, path in (builtin | local).items():
         if (doc := _document(path)) is not None:
@@ -235,7 +262,10 @@ def display(base, key, doc):
             if any('setting' in o for o in f['options']):
                 item['sensitive'] = True
         fields.append(item)
-    return dict(id=key, fields=fields, stamp=digest(doc), **{k: doc[k] for k in CARD_KEYS})
+    card = dict(id=key, fields=fields, stamp=digest(doc), **{k: doc[k] for k in CARD_KEYS})
+    if 'reuse' in doc:
+        card['reusable'] = True
+    return card
 
 
 def _values(base, doc, answers, *, prefill=False):
@@ -287,6 +317,27 @@ def open_card(config, base, request):
     return None, dict(mode='workflow', workflows=cards, workflow=key, answers=prefill, stamp=digest(cards))
 
 
+def preview(config, base, request):
+    """只在指定模板、有限选项全部明确时，直接展示试配结果，仍由本人确认。"""
+    try:
+        _, card = open_card(config, base, request)
+    except ValueError:
+        raise ToolRefused('当前版本、流程或选项不匹配，请重新核对流程目录。未保存配置。') from None
+    selected = next((w for w in card['workflows'] if w['id'] == card['workflow']), None)
+    if not selected or not selected.get('reusable') or len(card['answers']) != len(selected['fields']):
+        return request, None, card
+    prepared = dict(mode='prepareWorkflow', workflow=selected['id'], stamp=selected['stamp'],
+                    answers=card['answers'], baseRevision=base['revision'])
+    try:
+        candidate, review = compile_card(config, base, prepared)
+    except ToolRefused:
+        raise
+    except ValueError:
+        # 这里只编译本地模板。已知校验失败可回报给助手，不暴露本机规则或把任务挂为结果不明。
+        raise ToolRefused('流程试配未通过，请在事件订阅中核对现有配置及授权。未保存配置。') from None
+    return prepared, candidate, review
+
+
 def _expand(item, values):
     if isinstance(item, list):
         return [_expand(v, values) for v in item]
@@ -331,6 +382,39 @@ def _samples(doc, base, values):
             for sample in doc['plan']['samples']]
 
 
+def _prefix(key, identity):
+    return 'wf-' + key + '-' + digest([key, identity])[:16]
+
+
+def _check_aliases(primary, name, spec, current, old=None):
+    from configuration import manual_name
+    aliases = spec.get('previousEntries', [])
+    ids = {a['id'] for a in aliases}
+    names = {manual_name(a['name']) for a in aliases} | {manual_name(name)}
+
+    def conflicts(entries):
+        reserved = names | {manual_name(entries.get(primary, name))}
+        return {sid for sid, label in entries.items() if sid != primary
+                and (sid in ids or manual_name(label) in reserved)}
+
+    prior = conflicts(old) if old and primary in old else set()
+    if conflicts(current) - prior:
+        raise ToolRefused('已有手动入口使用相同名称或旧版标识，请先核对原订阅，未创建第二个入口。')
+
+
+def check_previous_entries(config, old, current):
+    """已有可复用入口时，普通创建、导入和改名也不能引入模板声明的旧入口。"""
+    if len(current) < 2 or not any(sid.startswith('wf-') for sid in current):
+        return
+    for key, doc in library(config).items():
+        if 'reuse' not in doc:
+            continue
+        source, = doc['plan']['sources']
+        primary = source['id'].replace('{{id}}', _prefix(key, []))
+        if primary in current:
+            _check_aliases(primary, source['name'], doc['reuse'], current, old)
+
+
 def compile_card(config, base, request):
     """试配和最终确认都从相同本地模板展开，客户端不能提供规则、工具或目标权限。"""
     from .setup_plan import _build, _review
@@ -340,21 +424,27 @@ def compile_card(config, base, request):
         raise ValueError('流程模板已变化，请重新向秘书说明需求')
     values = _values(base, doc, request['answers'])
     answers = {f['name']: values[f['name']] for f in doc['fields']}
-    fingerprint = digest([key, [(name, values[name]) for name in doc['identity']]])[:16]
-    values['id'] = 'wf-' + key + '-' + fingerprint
+    values['id'] = _prefix(key, [(name, values[name]) for name in doc['identity']])
     values['inbox'] = next(s['id'] for s in base['sources'] if s['kind'] == 'inbox')
     try:
         plan = _expand({k:v for k,v in doc['plan'].items() if k != 'samples'}, values)
         plan['samples'] = _samples(doc, base, values)
+        if 'reuse' in doc:
+            _check_entry(base, plan, doc['reuse'])
         sources = {answers[f['name']] for f in doc['fields'] if f['kind'] == 'source'}
         mode, notes, retained = _bind(base, plan, values['id'], sources)
-        candidate, proposed, tools = _build(base, plan, mode, bindings=True)
+        if 'reuse' in doc and retained:
+            raise ToolRefused('原入口已有自定义规则，请在事件订阅中核对，未修改任何偏好。')
+        candidate, proposed, tools = _build(base, plan, mode, bindings=True, config=config)
         review = _review(base, candidate, proposed, tools, mode)
         for previous in review['previousSources']:
             updated = next(s for s in review['sources'] if s['id'] == previous['id'])
             if previous['name'] != updated['name']:
                 notes.append('确认后会将入口「' + previous['name'] + '」改名为「' + updated['name'] + '」。')
         review['external'] = notes + review['external']
+        if 'reuse' in doc:
+            review['reused'] = candidate == base
+            review['resuming'] = any(not s['enabled'] for s in review['previous'])
         if retained:
             # 编辑页保留这次的输入。试配和已启用的摘要不能把未采用的偏好当成实际规则。
             review['retainedFields'] = [f['name'] for f in doc['fields'] if f['name'] not in doc['identity']
@@ -364,6 +454,33 @@ def compile_card(config, base, request):
     # 保持已确认订阅的规则。重复使用相同模板不能隐式重置用户修改。
     review.update(workflow=key, workflows=[display(base, key, doc)], answers=answers, stamp=digest(doc))
     return candidate, review
+
+
+def _check_entry(base, plan, spec):
+    """只允许覆盖模板自己生成的同一组订阅。额外条件可能导致新请求或确认被忽略。"""
+    source, = plan['sources']
+    existing = next((s for s in base['sources'] if s['id'] == source['id']), None)
+    planned = {s['id']:s for s in plan['subscriptions']}
+    current = {s['id']:s for s in base['subscriptions']}
+    _check_aliases(source['id'], source['name'], spec,
+                   {s['id']:s['name'] for s in base['sources'] if s['kind']=='manual'})
+    if existing:
+        if existing['kind'] != 'manual' or not planned.keys() <= current.keys():
+            raise ToolRefused('此入口已有其他配置，请先在事件订阅中核对原入口。')
+        if any(_constraints(sub) != _constraints(current[key]) for key, sub in planned.items()):
+            raise ToolRefused('原入口已有不同的筛选条件，可能忽略部分请求或回复，请在事件订阅中核对。')
+        source['name'] = existing['name']
+    elif planned.keys() & current.keys():
+        raise ToolRefused('订阅与既有配置冲突，请先核对原入口。')
+    for other in base['subscriptions']:
+        if other['id'] in planned or not other['enabled']:
+            continue
+        for sub in plan['subscriptions']:
+            if any(other['match'][k] != sub['match'][k] for k in ('sourceId','type')):
+                continue
+            previous, new = _choices(other), _choices(sub)
+            if not any(previous[k].isdisjoint(new[k]) for k in previous.keys() & new.keys()):
+                raise ToolRefused('可能与已有订阅重复处理，请先核对原订阅。')
 
 
 def _constraints(sub):

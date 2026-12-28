@@ -1,6 +1,5 @@
 """内置流程的隔离联调。运行本文件验证纯模型 API，另两种助手通过各自探针的 --workflows 运行。"""
 from datetime import datetime, timezone
-import json
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,7 +23,7 @@ READ, UPDATE = 'ext_local_read_case', 'ext_local_update_case'
 
 def codex(model, live, server, cfg, agents):
     from events.runtime import EventRuntime
-    from probe_local import completed_job, submit
+    from probe_local import completed_job, submit, tool_result
     from web.workspace import workspace
 
     def prepare(decide, decline):
@@ -37,15 +36,11 @@ def codex(model, live, server, cfg, agents):
             if len(model.received) == first + 1:
                 return decide(None)
             output = next(m['output'] for m in reversed(items) if m.get('type') == 'function_call_output')
-            if isinstance(output, list):
-                output = '\n'.join(part.get('text', '') for part in output)
             try:
-                value, _ = json.JSONDecoder().raw_decode(output[output.index('{'):])
+                value = tool_result(output)
             except ValueError:
-                print('Codex 模拟回执缺少 JSON', repr(output[:180]), flush=True)
+                print('Codex 模拟回执缺少 JSON', repr(output)[:180], flush=True)
                 return None
-            if 'text' in value and value.get('type') == 'text':
-                value = json.loads(value['text'])
             return decide(value)
 
         model.workflow = step
@@ -67,6 +62,8 @@ def codex(model, live, server, cfg, agents):
 def chat(app, model):
     def prepare(decide, decline):
         def step(prompt, count, messages):
+            if prompt['event']['type'] != 'owner.message':
+                assert not prompt['history']
             if count != decline:
                 return decide(cases.tool_result(messages[-1]) if count else None)
         model.next_call = step
@@ -355,6 +352,76 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
         assert len(final['posts']) == 2 and cfg.mailbox.listing()['total'] == initial + 3
         print('通过 · 文稿试配、提交、按反馈改稿、本人确认当前稿，原文和历史版本保留', flush=True)
 
+    def reuse():
+        # 与其他流程一样，只模拟模型决策。模板、配置卡、任务、授权和原信均使用本次工作台。
+        base = cfg.read()
+        total = cfg.mailbox.listing()['total']
+        sample = next(d for d in workflows.examples() if d['id']=='minutes')
+        first = sample['demo'][0]['event']
+        for seq, text in enumerate((first, '改按负责人分组。'), start=31):
+            rules, = run('owner.message', lambda: submit(seq, text))
+            assert '一次性' in cases.dump(rules['handlingRules'])
+            assert cfg.setup.visible(session) is None
+        assert cfg.read()==base and cfg.mailbox.listing()['total']==total
+        choice = dict(layout='owner')
+        proposal = dict(mode='workflow', workflow=sample['id'], answers=choice)
+
+        def topic(lookup):
+            assert lookup['baseRevision']==base['revision']
+            item = next(w for w in lookup['workflows'] if w['id']==sample['id'])
+            assert choice['layout'] in item['fields'][0]['choices']
+            proposal.update(baseRevision=lookup['baseRevision'])
+            return dict(topic=sample['id'])
+
+        def propose(knowledge):
+            assert 'layout' in knowledge['reference'] and knowledge['topic']==sample['id']
+            return proposal
+
+        _, opened = run('owner.message', lambda: submit(33, '以后也这样整理。'),
+                        ('inspect_setup', {}), ('inspect_setup', topic), ('propose_setup', propose))
+        assert opened['status']=='awaiting_confirmation'
+        card = cfg.setup.visible(session)
+        assert card['state']=='ready' and card['answers']==choice and card['mode']=='create'
+        assert [s['matched'] for s in card['samples']]==[True,False,True,False]
+        assert cfg.read()==base and cfg.mailbox.listing()['total']==total
+        decision = dict(op='setupDecision', threadId=session.thread_id, id=card['id'], action='apply')
+        saved = click(**decision)
+        assert saved==click(**decision) and saved['savedRevision']==base['revision']+1
+        doc = cfg.read()
+        runtime.apply(doc)
+        entry, reply = doc['subscriptions'][len(base['subscriptions']):]
+        assert '按负责人分组' in cases.dump(entry['rules']) and reply['caseBinding']['originSubscriptionId']==entry['id']
+        assert all(part not in cases.dump([entry, reply]) for part in (first,'小林','周三','海报'))
+        assert cfg.mailbox.listing()['total']==total
+        send = dict(op='manualRequest', sourceId=entry['match']['sourceId'],
+                    requestKey='meeting-acceptance-A', text='小陈周一发邀请。小许负责复盘，时间待定。')
+        title = '试用安排'
+        heading = next(s['body'] for s in sample['demo'] if s['id']=='second-group').split('｜')[0]+'｜'
+        assert heading == '按负责人分组｜'
+        assert heading in cases.dump(entry['rules'])
+        facts, letter = business('manual.request', lambda: click(**send)['id'], 'working',
+                                 title, heading+'小陈 · 周一发邀请。待确认 · 小许哪天组织复盘？')
+        assert not facts['canComplete'] and not letter['choices']
+        assert click(**send)['id']==letter['latestEventId']
+
+        def respond_to(msg, **fields):
+            result = click(op='inbox', action='respond', response=dict(id=msg['id'], version=msg['version'],
+                           requestKey='meeting-response-'+str(msg['sequence']), **fields))
+            assert result['delivery']=='queued'
+            return result['eventId']
+
+        facts, revised = business('inbox.responded', lambda: respond_to(letter, text='周五复盘。'),
+                                  'attention', title, heading+'小陈 · 周一发邀请。小许 · 周五组织复盘。', letter)
+        assert not facts['canComplete'] and revised['choices']==[entry['caseBinding']['confirmLabel']]
+        _, final = business('inbox.responded', lambda: respond_to(revised, choice=revised['choices'][0]),
+                            'done', title, '本人已核对。', revised)
+        assert final['body']==revised['body'] and len(final['posts'])==2
+        other = dict(send, requestKey='meeting-acceptance-B', text='周四由小安布展。')
+        _, another = business('manual.request', lambda: click(**other)['id'], 'attention', '展会', heading+'小安 · 周四布展。')
+        assert another['id']!=final['id'] and not another['posts'] and cfg.mailbox.listing()['total']==total+2
+        assert click(op='inbox',action='view',id=final['id'])['body']==final['body']
+        print('通过 · 临时整理、明确复用、查阅知识、试配、确认、两份独立提交、原信补充和办结', flush=True)
+
     # 不启动轮询器或钉钉进程。未被合成项目响应拦截的查询直接失败。
     with (patch('integrations.setup_plan.installed', return_value=True),
           patch('integrations.gitlab_reader._client', side_effect=AssertionError('不访问外部项目')),
@@ -363,6 +430,7 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
         pipeline()
         writing()
         approvals(*manual)
+        reuse()
 
 
 if __name__ == '__main__':

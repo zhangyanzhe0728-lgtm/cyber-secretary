@@ -292,9 +292,11 @@ async function load(id=selected,mark=false,initial=false){
   const ticket=++seq;
   // 轮询不能抢走显式选择或覆盖刚开始编辑的反馈。
   loadingLetter=true;
+  // 跨信时先停用即将替换的旧详情。重复查看同一封信仍可继续编辑。
+  detail.inert=!!selected&&id!==selected;
   try{await loadLetter(ticket,id,mark,initial)}
   catch(error){if(ticket===seq)badges(null);throw error}
-  finally{if(ticket===seq)loadingLetter=false}
+  finally{if(ticket===seq){loadingLetter=false;detail.inert=false}}
 }
 async function loadLetter(ticket,id,mark,initial){
   const data=await request('list');
@@ -307,18 +309,20 @@ async function loadLetter(ticket,id,mark,initial){
   const item=data.items.find(m=>m.id===id);
   const m=!item?null:virtual(item)?item:await request(mark?'open':'view',{id});
   if(ticket!==seq)return;
-  if(!mark&&editing&&id===selected)return;
+  if(editing&&(!mark||id!==selected))return;
   if(m&&!virtual(m)&&m.updated===item.updated){
     // 路由日志和各助手的处理状态由汇总补齐，不能把旧版的操作放到新正文上。
     if(m.state===item.state)Object.assign(m,{target:item.target,section:item.section,reason:item.reason});
     if(item.unread&&!m.unread){item.unread=false;data.unread=Math.max(0,data.unread-1)}
   }
   items=data.items;badges(data);
+  // 同一封已展开的信再次标为已读时，响应返回前可能已开始输入。保留草稿和它对应的原版本。
+  if(editing){renderList();return}
   const changed=selected!==id||JSON.stringify(letter)!==JSON.stringify(m);
   selected=id;letter=m;loadedCounts=counts;
   renderList();
   if(changed||!detail.hasChildNodes()||mark||busy||initial)renderDetail();
-  if(mark&&m){detail.focus({preventScroll:true});if(narrow())window.scrollTo(0,0)}
+  if(mark&&m){detail.inert=false;detail.focus({preventScroll:true});if(narrow())window.scrollTo(0,0)}
 }
 async function pulse(force=false){
   if(loading||loadingLetter||document.hidden||busy)return;

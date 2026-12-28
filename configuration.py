@@ -8,10 +8,11 @@ import re
 import sqlite3
 from pathlib import Path
 import threading
+import unicodedata
 
 from events import EventBus, adapters
 from events.routing import Journal, evaluate
-from events.registry import validate_hit_sample
+from events.registry import ToolRefused, validate_hit_sample
 from events.impl.chat import CHAT_SOURCE, CHAT_SUBSCRIPTION, OWNER_MESSAGE, SETUP_TOOLS
 from events.impl.inbox import INBOX_SOURCE
 from events.impl.agent import AGENT_SOURCE
@@ -240,6 +241,28 @@ def _check_enabled_outputs(previous, document):
                                         "当前自动任务助手不支持该工具的返回类型，请更换执行助手或暂停该订阅。")
 
 
+def manual_name(name):
+    return unicodedata.normalize('NFKC', name).strip().casefold()
+
+
+def check_manual_changes(previous, document, config=None):
+    """手动提交按名称选入口。阻止新建或改名引入歧义，旧配置仍能打开、暂停和修复。"""
+    old = {s['id']:s['name'] for s in previous['sources'] if s['kind'] == 'manual'}
+    used, changed = set(), set()
+    for source in document['sources']:
+        if source['kind'] != 'manual':
+            continue
+        key = manual_name(source['name'])
+        if old.get(source['id']) != source['name']:
+            changed.add(key)
+        if key in used and key in changed:
+            raise ToolRefused('已有手动入口使用此名称，请先核对原订阅，未创建第二个入口。')
+        used.add(key)
+    if changed:
+        from integrations.workflows import check_previous_entries
+        check_previous_entries(config, old, {s['id']:s['name'] for s in document['sources'] if s['kind']=='manual'})
+
+
 def check_schedule_changes(previous, document):
     """只在创建、改期或新增启用范围时检查时效。历史单次计划仍可读取、停用。"""
     old = {source['id']: source for source in previous['sources']}
@@ -384,6 +407,7 @@ class ConfigStore:
             if not any(s['kind'] == INBOX_SOURCE['kind'] and s['id'] == self.inbox_source_id
                        for s in document['sources']):
                 raise ValueError('不能修改内置事件源 ID')
+            check_manual_changes(self._document, document, self)
             effective_at = check_schedule_changes(self._document, document)
             document['revision'] += 1
             temporary = self.path.with_suffix('.tmp')

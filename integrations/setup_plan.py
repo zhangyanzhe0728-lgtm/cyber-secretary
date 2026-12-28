@@ -87,7 +87,7 @@ def _pause(base, ids):
                            sources=[], samples=[], additions=[], external=[], blockers=[])
 
 
-def _build(base, raw, mode, *, bindings=False):
+def _build(base, raw, mode, *, bindings=False, config=None):
     if not isinstance(raw,dict) or set(raw) - {'subscriptions','sources','local','samples'}:
         raise ValueError('只提交 sources、subscriptions、samples 和需要的 local。登录、MCP 服务和新增执行权限由主人单独接入')
     plan = deepcopy(raw)
@@ -164,7 +164,7 @@ def _build(base, raw, mode, *, bindings=False):
     missing = selected_tools - available - LOCAL.keys()
     if missing:
         raise ValueError('先由本人接入并授权缺少的工具，再重试。未授权工具 ' + ', '.join(sorted(missing)))
-    candidate = prepare(working, plan)
+    candidate = prepare(working, plan, config=config)
     from configuration import check_schedule_changes
     check_schedule_changes(base, candidate)
     # 修改只替换目标，保持其余配置和原有顺序。
@@ -202,6 +202,9 @@ def _review(base, candidate, plan, tools, mode):
             else:
                 external.append('接收钉钉事件，范围以已接入的会话和发送人为准')
     uses_ding = any(i['kind']=='dingtalk' for i in items)
+    # 同一组内部事项的读写授权完全一致时，只说明一次。权限不同时仍逐条列出。
+    shared = (len(subs)>1 and all(s.get('caseBinding', {}).get('kind') in ('event','response') for s in subs)
+              and len({frozenset(s.get('autoTools', [])) for s in subs}) == 1)
     for sub in subs:
         delivery = sub['delivery']
         binding = sub.get('caseBinding')
@@ -210,7 +213,8 @@ def _review(base, candidate, plan, tools, mode):
             auto = sub.get('autoTools', [])
             check = '自动核对事项' if read in auto else '每次核对事项需确认'
             deliver = '自动更新本人站内信' if write in auto else '每次更新本人站内信需确认'
-            external.append('「' + (sub.get('name') or sub['id']) + '」' + check + '，' + deliver + '。处理可能消耗模型用量。')
+            who = f'这 {len(subs)} 项订阅均' if shared else '「' + (sub.get('name') or sub['id']) + '」'
+            external.append(who + check + '，' + deliver + '。处理可能消耗模型用量。')
             if binding['kind'] == 'gitlab':
                 project = sources[binding['sourceId']]['config']
                 resource = ('合并请求的代码差异' if project['feed'] == 'merge_requests' else
@@ -261,7 +265,7 @@ def _review(base, candidate, plan, tools, mode):
                 external=list(dict.fromkeys(external)), blockers=list(dict.fromkeys(blockers)))
 
 
-def compile_request(base, request):
+def compile_request(base, request, *, config=None):
     """预览和确认必须走同一校验路径。任何时刻都不接受客户端传回的完整配置。"""
     if not isinstance(request,dict) or type(request.get('baseRevision')) is not int:
         raise ValueError('先用 inspect_setup 取得整数 baseRevision')
@@ -282,7 +286,7 @@ def compile_request(base, request):
     if mode not in ('create','update') or args!={'plan'}:
         raise ValueError('create 或 update 传 plan，pause 传 ids，connect 传 connector')
     try:
-        candidate, plan, tools = _build(base, request['plan'], mode)
+        candidate, plan, tools = _build(base, request['plan'], mode, config=config)
         return candidate, _review(base, candidate, plan, tools, mode)
     except (KeyError, TypeError, AttributeError, IndexError) as exc:
         raise ValueError('方案格式不符。请参考 inspect_setup 返回的示例和字段结构') from exc

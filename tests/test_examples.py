@@ -27,8 +27,8 @@ def publish(path, doc):
 class ExampleTests(unittest.TestCase):
     def test_every_path_is_configured_and_finishes_with_the_right_result(self):
         examples = workflows.examples()
-        self.assertEqual([d['id'] for d in examples], ['writing', 'review', 'pipeline'])
-        self.assertEqual(sum(len(d['demo']) for d in examples), 15)
+        self.assertEqual([d['id'] for d in examples], ['writing', 'review', 'pipeline', 'minutes'])
+        self.assertEqual(sum(len(d['demo']) for d in examples), 25)
         totals, results = [], []
         for item in examples:
             steps = {s['id']: s for s in item['demo']}
@@ -52,8 +52,8 @@ class ExampleTests(unittest.TestCase):
             self.assertEqual(seen, steps.keys())
             totals.append(len(ends))
             self.assertNotIn(item['intent'], json.dumps(item['demo'], ensure_ascii=False))
-        self.assertEqual(totals, [5, 4, 4])
-        self.assertCountEqual(results, ['place'] * 3 + ['short'] * 3 + ['draft'])
+        self.assertEqual(totals, [5, 4, 4, 4])
+        self.assertCountEqual(results, ['place'] * 3 + ['short'] * 3 + ['draft','fixed-group','fixed-dates'])
 
     def test_replacing_a_template_is_sufficient_no_private_fields(self):
         doc = writing()
@@ -75,6 +75,23 @@ class ExampleTests(unittest.TestCase):
             self.assertEqual(sample['name'], '设备借还')
             self.assertEqual(sample['demo'][0]['actions'], [dict(label='归还', to='back', primary=True)])
             self.assertEqual(sample['demo'][1]['status'], '已归还')
+
+    def test_branch_controls_are_explicit_public_values_only(self):
+        doc = writing()
+        change = doc['demo'][1]['preview'] = dict(surface='示例会话',intent='仅保存偏好。',private='hidden')
+        with TemporaryDirectory() as tmp, patch.object(workflows,'LIBRARY',Path(tmp).resolve()):
+            path = workflows.LIBRARY / 'alternate.json'
+            publish(path,doc)
+            item, = workflows.examples()
+            self.assertEqual(item['demo'][1]['intent'], change['intent'])
+            self.assertEqual(item['demo'][1]['surface'], change['surface'])
+            self.assertNotIn('hidden',str(item))
+            for key, invalid in [('intent',''), ('intent','多行\n文本'), ('surface','长'*25), ('intent',False)]:
+                with self.subTest(key=key,invalid=invalid):
+                    doc['demo'][1]['preview'] = {key:invalid}
+                    publish(path,doc)
+                    self.assertEqual(workflows.examples(),[])
+                    self.assertIsNotNone(workflows._document(path))
 
     def test_missing_disabled_oversized_invalid_or_cyclic_samples_are_isolated(self):
         doc = writing()

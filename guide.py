@@ -73,6 +73,7 @@ class Local:
         info = self.request('starter')
         if info.get('format') != 1 or Path(info['configPath']) != DEFAULT_CONFIG.resolve():
             raise ValueError('该服务不属于当前目录的默认工作台，请核对目录和端口')
+        self.path = DEFAULT_CONFIG
 
     def request(self, route, document=None):
         conn = HTTPConnection('127.0.0.1', self.port, timeout=45 if route == 'config' and document else 8)
@@ -152,9 +153,9 @@ def append_items(current, items, key='id', *, resume=False):
             raise ValueError(f'同名配置内容不同，未覆盖：{ident}。请复用已有引用或从工作台修改')
 
 
-def prepare(base, plan):
+def prepare(base, plan, *, config=None):
     """构建拟启用的完整配置。工具选择沿用运行层的注册名和配置校验。"""
-    from configuration import validate_config
+    from configuration import check_manual_changes, validate_config
     from sessions.tools import TOOL_DEFINITIONS
     from sessions.config import session_defaults
     keys = {'accounts', 'sources', 'subscriptions', 'samples', 'local', 'mcp', 'agentTools', 'availableTools'}
@@ -185,6 +186,7 @@ def prepare(base, plan):
             raise ValueError('方案订阅必须显式提供 rules 和 delivery，启停由配置助手管理')
     append_items(doc['subscriptions'], [dict(s, enabled=True) for s in subscriptions], resume=True)
     validate_config(doc)
+    check_manual_changes(base, doc, config)
     return doc
 
 def inspect_plan(doc, plan):
@@ -254,7 +256,7 @@ def execute(args):
         return dict(server.save(base, candidate), paused=sorted(selected),
                     caution='暂停不删除记录、撤销全局权限或终止已入队的任务。')
     plan = json.loads(args.plan.read_text('utf-8-sig'), object_pairs_hook=unique_objects)
-    candidate = prepare(base, plan)
+    candidate = prepare(base, plan, config=server)
     check_schedule_changes(base, candidate)
     # 首次启用显式选择的助手也必须参与试配。保存前仍核对原工作台、权限和连接状态。
     requested = getattr(args, 'assistant', None)

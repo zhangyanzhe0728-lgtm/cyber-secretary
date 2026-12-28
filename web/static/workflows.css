@@ -29,11 +29,18 @@
 .workflow-summary{display:grid;grid-template-columns:minmax(0,max-content) minmax(0,1fr);gap:5px 14px;margin:8px 0 14px}
 .workflow-summary dt{color:var(--wf-muted)}
 .workflow-summary dd{margin:0}
+.workflow-prefs{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:12px 0}
+.workflow-prefs strong{margin-right:auto;font-size:14px}
+.workflow-prefs button{padding:8px 12px;border-radius:9px;font-size:14px}
+.workflow-prefs button[aria-pressed=true]{color:var(--leaf);border-color:var(--leaf);background:var(--wf-highlight);font-weight:600}
+.workflow-prefs button[aria-pressed=true]::before{content:'✓';margin-right:5px}
 .workflow-scope{background:var(--soft);border-radius:10px;padding:10px 12px;font-size:13px}
 .workflow-access{margin-block:10px;font-size:13px}
 #setup-review :is(.workflow-scope,.workflow-access) ul{margin-bottom:0}
 .workflow-fields .setup-actions{justify-content:flex-end}
 @media(max-width:600px){
+  .workflow-prefs strong{width:100%}
+  .workflow-prefs button{flex:1 1 auto;padding-inline:5px}
   .workflow-tabs button{flex:1 1 auto;padding-inline:9px}
   .workflow-example :is(.workflow-event,.workflow-result){padding:10px 11px}
   .workflow-fields .setup-actions :is(button,small){padding-inline:7px}

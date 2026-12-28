@@ -105,6 +105,7 @@ function setupBody(r){
     if(r.canRefreshSources===true&&!reload)return `<div class="setup-end">
       来源或配置有变化，请重新选择范围。${cmd('重新加载来源','workflowRefresh',r.id)}</div>`;
     if(r.mode==='workflow'&&r.canRefreshSources!==true)return '<div class="setup-end">原方案已失效，请在会话中重新说明需求。</div>';
+    if(r.reused&&r.savedRevision===r.currentRevision)return `<div class="setup-end">原方案已失效，已有配置保持不变。${cmd('查看订阅','setupSubs')}</div>`;
     if(r.workflows?.length&&r.savedRevision)return `<div class="setup-end">配置有更新，请核对当前订阅。${cmd('查看订阅','setupSubs')}</div>`;
     return `<div class="setup-end">原方案需要重新核对。${reload?'请先同步，再告诉秘书继续试配。':'请在这里告诉秘书继续核对并试配。'}
       ${reload?cmd('同步配置','setupReload'):''}</div>`;
@@ -198,8 +199,9 @@ async function openSetupConnection(key,defaults={}){
 async function decideSetup(id,action,subscriptionId,scheduleConfig,workflow){
   if(setupBusy||sendingOwner||checkingReceipt||setupReview?.id!==id)return;
   const stopping=action==='stopWorkflow';
-  const savedAction=stopping||action==='reschedule'||action==='stopSchedule';
-  const editable=stopping?setupReview.workflows?.length&&!setupReview.stopped:setupReview.schedule?.editable;
+  const recheck=action==='prepareWorkflow'&&setupReview.workflows?.some(w=>w.id===workflow?.id&&w.reusable);
+  const savedAction=stopping||recheck||action==='reschedule'||action==='stopSchedule';
+  const editable=recheck||(stopping?setupReview.workflows?.length&&!setupReview.stopped:setupReview.schedule?.editable);
   if(setupReview.state!=='ready'&&!(savedAction&&setupReview.state==='saved'&&editable))return;
   if(stopping&&setupReview.state!=='saved')return;
   const saving=action==='apply'||action==='stopSchedule'||stopping;

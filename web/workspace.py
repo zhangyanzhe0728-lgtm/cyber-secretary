@@ -418,6 +418,10 @@ def workspace(data, config, secretary, agents, messenger):
     if method == 'inbox':
         if data.get('action') in ('list', 'counts'):
             return overview(config, secretary, agents, data['action']=='counts')
+        if data.get('action') in ('respond', 'redeliver'):
+            # 取配置、落盘回执和入队之间，不能插入一次改变原处理规则的确认。
+            with journal.lock:
+                return inbox_api.handle(config, secretary, data)
         return inbox_api.handle(config, secretary, data)
     if method in ('setupDecision', 'setupConnection'):
         data = dict(data)
@@ -453,16 +457,17 @@ def workspace(data, config, secretary, agents, messenger):
     if method in ('ownerMessage','steerTurn'):
         return owner_message(data, config, secretary)
     if method == 'manualRequest':
-        doc = config.read()
-        source = next((s for s in doc['sources'] if s['kind'] == 'manual' and s['id'] == data.get('sourceId')), None)
         key, text = data.get('requestKey'), data.get('text')
-        if not source or not isinstance(key, str) or not re.fullmatch('[a-zA-Z0-9_-]{8,80}', key):
-            raise ValueError('请选择有效的手动来源并提供请求标识')
         if not isinstance(text, str) or not text.strip() or len(text) > 8000:
             raise ValueError('请求内容应为 1–8000 字')
-        now = datetime.now(timezone.utc)
-        event = adapters.make_event(source, 'manual.request', key, now.isoformat(), now, dict(text=text.strip()))
-        matches, state = journal.route(doc, event, secretary.enqueue)
+        with journal.lock:
+            doc = config.read()
+            source = next((s for s in doc['sources'] if s['kind'] == 'manual' and s['id'] == data.get('sourceId')), None)
+            if not source or not isinstance(key, str) or not re.fullmatch('[a-zA-Z0-9_-]{8,80}', key):
+                raise ValueError('请选择有效的手动来源并提供请求标识')
+            now = datetime.now(timezone.utc)
+            event = adapters.make_event(source, 'manual.request', key, now.isoformat(), now, dict(text=text.strip()))
+            matches, state = journal.route(doc, event, secretary.enqueue)
         return dict(id=event.id, state=state, matches=matches)
     if method == 'catalog':
         return dict(sources={k:dict(label=a.label, settings=a.settings, alternateSettings=a.alternate_settings)

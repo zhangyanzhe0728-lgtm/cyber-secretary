@@ -237,7 +237,14 @@ def workflow_step(event, count, last):
     """仅替代模型的决策。流程卡、接收范围、试配与原信更新走工作台服务。"""
     if not count:
         return 'get_event_definition', dict(type=event['type'])
+    from integrations.workflows import examples
+    sample = next(item for item in examples() if item['id']=='minutes')
+    steps = {s['id']: s for s in sample['demo']}
     if event['type'] == 'owner.message':
+        text = event['data']['text']
+        if text in (steps['first']['event'], steps['group']['event']):
+            step = next(s for s in steps.values() if text == s['event'])
+            return step['body'] + ' ' + step['evidence']
         if count == 1:
             return 'inspect_setup', {}
         if count == 2:
@@ -247,12 +254,23 @@ def workflow_step(event, count, last):
                 params.update(workflow='writing', answers=dict(name='例会通知'))
             elif text == '请优先评审交互':
                 params.update(workflow='review', answers=dict(focus='interaction'))
+            elif text in (steps['group']['intent'], steps['people']['event']):
+                params.update(workflow=sample['id'], answers=dict(layout='owner'))
             return 'propose_setup', params
+        if last.get('status') in ('awaiting_confirmation','unchanged'):
+            return last['note']
         return '可以先体验示例，再按需要配置。'
     assert event['type'] in ('manual.request', 'inbox.responded')
     if count == 1:
         return 'ext_local_read_case', {}
     if count == 2:
+        if (event['data'].get('text') in (steps['second-group']['event'],steps['fixed-group']['event'])
+                or event['data'].get('choice') == steps['done']['event'].rstrip('。')):
+            phase = 'done' if last['canComplete'] else 'fixed-group' if last['case'] else 'second-group'
+            step = steps[phase]
+            body = step['body'] + (' '+step['evidence'] if not last['case'] else '')
+            state = 'done' if last['canComplete'] else 'attention' if last['case'] else 'working'
+            return 'ext_local_update_case', dict(receipt=last['receipt'], title=step['title'],body=body,state=state)
         if last['canComplete']:
             state, body = 'done', '你已确认这份通知。'
         elif not last['case']:

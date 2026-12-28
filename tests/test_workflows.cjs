@@ -266,7 +266,7 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     if(!modelPort)assert.equal(await page.textContent('#intent-text'),originalText);
     const original=await get('config'),gallery=await review();
     assert.equal(gallery.mode,'workflow');
-    assert.deepEqual(gallery.workflows.map(w=>w.id),['review','pipeline','writing']);
+    assert.deepEqual(gallery.workflows.map(w=>w.id),['review','pipeline','writing','minutes']);
     await page.click('#first-flag');
     await page.click('#more-examples');
     assert.ok(await page.isDisabled('#example-use'));
@@ -280,6 +280,14 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     page.on('request',req=>{
       if(req.method()==='POST'&&req.url().startsWith(url))requests.push(req.postDataJSON().op||req.url());
     });
+    await click('workflowExample','minutes');
+    await click('workflowNext','group');await click('workflowNext','people');
+    await click('workflowEdit');
+    assert.equal(await form.locator('[name=layout]').inputValue(),'owner');
+    await click('workflowBack');await click('workflowRestart');
+    await click('workflowNext','dates');await click('workflowEdit');
+    assert.equal(await form.locator('[name=layout]').inputValue(),'deadline');
+    await click('workflowBack');
     for(const w of gallery.workflows){
       await click('workflowExample',w.id);
       assert.ok((await card.innerText()).includes(w.demo[0].title));
@@ -526,7 +534,15 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     sample.demo.push({...sample.demo[0],id:'change',title:'补充会议地点',actions:[]});
     sample.plan=JSON.parse(JSON.stringify(sample.plan).replaceAll('{{name}}','{{entry}}').replaceAll('{{tone.label}}','{{style.label}}'));
     fs.writeFileSync(path.join(folder,'meeting.json'),JSON.stringify(sample));
+    const optional=JSON.parse(fs.readFileSync(path.join(__dirname,'../guides/workflows/minutes.json'),'utf8'));
+    delete optional.demo[0].answers;
+    fs.writeFileSync(path.join(folder,'optional.json'),JSON.stringify(optional));
     await send('你能做什么？');
+    await click('workflowExample','optional');await click('workflowNext','group');await click('workflowEdit');
+    assert.equal(await form.locator('[name=layout]').inputValue(),'owner');
+    await click('workflowBack');await click('workflowRestart');await click('workflowNext','dates');await click('workflowEdit');
+    assert.equal(await form.locator('[name=layout]').inputValue(),'');
+    await click('workflowBack');
     await click('workflowExample','meeting');
     assert.ok((await card.innerText()).includes('日期与 <地点> 待核对'));
     await click('workflowNext','change');
@@ -537,6 +553,130 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     assert.deepEqual(local.answers,{entry:'会务草稿',style:'meeting'});
     assert.ok(JSON.stringify(local.subscriptions).includes('按会议安排精简'));
     await click('setupCancel');
+
+    const reusable=samples.find(w=>w.id==='minutes');
+    const demo=Object.fromEntries(reusable.demo.map(s=>[s.id,s]));
+    const unchanged=await get('config');
+    // 角标异步汇总方案、授权和待办。用收件接口中的实际信件判断是否误投。
+    const letters=()=>page.evaluate(async()=>{
+      const data=await ws('inbox',{action:'list'});
+      return data.items.filter(item=>!item.target).map(item=>[item.id,item.version]).sort();
+    });
+    await mine(0);
+    const beforeLetters=await letters();
+    assert.ok(beforeLetters.some(([ident])=>ident===id));
+    for(const turn of [demo.first,demo.group]){
+      await idle();
+      await input.fill(turn.event);await page.click('#owner-send:enabled');
+      await page.waitForFunction(text=>[...secretaryMessages.values()].some(j=>
+        j.event?.data?.text===text&&j.status==='completed'),turn.event);
+      await idle();assert.equal(await card.isVisible(),false);
+    }
+    assert.deepEqual(await get('config'),unchanged);
+    await send(demo.people.event);
+    const direct=await review();
+    assert.equal(direct.workflow,reusable.id);
+    assert.equal(direct.mode,'create');
+    assert.deepEqual(direct.answers,{layout:'owner'});
+    assert.ok((await card.innerText()).includes('执行助手 · '+(modelPort?'fixture':name)));
+    await fit(320,'dark');await capture('reuse-mobile');
+    await click('workflowChoice','deadline');
+    assert.notEqual((await review()).id,direct.id);
+    assert.equal((await review()).answers.layout,'deadline');
+    await click('setupCancel');
+    assert.deepEqual(await get('config'),unchanged);
+    await fit(1280);
+    await send(demo.group.intent);
+    await capture('reuse');
+    await click('setupApply');await op('workflowManual').waitFor();
+    const enabled=await get('config');
+    assert.equal(enabled.subscriptions.length,unchanged.subscriptions.length+2);
+    assert.deepEqual(await letters(),beforeLetters);
+    await mine(0);
+    const entry=(await review()).sources.find(s=>s.kind==='manual');
+    await send(demo.people.event);await op('workflowManual').waitFor();
+    assert.equal((await review()).reused,true);
+    assert.equal((await get('config')).revision,enabled.revision);
+    await click('workflowPause');await click('workflowStop');
+    await op('workflowResume').waitFor();
+    assert.equal(await op('workflowManual').count(),0);
+    await click('workflowResume');assert.equal((await review()).resuming,true);
+    await click('setupCancel');await op('workflowResume').waitFor();
+    assert.equal((await review()).stopped,true);
+    await click('workflowResume');
+    await click('setupApply');await op('workflowManual').waitFor();
+    await click('workflowManual');
+    assert.equal(await page.inputValue('#manual-form [name=sourceId]'),entry.id);
+    assert.equal(await page.inputValue('#manual-form [name=text]'),'');
+    await page.fill('#manual-form [name=text]',demo['second-group'].event);
+    await page.click('#manual-form button[type=submit]');
+    await page.waitForSelector('#panel',{state:'hidden'});
+    await page.click('nav [data-view=inbox]');
+    const currentRow=row.filter({hasText:demo['second-group'].title});
+    await currentRow.click();await state('working');
+    assert.ok((await mail.innerText()).includes(demo['second-group'].evidence));
+    const sameId=await currentRow.getAttribute('data-key');
+    assert.equal((await letters()).length,beforeLetters.length+1);
+    // 已展开的信再次点击时，在已读请求返回前输入，刷新列表不能清除补充内容。
+    await currentRow.locator('strong i').waitFor({state:'detached'});
+    let protectedSwitch=false,repeatOpen=false;
+    const slowOpen=async route=>{
+      const req=route.request();
+      if(req.method()==='POST'&&req.postDataJSON().action==='open'){
+        if(req.postDataJSON().id===id){
+          protectedSwitch=await mail.locator('#mail-note').evaluate(input=>{
+            input.focus();
+            return document.activeElement!==input;
+          });
+        }else if(repeatOpen&&req.postDataJSON().id===sameId){
+          await mail.locator('#mail-note').fill(demo['fixed-group'].event);
+        }
+      }
+      await route.fallback();
+    };
+    await page.route('**/api/workspace',slowOpen);
+    try{
+      // 从 A 切换到 B 时，B 加载期间不能让人继续在即将消失的 A 中输入。
+      await page.locator('#mail-list [data-op=mailOpen][data-key="'+id+'"]').click();
+      await state('done');
+      assert.equal(protectedSwitch,true);
+      await currentRow.click();await state('working');
+      const beforeMark=await currentRow.elementHandle();
+      repeatOpen=true;
+      await currentRow.click();
+      await page.waitForFunction(row=>!row.isConnected,beforeMark);
+      assert.equal(await mail.locator('#mail-note').inputValue(),demo['fixed-group'].event);
+    }finally{await page.unroute('**/api/workspace',slowOpen)}
+    await mail.locator('#mail-compose button[type=submit]').click();await state('attention');
+    await snap(prefix+'reuse-reply');
+    await mail.locator('#mail-thread-confirm').click();await state('done');
+    assert.ok((await mail.locator('.mail-thread-body').first().innerText()).includes(demo['fixed-group'].body));
+    assert.equal(await currentRow.getAttribute('data-key'),sameId);
+    assert.equal((await letters()).length,beforeLetters.length+1);
+    await page.click('nav [data-view=secretary-chat]');
+    await click('workflowAdjust');await click('workflowChoice','deadline');
+    assert.equal((await review()).mode,'update');
+    await click('setupCancel');await op('workflowManual').waitFor();
+    assert.equal((await review()).answers.layout,'owner');
+    await click('workflowAdjust');await click('workflowChoice','deadline');
+    await click('setupApply');await op('workflowManual').waitFor();
+    const adjustedConfig=await get('config');
+    assert.deepEqual(adjustedConfig.sources,enabled.sources);
+    assert.deepEqual(adjustedConfig.subscriptions.map(s=>s.id),enabled.subscriptions.map(s=>s.id));
+    for(const sub of (await review()).subscriptions){
+      await click('setupSubs');
+      await page.click(`#subscription-list [data-op=toggleSub][data-key="${sub.id}"]`);
+      await page.waitForFunction(key=>!subBy(key).enabled,sub.id);
+      await page.click('nav [data-view=secretary-chat]');
+      await send(demo.people.event);
+      assert.match(await card.innerText(),/部分暂停/);
+      assert.ok((await card.innerText()).includes('确认后恢复「'+sub.name+'」'));
+      await click('setupApply');await op('workflowManual').waitFor();
+      // 两轮都用同一偏好比较下一次暂停的名称。
+      await click('workflowAdjust');await click('workflowChoice','deadline');
+      await click('setupApply');await op('workflowManual').waitFor();
+    }
+    console.log(name+' · 临时整理、复用偏好、重新试配、取消、恢复、手动提交及原信核对通过');
     assert.deepEqual(errors,[]);
     console.log(name+' · 流程演示、合成项目与群授权、试配、启用、权限保留、提交、追问、返修、本人确认、暂停与自定义模板通过');
   }catch(err){

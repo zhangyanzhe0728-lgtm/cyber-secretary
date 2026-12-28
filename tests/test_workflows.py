@@ -108,7 +108,7 @@ class Workflows(WorkflowCase):
     def test_workflow_is_inert_until_owner_verifies_and_enables(self):
         card = self.open()
         before = self.store.read()
-        self.assertEqual({w['id'] for w in card['workflows']}, {'writing','review','pipeline'})
+        self.assertEqual({w['id'] for w in card['workflows']}, {'writing','review','pipeline','minutes'})
         with self.assertRaises(ValueError):
             self.decision(card)
         with self.assertRaises(ValueError):
@@ -284,7 +284,7 @@ class Workflows(WorkflowCase):
         path.write_text('{"enabled":false}', 'utf-8')
         (local/'writing.json').write_text('{"enabled":false}', 'utf-8')
         (local/'pipeline.json').write_text('{"name":"a","name":"b"}', 'utf-8')
-        self.assertEqual(set(workflows.library(self.store)), {'review'})
+        self.assertEqual(set(workflows.library(self.store)), {'review','minutes'})
         self.assertEqual(self.store.read(), before)
         self.route('list-1',card['samples'][0]['event'])
         first = self.write(self.call('ext_local_read_case'),'共四件')

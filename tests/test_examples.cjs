@@ -113,7 +113,7 @@ module.exports=async({url,page,snap,get,errors,first,guidance,modelPort})=>{
             await page.click('#example-reset');
           }
         }
-        assert.deepEqual(totals,[5,4,4]);
+        assert.deepEqual(totals,[5,4,4,4]);
       }
       await page.click('#example-exit');
       await fit(320,'dark');await snap('start-dark-narrow');
@@ -127,6 +127,19 @@ module.exports=async({url,page,snap,get,errors,first,guidance,modelPort})=>{
       await page.click('#intent-return');
       assert.equal(await body(),item.demo.find(s=>s.id==='short').body);
       await use();await page.click('#intent-dismiss');snapshotRequests();
+      const reusable=samples.find(s=>s.id==='minutes');
+      const grouped=reusable.demo.find(s=>s.id==='group');
+      await open();await choice(reusable.id).click();
+      assert.ok((await page.innerText('.example-letter header')).includes(reusable.demo[0].surface));
+      await next(grouped.id).click();await next('people').click();
+      await snap('reuse-choice');
+      await next('second-group').click();await next('fixed-group').click();await next('done').click();
+      await use();
+      assert.equal(await page.innerText('#intent-text'),grouped.intent);
+      assert.doesNotMatch(grouped.intent,/小林|小许|发布会|周五/);
+      await page.click('#intent-return');await page.click('#example-reset');await use();
+      assert.equal(await page.innerText('#intent-text'),reusable.intent);
+      await page.click('#intent-dismiss');snapshotRequests();
       await fit(1152,'light');
       // 模板响应变化后直接更换分支、样式和需求，标记作为普通文字。
       const a={...item.demo[0],id:'a',title:'借还 <设备>',body:'<button data-op="manual">点击</button>',
@@ -151,6 +164,20 @@ module.exports=async({url,page,snap,get,errors,first,guidance,modelPort})=>{
       await page.click('#assistant-start [data-model-open]');await page.keyboard.press('Escape');
     }else if(first==='both'){
       assert.equal(await page.isVisible('#try-examples'),false);
+      const reusable=samples.find(s=>s.id==='minutes');
+      await open();await choice(reusable.id).click();await next('group').click();await use();
+      const original=reusable.demo.find(s=>s.id==='group').intent;
+      assert.equal(await field.inputValue(),original);
+      await field.fill(original+' 请不要外发。');
+      await page.click('#intent-return');await page.click('#example-reset');
+      assert.ok(await page.isDisabled('#example-use'));
+      await next('group').click();
+      assert.ok(await page.isEnabled('#example-use'));
+      await page.keyboard.press('Escape');
+      assert.equal(await field.inputValue(),original+' 请不要外发。');
+      page.once('dialog',d=>d.accept());
+      await page.click('#intent-dismiss');snapshotRequests();
+      await open();await choice(item.id).click();await page.keyboard.press('Escape');
       await page.setViewportSize({width:1000,height:644});
       await open();
       // 弹窗和发送按钮在这个尺寸有重叠。连续点按不应穿过刚关闭的弹窗。

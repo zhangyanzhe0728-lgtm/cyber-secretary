@@ -9,6 +9,7 @@ const workflowExamples=(()=>{
   const pair=()=>pairs.get(conversation.provider);
   const active=()=>!!pair()?.active;
   const step=()=>path[path.length-1];
+  const intent=()=>path.slice().reverse().find(s=>s.intent)?.intent||example.intent;
 
   // 弹窗收起或草稿切换后，连续点按同一位置可能落在下层的发送、授权或安装按钮上。
   // 两次点击的目标不同，浏览器不一定把它们识别为双击。只拦截紧接着的原地点按。
@@ -40,7 +41,7 @@ const workflowExamples=(()=>{
         <div><small>${esc(current.source)}</small><p>${esc(current.event)}</p></div>
       </div>
       <section class="example-letter" aria-live="polite">
-        <header><span><svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" fill="none" stroke-width="1.5"><rect x="2" y="4" width="16" height="12" rx="2"/><path d="m3 5 7 6 7-6"/></svg>示例站内信 · ${esc(current.subject)}</span>
+        <header><span>${current.surface?esc(current.surface):'<svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" fill="none" stroke-width="1.5"><rect x="2" y="4" width="16" height="12" rx="2"/><path d="m3 5 7 6 7-6"/></svg>示例站内信'} · ${esc(current.subject)}</span>
           <strong class="${actions?'pending':''}">${esc(current.status)}</strong></header>
         <div>
           ${saved&&actions?`<p class="example-revision">${esc(current.body)}</p>`:''}
@@ -57,6 +58,7 @@ const workflowExamples=(()=>{
         <button type="button" class="quiet" id="example-reset">↺ 从头体验</button></div>`:''}`;
     content.querySelector('h2').focus({preventScroll:true});
     dialog.scrollTop=0;
+    sync();
   }
   function select(item){
     if(!item)return;
@@ -71,7 +73,6 @@ const workflowExamples=(()=>{
     dialog.showModal();
     if(!example||item&&example!==item)select(item||items[0]);
     else draw();
-    sync();
   }
   tabs.onclick=e=>{
     const button=e.target.closest('button[data-example]');
@@ -91,7 +92,7 @@ const workflowExamples=(()=>{
   };
   $('#example-exit').onclick=()=>dialog.close();
   $('#try-examples').onclick=$('#scope-examples').onclick=$('#more-examples').onclick=()=>open();
-  $('#intent-return').onclick=()=>open(pair()?.example||waiting);
+  $('#intent-return').onclick=()=>open(pair()?.example||waiting?.example);
 
   function intro(show,needChoice){
     const choosing=!!waiting&&needChoice;
@@ -117,7 +118,8 @@ const workflowExamples=(()=>{
   function reason(){
     if(openedFor!==conversation.selection)return '助手已变化，请退出示例核对后再试。';
     if(pair()?.saved)return '请先恢复或丢弃保留的原草稿，再填入新需求。';
-    if(pair()&&pair().example!==example)return '本助手还有一份新需求，请先发送或取消它。';
+    const draft=pair();
+    if(draft&&(draft.example!==example||draft.intent!==intent()))return '本助手已有另一份需求，请先发送或取消它。';
     return busy();
   }
   // 填入后若轮询带来了待答或待批事项，不让新需求成为回答。保留原消息的核对与重试。
@@ -132,7 +134,7 @@ const workflowExamples=(()=>{
       $('#example-reason').textContent=message;
       $('#example-use').disabled=!!message;
     }
-    const d=pair(),item=d?.example||waiting;
+    const d=pair(),item=d?.example||waiting?.example;
     panel.hidden=!item;
     if(!item)return;
     const editing=active(),ready=usable();
@@ -154,7 +156,7 @@ const workflowExamples=(()=>{
       ownerText.value?'新需求 · 原草稿保留在下方':'准备发送的需求';
     $('#intent-title').textContent=title;
     $('#intent-text').hidden=editing;
-    $('#intent-text').textContent=editing?'':d?.other.text??item.intent;
+    $('#intent-text').textContent=editing?'':d?.other.text??waiting?.intent;
     $('#intent-hint').textContent=uncertain?
       (editing?'未查到入队记录。重试前请先核对会话。':'新需求的发送结果待核对，切回后可再查。'):
       blocked||(!ready?
@@ -175,7 +177,7 @@ const workflowExamples=(()=>{
     if(!waiting||pair()||busy()||!usable())return false;
     const offer={text:waiting.intent};
     const use=replace||!ownerText.value;
-    pairs.set(conversation.provider,{example:waiting,active:use,other:use?connections.takeDraft():offer});
+    pairs.set(conversation.provider,{...waiting,active:use,other:use?connections.takeDraft():offer});
     if(use)connections.restoreDraft(offer);
     waiting=null;
     return true;
@@ -187,7 +189,8 @@ const workflowExamples=(()=>{
   $('#example-use').onclick=()=>{
     if(!dialog.open||reason())return sync();
     dialog.close();
-    if(!pair())waiting=example;
+    // 只取当前路径上最近声明的公开需求。示例正文、选项文字和演示记录不拼进草稿。
+    if(!pair())waiting={example,intent:intent()};
     $('#chat-scope').hidden=true;
     $('#chat-capabilities').setAttribute('aria-expanded','false');
     firstUse.resume();
@@ -229,7 +232,7 @@ const workflowExamples=(()=>{
         showError('#owner-error',null);
       }else if(d.saved){
         if(!confirm('丢弃这份保留的原草稿？'))return;
-      }else if(text&&text!==d.example.intent&&!confirm('取消后会丢弃你对新需求的修改。继续吗？'))return;
+      }else if(text&&text!==d.intent&&!confirm('取消后会丢弃你对新需求的修改。继续吗？'))return;
       if(d.active)connections.restoreDraft(d.other);
       pairs.delete(conversation.provider);
     }else waiting=null;

@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS sends(
 CREATE TABLE IF NOT EXISTS posts(
  id TEXT PRIMARY KEY, letter TEXT, created TEXT, body TEXT, response TEXT, state TEXT);
 CREATE INDEX IF NOT EXISTS by_subscription ON letters(subscription);
+CREATE INDEX IF NOT EXISTS submitted_by_subscription ON letters(subscription) WHERE state='submitted';
 CREATE INDEX IF NOT EXISTS letter_origin ON letters(origin);
 CREATE INDEX IF NOT EXISTS letter_counts ON letters(unread,updated);
 CREATE INDEX IF NOT EXISTS letter_actions ON letters(id) WHERE state!='done' AND kind!='notice';

@@ -229,6 +229,56 @@ class ApiOnlyBusiness(unittest.TestCase):
         self.assertEqual([turn['event']['type'] for turn in self.model.turns],
                          ['owner.message', 'manual.request', 'manual.request', 'inbox.responded'])
 
+    def test_workflow_conflict_is_a_refusal_not_an_uncertain_submission(self):
+        def decide(prompt, index, messages):
+            if index == 0:
+                return 'get_event_definition', dict(type='owner.message')
+            if index == 1:
+                return 'inspect_setup', {}
+            if index == 2:
+                return 'propose_setup', dict(mode='workflow', workflow='minutes', answers=dict(layout='owner'),
+                                             baseRevision=cases.tool_result(messages[-1])['baseRevision'])
+
+        cfg = self.app.config
+        doc = cfg.read()
+        doc['sources'].append(dict(id='notes', name='原有手动入口', kind='manual', config={}))
+        cfg.save(doc)
+        self.model.next_call = decide
+        self.app.finish(self.app.submit('fixture-legacy-conflict', '保留刚才的整理方式。'))
+        refused = self.model.results[-1]
+        self.assertIn('已有手动入口', refused['error'])
+        self.assertFalse(refused['retryable'])
+        self.assertIsNone(cfg.setup.visible(self.app.chat))
+        before = cfg.read()
+        self.assertEqual(before['sources'], doc['sources'])
+        self.assertEqual(before['subscriptions'], doc['subscriptions'])
+        self.model.next_call = lambda p,i,m: None if i else ('get_event_definition', dict(type='owner.message'))
+        self.app.finish(self.app.submit('fixture-next-message', '只整理这一次。'))
+        self.assertEqual(len(self.model.turns), 2)
+        self.assertEqual(cfg.read(), before)
+        self.assertEqual(cfg.mailbox.listing()['total'], 0)
+
+        # 旧入口已移走。模板编译完毕，但另一页面抢在试配入库前保存了一次配置。
+        from integrations import workflows
+        doc = cfg.read()
+        doc['sources'] = [s for s in doc['sources'] if s['id'] != 'notes']
+        cfg.save(doc)
+        previous = cfg.read()
+        preview = workflows.preview
+        def edit_elsewhere(*args):
+            result = preview(*args)
+            cfg.save(cfg.read())
+            return result
+        self.model.next_call = decide
+        with patch.object(workflows, 'preview', side_effect=edit_elsewhere):
+            self.app.finish(self.app.submit('fixture-stale-reuse', '保存整理方式。'))
+        self.assertIn('版本已变化', self.model.results[-1]['error'])
+        self.assertIsNone(cfg.setup.visible(self.app.chat))
+        self.assertEqual(cfg.read(), dict(previous, revision=previous['revision']+1))
+        self.model.next_call = lambda p,i,m: None if i else ('get_event_definition', dict(type='owner.message'))
+        self.app.finish(self.app.submit('fixture-after-stale', '只整理当前材料。'))
+        self.assertEqual(len(self.model.turns), 4)
+
     def delegate(self):
         self.model.next_call = lambda prompt, index, messages: (
             ('get_event_definition', dict(type=prompt['event']['type'])) if not index else None)

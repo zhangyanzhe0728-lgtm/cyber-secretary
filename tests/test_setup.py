@@ -294,11 +294,11 @@ class ConversationSetup(ConversationCase):
         from threading import Event
         data = self.guide_during_setup()
         started, resume = Event(), Event()
-        def compile_later(*args):
+        def compile_later(*args, **kwargs):
             started.set()
             if not resume.wait(8):
                 raise RuntimeError('未收到测试同步信号')
-            return compile_request(*args)
+            return compile_request(*args, **kwargs)
         def receive(*args, **kwargs):
             self.assertEqual(self.preview('minutes')['status'], 'superseded')
             return dict(turnId=data['turnId'])
