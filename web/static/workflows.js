@@ -1,4 +1,8 @@
 'use strict';
+// 站内配置卡和首次体验只能沿当前步骤声明的选项前进。两处分别保管历史。
+function workflowTarget(w,step,key){
+  return step.actions.some(a=>a.to===key)&&w.demo.find(s=>s.id===key);
+}
 // 示例、字段、权限和分支都由会话方案提供。演示期间仅切换本地视图。
 (()=>{
   let draft=null;
@@ -152,7 +156,7 @@
   });
   bind('workflowNext','demo',(r,w,d,key)=>{
     const step=stage(w,d);
-    if(!step.actions.some(a=>a.to===key)||!w.demo.some(s=>s.id===key))return;
+    if(!workflowTarget(w,step,key))return;
     d.history.push(step);d.at=key;redraw();
   });
   bind('workflowRestart','demo',(r,w,d)=>{d.at=null;d.history=[];redraw()});

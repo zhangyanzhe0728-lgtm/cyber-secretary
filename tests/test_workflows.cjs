@@ -214,7 +214,30 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
   try{
     page.setDefaultTimeout(modelPort?35000:17000);
     await page.goto(url);
+    const samples=await get('workflow-examples');
+    const item=samples.find(w=>w.id==='writing');
+    const posts=[];
+    page.on('request',req=>{
+      if(req.method()==='POST'&&req.url()===url+'api/workspace'&&req.postDataJSON().op==='ownerMessage')
+        posts.push(req.postDataJSON());
+    });
+    const originalText='保留这份稿件，不参与试配。';
+    if(!modelPort){
+      await page.waitForFunction(mode=>firstUse.mode()===mode,buddy?'ready':'chatgpt');
+      await input.fill(originalText);
+      await page.click('#chat-capabilities');
+      await page.click('#scope-examples');
+    }else await page.click('#try-examples');
+    await page.click(`#example-tabs [data-example="${item.id}"]`);
+    await page.click('#example-content [data-next="short"]');
+    await page.click('#example-content [data-next="done"]');
+    await page.click('#example-use:enabled');
+    if(!modelPort){
+      assert.equal(await input.inputValue(),originalText);
+      await page.click('#intent-switch:enabled');
+    }
     if(modelPort){
+      assert.equal(await page.innerText('#intent-text'),item.intent);
       await page.click('#assistant-start [data-model-open]');
       await page.selectOption('#model-service:enabled','custom');
       await page.fill('#model-custom','fixture');
@@ -226,10 +249,29 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     }
     await page.waitForFunction(mode=>firstUse.mode()===mode,buddy||modelPort?'ready':'chatgpt');
     page.on('dialog',d=>d.accept());
-    await send('你能做什么？');
+    assert.equal(await input.inputValue(),item.intent);
+    assert.equal(posts.length,0);
+    assert.equal((await get('config')).secretary.enabled,false);
+    await page.click('#owner-send:enabled');
+    await page.waitForFunction(()=>setupReview?.id&&!sendingOwner);
+    assert.equal(posts.length,1);
+    assert.equal(posts[0].text,item.intent);
+    assert.equal(posts[0].answerTo,undefined);
+    const provider=await page.evaluate(()=>conversation.provider);
+    const turns=(await get('secretary/history?provider='+provider)).items;
+    assert.equal(turns.length,1);
+    assert.equal(turns[0].event.data.text,item.intent);
+    assert.equal(await input.inputValue(),'');
+    assert.equal(await page.isVisible('#example-intent'),!modelPort);
+    if(!modelPort)assert.equal(await page.textContent('#intent-text'),originalText);
     const original=await get('config'),gallery=await review();
     assert.equal(gallery.mode,'workflow');
     assert.deepEqual(gallery.workflows.map(w=>w.id),['review','pipeline','writing']);
+    await page.click('#first-flag');
+    await page.click('#more-examples');
+    assert.ok(await page.isDisabled('#example-use'));
+    await page.keyboard.press('Escape');
+    assert.equal((await review()).id,gallery.id);
     const invalid=await page.evaluate(()=>setupBody({...setupReview,state:'stale',canRefreshSources:false}));
     assert.match(invalid,/重新说明需求/);
     assert.doesNotMatch(invalid,/重新加载来源/);
@@ -284,6 +326,11 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     await card.locator('.setup-evidence summary').first().click();
     await click('setupApply');
     await op('workflowManual').waitFor();
+    if(!modelPort){
+      await page.click('#intent-switch:enabled');
+      assert.equal(await input.inputValue(),originalText);
+      await input.fill('');
+    }
     const saved=await get('config'),subs=saved.subscriptions.filter(s=>s.caseBinding);
     assert.equal(subs.length,2);
     assert.ok(subs.every(s=>s.enabled&&s.tools.includes('ext_local_read_case')&&s.tools.includes('ext_local_update_case')));

@@ -323,14 +323,16 @@ const firstUse=(()=>{
     $('#owner-hint').hidden=active?.modelApi?intervene:
       (first&&(!confirmation||active?.nativeThreads))||intervene||limited||conversation.textOnly;
     $('.send-options').hidden=intervene;
-    $('#chat-capabilities').hidden=!!active?.modelApi||!!inline||waiting||(!first&&!conversation.textOnly);
+    $('#chat-capabilities').hidden=waiting||!!inline&&intervene||(!first&&(!conversation.textOnly||!!active?.modelApi));
     $('#chat-capabilities').textContent=first?'能做什么？':'发给 '+conversation.name;
-    $('#chat-scope').textContent=(conversation.textOnly?'可以整理文字、总结纪要和起草回复。仅支持文字对话。':
+    $('#scope-copy').textContent=(conversation.textOnly?'可以整理文字、总结纪要和起草回复。仅支持文字对话。':
       '可以整理文字、调用已授权工具，按你的需求试配自动任务。')+'不会自动转发其他助手的对话。';
     $('#start-setup').hidden=!first||!skipped;
-    $('#start-title').textContent=skipped?'先看看工作台':'欢迎使用赛博秘书';
+    const preview=workflowExamples.intro(first&&(needChoice||skipped||inline&&intervene||limited),needChoice);
+    $('#start-title').textContent=preview.choosing?'选择助手，继续配置':skipped?'先看看工作台':'欢迎使用赛博秘书';
+    $('#start-caption').hidden=preview.choosing;
     $('#start-caption').textContent=skipped?'连接后再开始对话。':waiting?'正在检测助手…':
-      needChoice?'选择一种方式开始':
+      needChoice?(preview.visible?'或直接连接助手':'选择一种方式开始'):
       active?'当前使用 '+active.shortName:'请从右上角选择助手';
     ownerText.placeholder=first?'告诉秘书你想做什么…':'给 '+conversation.name+' 发消息…';
     ownerText.title=active?.modelApi?connections.title(active):'';

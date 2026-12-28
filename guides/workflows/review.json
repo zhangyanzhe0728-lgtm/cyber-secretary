@@ -51,6 +51,11 @@
     "仅读取选中群中授权成员 @你的消息和绑定项目的合并请求差异。",
     "消息和代码片段将交给执行助手。只更新本人站内信，不写代码、不合并、不回群。"
   ],
+  "preview": {
+    "order": 2,
+    "lead": "试一次代码复审",
+    "intent": "我想让秘书跟进群里明确交给我的代码评审，在同一封信里复审到问题清零。请先核对已有配置。"
+  },
   "demo": [
     {
       "id": "initial",
@@ -65,11 +70,17 @@
       "actions": [
         {
           "label": "同事说「改好了」",
-          "to": "progress"
+          "to": "progress",
+          "preview": {
+            "label": "同事说改好了"
+          }
         },
         {
           "label": "同事请求复审",
-          "to": "again"
+          "to": "again",
+          "preview": {
+            "primary": true
+          }
         }
       ]
     },
@@ -103,11 +114,17 @@
       "actions": [
         {
           "label": "同一版再次派单",
-          "to": "same"
+          "to": "same",
+          "preview": {
+            "label": "再次提交同一版"
+          }
         },
         {
           "label": "新版本再复审",
-          "to": "clear"
+          "to": "clear",
+          "preview": {
+            "primary": true
+          }
         }
       ]
     },

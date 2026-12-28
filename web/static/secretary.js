@@ -246,12 +246,12 @@ function updateComposer(){
   const busy=ownerTurn||ownerBacklog||connections.running();
   const connecting=firstUse.sync();
   composerRevision=config.revision;
-  const blocked=connecting||sendingOwner||checkingReceipt||setupBusy||questionNeedsSync(setupReview)||
+  const blocked=connecting||sendingOwner||checkingReceipt||setupBusy||questionNeedsSync(setupReview)||workflowExamples.blocked()||
     !secretaryHistoryLoaded||!ownerText.value.trim()||['pending','running'].includes(secretaryRebuildState);
-  ownerSteer.hidden=!conversation.nativeThreads||enable||!ownerTurn||waitingApproval||!!questionDraft;
-  ownerPriority.hidden=enable||!ownerBacklog;
+  ownerSteer.hidden=!conversation.nativeThreads||enable||!ownerTurn||waitingApproval||!!questionDraft||workflowExamples.active();
+  ownerPriority.hidden=enable||!ownerBacklog||workflowExamples.active();
   ownerSteer.disabled=ownerPriority.disabled=ownerSend.disabled=blocked;
-  $('#owner-receipt').hidden=sendingOwner||pendingSubmission(ownerText.value.trim())?.mode!=='queue';
+  $('#owner-receipt').hidden=sendingOwner||(!workflowExamples.receipt()&&pendingSubmission(ownerText.value.trim())?.mode!=='queue');
   $('#owner-receipt').disabled=sendingOwner||checkingReceipt;
   const direct=connections.current()?.modelApi;
   const limited=!direct&&firstUse.limited();
@@ -271,6 +271,7 @@ function updateComposer(){
     target.textContent=target.title=direct.base;
     hint.prepend(target);
   }
+  workflowExamples.sync();
 }
 function growComposer(){
   ownerText.style.height='auto';
@@ -308,10 +309,12 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
   if(!receiptOnly&&(ownerSend.disabled||revision!==config.revision||connection!==firstUse.mode()))return;
   const text=ownerText.value.trim(),enable=!conversation.textOnly&&!config.secretary.enabled;
   const steer=mode==='steer',priority=mode==='priority';
-  if(!text||(steer&&ownerSteer.hidden)||(priority&&ownerPriority.hidden))return;
+  if(!text&&!receiptOnly||steer&&ownerSteer.hidden||priority&&ownerPriority.hidden)return;
   if(!receiptOnly&&!connections.verifyDraft())return;
-  const old=pendingSubmission(text);
+  // 新需求在断线后被修改或清空时，仍按原标识核对。新文字不能拿去重试原请求。
+  const old=receiptOnly&&workflowExamples.receipt()||pendingSubmission(text);
   if(receiptOnly&&old?.mode!=='queue')return;
+  const differs=receiptOnly&&old.text!==text,edited=differs&&!!text;
   if(!receiptOnly&&enable&&!connection)return;
   if(!receiptOnly&&enable&&dirty.has('secretary'))return showError('#owner-error',Error('请先保存或放弃秘书配置草稿，再启用秘书。'));
   const changed=steer&&((draftTurn&&draftTurn!==ownerTurn.turnId)||
@@ -342,6 +345,8 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
   }
   // 同一方式重试沿用原标识。丢失回执时，不能把引导改投到后来开始的轮次。
   if(!retry)pendingOwner={mode,text,payload,question:questionAtEdit};
+  // 只有刚核对过、且服务没有请求和任务记录的需求允许暂存。再次发送或核对前作废旧结果。
+  if(workflowExamples.receipt())pendingOwner.unrecorded=false;
   sendingOwner=true;ownerText.readOnly=true;updateComposer();showError('#owner-error',null);
   try{
     if(retry&&!steer&&!receiptOnly&&['revision','enable','threadId','connection'].some(k=>old.payload[k]!==payload[k])){
@@ -366,13 +371,20 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
       if(sent.state!=='accepted'||sent.turnId!==pendingOwner.payload.turnId)
         throw Error('暂时无法确认补充是否送达。请查看原会话，消息未加入队列。');
     }else{
+      if(receiptOnly&&workflowExamples.receipt()&&sent.state==='unknown'&&!sent.jobStatus)
+        old.unrecorded=true;
+      if(differs&&old.unrecorded&&
+         confirm('未查到新需求入队。要用上次发送的原文替换当前编辑，准备按原标识重试吗？不会自动发送。')){
+        ownerText.value=old.text;questionAtEdit=old.question;
+      }
       if(receiptOnly&&sent.state!=='queued')throw Error(sent.state==='unknown'&&!sent.jobStatus?
         '未查到这条消息入队。请核对当前设置，再用原方式重试。':'尚未确认入队，没有重发。请稍后再核对。');
       if(sent.state!=='queued')throw Error('请在事件记录中核对本次提交状态后再发送。');
-      if(receiptOnly){firstUse.retry();toast('已确认原消息入队，没有重复发送')}
+      if(receiptOnly){firstUse.retry();toast(edited?'已确认原消息入队，后续编辑仍在输入框，未发送。':'已确认原消息入队，没有重复发送')}
       acceptActivation(sent,pendingOwner.payload);
     }
-    pendingOwner=null;draftTurn=null;questionDraft=null;questionAtEdit=null;ownerText.value='';
+    pendingOwner=null;draftTurn=null;questionDraft=null;questionAtEdit=null;
+    if(!edited){ownerText.value='';workflowExamples.accepted()}
     if(!steer){setupReview=null;renderSetupReview()}
     actions.clear();secretaryScrollToLatest=true;
     if(steer)toast('当前任务已收到补充');

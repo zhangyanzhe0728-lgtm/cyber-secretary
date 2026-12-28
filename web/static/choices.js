@@ -50,6 +50,10 @@ function showQuestion(r){
   const picked=questionDraft?.id===r.id?questionDraft.picked:[];
   const list=choiceList(r.question,r.options.map(label=>({label})),r.multiple,ownerText,ids=>{
     if(setupReview?.id!==r.id||setupReview.state!=='ready'||setupBusy||sendingOwner||checkingReceipt)return false;
+    if(workflowExamples.active()){
+      toast('请先返回原草稿或取消新需求，再回答当前问题。',true);
+      return false;
+    }
     questionDraft=ids.length?{id:r.id,picked:ids}:null;
     draftTurn=null;
   },picked);
@@ -59,7 +63,7 @@ function syncQuestionDraft(){
   // 状态和历史分两次返回。取实际显示的问题，只有输入时才更新，避免轮询把旧稿移到下一题。
   const visible=setupCard.isConnected&&setupCard.querySelector('.question-options')?.dataset.questionId;
   if(!ownerText.value.trim()||(visible&&questionDraft?.id!==visible))questionDraft=null;
-  questionAtEdit=visible||null;
+  questionAtEdit=workflowExamples.active()?null:visible||null;
   setupCard.querySelector('.question-options .answer-choices')?.sync();
 }
 

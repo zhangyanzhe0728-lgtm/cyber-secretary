@@ -48,6 +48,11 @@
     "默认仅读取流水线和失败任务状态。额外授权才提取有限的脱敏诊断信息。",
     "经授权的内容会交给执行助手。只通知本人，不重跑、不修改项目。"
   ],
+  "preview": {
+    "order": 3,
+    "lead": "跟进一次构建失败",
+    "intent": "我想在流水线失败时收到排查结果，原流水线恢复后更新同一封信。请先核对已有配置。"
+  },
   "demo": [
     {
       "id": "failed",
@@ -62,7 +67,10 @@
       "actions": [
         {
           "label": "再次收到失败通知",
-          "to": "duplicate"
+          "to": "duplicate",
+          "preview": {
+            "label": "又收到失败通知"
+          }
         },
         {
           "label": "另一条通过",
@@ -70,7 +78,11 @@
         },
         {
           "label": "原流水线重试通过",
-          "to": "passed"
+          "to": "passed",
+          "preview": {
+            "label": "原流水线恢复",
+            "primary": true
+          }
         }
       ]
     },
@@ -91,7 +103,11 @@
         },
         {
           "label": "原流水线重试通过",
-          "to": "passed"
+          "to": "passed",
+          "preview": {
+            "label": "原流水线恢复",
+            "primary": true
+          }
         }
       ]
     },
@@ -108,7 +124,10 @@
       "actions": [
         {
           "label": "原流水线重试通过",
-          "to": "passed"
+          "to": "passed",
+          "preview": {
+            "label": "原流水线恢复"
+          }
         }
       ]
     },

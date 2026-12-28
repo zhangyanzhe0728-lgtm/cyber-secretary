@@ -17,6 +17,7 @@ FIELD = re.compile('[A-Za-z][A-Za-z0-9_]{0,31}')
 TOKEN = re.compile(r'\{\{([A-Za-z][A-Za-z0-9_.]*)\}\}')
 MAX_FILES = 24
 CARD_KEYS = ('name', 'description', 'demo', 'scope', 'conditions')
+DEMO_TEXT = ('source', 'event', 'subject', 'title', 'body', 'evidence', 'status', 'note')
 
 
 def _plain(value, limit=120):
@@ -74,8 +75,7 @@ def _validate_display(doc):
     ids = {item['id'] for item in doc['demo']}
     require(len(ids) == len(doc['demo']) and all(KEY.fullmatch(i) for i in ids))
     for item in doc['demo']:
-        require(all(_plain(item[key], 500) for key in
-                    ('source', 'event', 'subject', 'title', 'body', 'evidence', 'status', 'note')))
+        require(all(_plain(item[key], 500) for key in DEMO_TEXT))
         require(isinstance(item['actions'], list) and len(item['actions']) <= 6
                 and all(_plain(a['label'], 60) and a['to'] in ids for a in item['actions']))
     fields = doc['fields']
@@ -108,12 +108,79 @@ def _validate_display(doc):
             require(f['kind'] == 'text')
 
 
+def _example(doc):
+    """只投影公开模板中的演示字段。可选的展示配置出错不影响正式试配。"""
+    spec = doc.get('preview')
+    if (not isinstance(spec, dict) or type(spec.get('order')) is not int
+            or not _plain(spec.get('lead'), 60) or not _plain(spec.get('intent'), 360)):
+        return None
+    steps = {}
+    for item in doc['demo']:
+        view = item.get('preview', {})
+        if not isinstance(view, dict) or any(type(view.get(k, False)) is not bool for k in ('keep', 'showLast')):
+            return None
+        if view.get('keep') and view.get('showLast'):
+            return None  # 引用上一步成果的提示不能再成为后续步骤的成果。
+        actions = []
+        for action in item['actions']:
+            opts = action.get('preview', {})
+            if not isinstance(opts, dict) or type(opts.get('primary', False)) is not bool:
+                return None
+            label = opts.get('label', action['label'])
+            if not _plain(label, 60):
+                return None
+            actions.append(dict(label=label, to=action['to'], primary=opts.get('primary', False)))
+        if sum(a['primary'] for a in actions) > 1:
+            return None
+        actions.sort(key=lambda a: not a['primary'])
+        steps[item['id']] = dict(id=item['id'], **{k: item[k] for k in DEMO_TEXT}, actions=actions,
+                                 keep=view.get('keep', False), showLast=view.get('showLast', False))
+
+    # 每条分支都能结束。合流时分别验证有、无保留内容的路径。
+    seen, visiting = set(), set()
+
+    def visit(key, has_result):
+        if key in visiting:
+            return False
+        if (key, has_result) in seen:
+            return True
+        step = steps[key]
+        if step['showLast'] and not has_result:
+            return False
+        visiting.add(key)
+        if not all(visit(a['to'], has_result or step['keep']) for a in step['actions']):
+            return False
+        visiting.remove(key)
+        seen.add((key, has_result))
+        return True
+
+    if not visit(next(iter(steps)), False) or len({key for key, _ in seen}) != len(steps):
+        return None
+    return dict(name=doc['name'], lead=spec['lead'], intent=spec['intent'], demo=list(steps.values()))
+
+
+def examples():
+    """免登录展示不合并本机覆盖，不查询来源、权限、会话或试配记录。"""
+    items = []
+    for key, path in _paths(LIBRARY).items():
+        doc = _document(path)
+        if doc and (example := _example(doc)):
+            items.append((doc['preview']['order'], key, example))
+    return [dict(id=key, **example) for _, key, example in sorted(items)[:MAX_FILES]]
+
+
 def library(config):
     builtin = _paths(LIBRARY)
     local = _paths(config.path.parent / 'guides' / 'workflows', builtin)
     items = []
     for key, path in (builtin | local).items():
         if (doc := _document(path)) is not None:
+            # 首次体验专用字段不进入工具、试配卡或方案校验值，升级后保留原有确认边界。
+            doc.pop('preview', None)
+            for step in doc['demo']:
+                step.pop('preview', None)
+                for action in step['actions']:
+                    action.pop('preview', None)
             items.append((key, doc))
     items.sort(key=lambda p: (p[0] not in builtin, p[1].get('order', 100), p[0]))
     return dict(items[:MAX_FILES])

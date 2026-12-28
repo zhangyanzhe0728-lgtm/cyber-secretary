@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"><link rel="stylesheet" href="/first-use.css"><link rel="stylesheet" href="/setup-guide.css"><link rel="stylesheet" href="/schedule.css"><link rel="stylesheet" href="/workflows.css"><link rel="stylesheet" href="/model-api.css"></head>
+<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"><link rel="stylesheet" href="/first-use.css"><link rel="stylesheet" href="/setup-guide.css"><link rel="stylesheet" href="/schedule.css"><link rel="stylesheet" href="/workflows.css"><link rel="stylesheet" href="/model-api.css"><link rel="stylesheet" href="/examples.css"></head>
 <body>
 <aside id="sidebar">
 <div class="brand"><span class="brand-mark">S</span><div>赛博秘书</div></div>
@@ -16,7 +16,7 @@
 <button id="first-flag" type="button" aria-controls="assistant-menu" aria-expanded="false"><span id="conversation-name">检测助手</span><span id="assistant-plan" hidden></span><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="m3 6 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
 <div id="assistant-menu" role="group" aria-label="切换助手" hidden>
 <div id="assistant-list"></div><p id="assistant-hint"></p>
-<div class="assistant-menu-actions"><button id="assistant-refresh" type="button" class="quiet">重新检测</button><button type="button" class="quiet" data-model-open>连接模型 API</button><button id="chat-settings" type="button" class="quiet">连接设置</button></div></div></div></div>
+<div class="assistant-menu-actions"><button type="button" id="more-examples" class="quiet" hidden>体验示例</button><button id="assistant-refresh" type="button" class="quiet">重新检测</button><button type="button" class="quiet" data-model-open>连接模型 API</button><button id="chat-settings" type="button" class="quiet">连接设置</button></div></div></div></div>
 <section id="view-inbox" hidden>
 <div class="heading"><h1>站内信</h1>
 <div class="line mail-controls"><div id="mail-tabs" role="group" aria-label="筛选站内信"></div>
@@ -78,9 +78,18 @@
 <path d="M74 2c.9 7 2.7 9 9 10-6.3 1-8.1 3-9 10-1-7-3-9-9-10 6-1 8-3 9-10Z" fill="#dbb554"/>
 </svg>
 <h2 id="start-title">欢迎使用赛博秘书</h2>
+<div id="example-intro" hidden>
+<button id="try-examples" type="button"><svg aria-hidden="true" viewBox="0 0 18 18" width="18" height="18"><circle cx="9" cy="9" r="7.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M7.5 5.7v6.6L12.5 9z" fill="currentColor"/></svg>先看示例</button>
+<span id="example-lead"></span></div>
 <p id="start-caption" aria-live="polite">正在检测助手…</p>
 </section>
 <div id="chat-dock">
+<div id="example-intent" hidden>
+<div><strong id="intent-title"></strong><button type="button" id="intent-return" class="quiet">← 返回示例</button></div>
+<p id="intent-text"></p><div><span id="intent-hint" role="status"></span>
+<button type="button" id="intent-dismiss" class="quiet">取消新需求</button>
+<button type="button" id="intent-switch"></button></div>
+</div>
 <div id="assistant-start" hidden></div>
 <p id="quota-note" role="status" hidden><span id="quota-reason"></span><button id="model-adjust" type="button" class="quiet" hidden>调整上限</button></p>
 <form id="owner-form" aria-label="给秘书发消息">
@@ -113,7 +122,7 @@
 </div>
 </div>
 <progress id="first-progress" max="100" hidden aria-label="助手下载进度"></progress>
-<p id="chat-scope" class="muted" hidden>可以整理文字、总结纪要和起草回复。当前仅支持对话，不执行工具或自动任务。</p>
+<p id="chat-scope" class="muted" hidden><span id="scope-copy"></span> <button id="scope-examples" class="quiet" type="button" hidden>体验示例 →</button></p>
 </form>
 <div id="first-foot" hidden><span id="first-help"></span><button class="quiet" type="button" id="first-later">稍后设置</button></div>
 <div class="form-error" role="alert" id="owner-error" hidden></div>
@@ -182,6 +191,15 @@
 <div class="dialog-actions" hidden><button type="submit" class="primary">保存工具配置</button></div>
 </form>
 </section>
+<dialog id="example-dialog" aria-label="免登录体验" aria-describedby="example-limit">
+<div class="example-toolbar"><span>免登录体验</span><button id="example-exit" type="button" class="quiet">×　退出示例</button></div>
+<div id="example-tabs" role="group" aria-label="选择示例"></div>
+<div id="example-content"></div>
+<div class="example-footer">
+<span id="example-limit"><svg aria-hidden="true" viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M10 2 4 4.5v5c0 4 3 6.5 6 8.5 3-2 6-4.5 6-8.5v-5Z"/><path d="m7 9.5 2 2 4-4"/></svg>仅用示例，未发信、未启用任务</span>
+<button type="button" class="primary" id="example-use">我也要这样用　→</button></div>
+<p id="example-reason" role="status" hidden></p>
+</dialog>
 <dialog id="model-dialog" aria-labelledby="model-title" aria-describedby="model-subtitle">
 <header>
   <span class="assistant-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 8V3m8 5V3M5 8h14M7 8v4a5 5 0 0 0 10 0V8m-5 9v1a3 3 0 0 1-3 3H6"/></svg></span>
@@ -350,4 +368,4 @@
 <dialog id="wizard" aria-labelledby="wizard-title"></dialog>
 <div id="toast" role="status" hidden></div><script src="/connectors.js"></script><script src="/app.js"></script><script src="/runtime.js"></script><script src="/session-settings.js"></script><script src="/reports.js"></script><script src="/secretary.js"></script><script src="/tools.js"></script>
 <script src="/workspace.js"></script><script src="/business.js"></script><script src="/activity.js"></script>
-<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/schedule.js"></script><script src="/workflows.js"></script><script src="/attention.js"></script><script src="/inbox.js"></script></body></html>
+<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/schedule.js"></script><script src="/workflows.js"></script><script src="/examples.js"></script><script src="/attention.js"></script><script src="/inbox.js"></script></body></html>

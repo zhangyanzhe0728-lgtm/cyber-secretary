@@ -38,6 +38,11 @@
     "执行助手会读到你提交的正文及对应修改意见。",
     "只写本人站内信，不对外发布。"
   ],
+  "preview": {
+    "order": 1,
+    "lead": "试改一封通知",
+    "intent": "我想在站内信里反复修改文稿，直到我确认定稿。请先看看能否用已有配置。"
+  },
   "demo": [
     {
       "id": "draft",
@@ -52,17 +57,27 @@
       "actions": [
         {
           "label": "退回 · 补上地点",
-          "to": "ask"
+          "to": "ask",
+          "preview": {
+            "label": "补上地点",
+            "primary": true
+          }
         },
         {
           "label": "退回 · 再短一点",
-          "to": "short"
+          "to": "short",
+          "preview": {
+            "label": "再短一点"
+          }
         },
         {
           "label": "确认定稿",
           "to": "done"
         }
-      ]
+      ],
+      "preview": {
+        "keep": true
+      }
     },
     {
       "id": "ask",
@@ -94,13 +109,22 @@
       "actions": [
         {
           "label": "收到旧版确认",
-          "to": "stale"
+          "to": "stale",
+          "preview": {
+            "label": "误点旧稿会怎样？"
+          }
         },
         {
           "label": "确认第 2 稿",
-          "to": "done"
+          "to": "done",
+          "preview": {
+            "primary": true
+          }
         }
-      ]
+      ],
+      "preview": {
+        "keep": true
+      }
     },
     {
       "id": "short",
@@ -115,13 +139,22 @@
       "actions": [
         {
           "label": "收到旧版确认",
-          "to": "stale"
+          "to": "stale",
+          "preview": {
+            "label": "误点旧稿会怎样？"
+          }
         },
         {
           "label": "确认第 2 稿",
-          "to": "done"
+          "to": "done",
+          "preview": {
+            "primary": true
+          }
         }
-      ]
+      ],
+      "preview": {
+        "keep": true
+      }
     },
     {
       "id": "stale",
@@ -138,7 +171,10 @@
           "label": "确认第 2 稿",
           "to": "done"
         }
-      ]
+      ],
+      "preview": {
+        "showLast": true
+      }
     },
     {
       "id": "done",
@@ -150,7 +186,10 @@
       "evidence": "确认记录已与当前稿件绑定。",
       "status": "已定稿",
       "note": "仅本人可见，没有对外发布。",
-      "actions": []
+      "actions": [],
+      "preview": {
+        "showLast": true
+      }
     }
   ],
   "plan": {

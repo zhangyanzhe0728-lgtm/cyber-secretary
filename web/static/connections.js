@@ -129,6 +129,7 @@ const connections=(()=>{
     }
     if(!automatic&&!review&&!firstUse.ready(entry))return firstUse.begin(entry);
     const previous=conversation.selection;
+    let selected;
     // 检测结果可能已由另一页使用。只主动复查一次，等待期间仍可选回原助手。
     for(let n=0;n<2;n++){
       let proof={};
@@ -168,6 +169,7 @@ const connections=(()=>{
         if(!automatic&&settings&&!$('#view-secretary').hidden)navigate('secretary-chat');
         if(automatic&&data.selection===previous)return;
         await refreshSecretary(true);
+        if(!automatic&&!review)selected=data.selection;
         return;
       }catch(error){
         showError(errorBox,error);
@@ -175,6 +177,7 @@ const connections=(()=>{
         return;
       }finally{
         switching=false;updateComposer();
+        if(selected)workflowExamples.connected(selected);
       }
     }
   }
@@ -190,7 +193,16 @@ const connections=(()=>{
       switching=false;
       if(expected===data.selection)expected='';
       updateComposer();
+      workflowExamples.connected(data.selection);
     }
+  }
+  function takeDraft(){
+    return {text:ownerText.value,draftTurn,questionDraft,questionAtEdit,externalDraft};
+  }
+  function restoreDraft(d){
+    ownerText.value=d?.text||'';draftTurn=d?.draftTurn||null;
+    questionDraft=d?.questionDraft||null;questionAtEdit=d?.questionAtEdit||null;
+    externalDraft=!!d?.externalDraft;
   }
   function adopt(next,runs=[]){
     if(!next)return;
@@ -200,23 +212,21 @@ const connections=(()=>{
       if(different){
         // 普通草稿留在输入框。与审批、旧轮次或丢失回执绑定的草稿仅在原助手恢复。
         const own=stored.get(next.provider);
-        const bound=questionDraft||pendingSubmission(ownerText.value.trim());
+        const bound=questionDraft||pendingSubmission(ownerText.value.trim())||workflowExamples.bound(conversation.provider);
         // 已改写的普通草稿可以随用户切换。旧回执单独保存，不用空白覆盖新稿。
-        const keep=bound||own?.text&&ownerText.value;
+        const resume=own?.text||workflowExamples.bound(next.provider);
+        const keep=bound||resume&&ownerText.value;
         if(keep||pendingOwner){
-          stored.set(conversation.provider,{pendingOwner,...(keep?{
-            text:ownerText.value,draftTurn,questionDraft,questionAtEdit}: {})});
+          stored.set(conversation.provider,{pendingOwner,...(keep?takeDraft():{})});
         }
-        if(bound||own?.text){
-          ownerText.value=own?.text||'';
-          draftTurn=own?.draftTurn||null;
+        if(bound||resume)restoreDraft(own);
+        else{
+          questionDraft=null;questionAtEdit=null;
+          externalDraft=!!ownerText.value&&expected!==next.selection;
         }
         pendingOwner=own?.pendingOwner||null;
-        questionDraft=own?.questionDraft||null;
-        questionAtEdit=own?.questionAtEdit||null;
         if(pendingOwner)pendingOwner.payload.selection=next.selection;
         stored.delete(next.provider);
-        externalDraft=!!ownerText.value&&!own?.text&&expected!==next.selection;
       }else if(pendingOwner)pendingOwner.payload.selection=next.selection;
       setupReview=null;setupCard.remove();delete setupCard.dataset.signature;
       stashQuestionAnswers();
@@ -316,7 +326,7 @@ const connections=(()=>{
     externalDraft=false;return true;
   }
   ownerText.addEventListener('input',()=>{if(!ownerText.value)externalDraft=false});
-  return {adopt,paint,paintProcessor,refreshSettings,modelSaved,picked:pickedEntry,title,processorEdited:()=>processorEdited,choose,current,entries,openMenu,verifyDraft,
+  return {adopt,paint,paintProcessor,refreshSettings,modelSaved,picked:pickedEntry,title,processorEdited:()=>processorEdited,choose,current,entries,openMenu,verifyDraft,takeDraft,restoreDraft,
     review:id=>choose(entries().find(p=>p.id===id),false,true),
     busy:()=>switching||!!preparing||!!expected,running:()=>savedRuns.some(r=>r.provider===conversation.provider),
     load:()=>{picked=conversation.provider;paint()}};

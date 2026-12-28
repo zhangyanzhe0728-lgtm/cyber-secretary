@@ -16,6 +16,7 @@ else:
 
 from events import adapters
 from events.impl.dingtalk import DingTalkAccount, DingTalkSource
+from integrations import workflows
 from integrations.dingtalk import DingTalkReceiver
 
 READ, UPDATE = 'ext_local_read_case', 'ext_local_update_case'
@@ -138,6 +139,8 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
         return answers[-2:]
 
     def enable(seq, key, text, answers, prefill):
+        # 使用公开配置中的可编辑需求，补上本轮的具体偏好。示例分支和回执不进入本人消息。
+        text = next(d['intent'] for d in workflows.examples() if d['id'] == key) + text
         def propose(lookup):
             assert key in [item['id'] for item in lookup['workflows']]
             return dict(mode='workflow', workflow=key, baseRevision=lookup['baseRevision'], answers=prefill)
@@ -146,6 +149,8 @@ def check(runtime, session, *, prepare, submit, finish, click, respond):
         _, opening = run('owner.message', lambda: submit(seq, text),
                          ('inspect_setup', {}), ('propose_setup', propose))
         assert opening['status'] == 'workflow_preview'
+        assert [r['event']['data']['text'] for r in session.history()['items']
+                if r['event']['type'] == 'owner.message'].count(text) == 1
         card = cfg.setup.visible(session)
         assert card['mode'] == 'workflow' and card['workflow'] == key and card['answers'] == prefill
         original = [m for m in pending() if m.get('target', {}).get('kind')=='setup']

@@ -18,6 +18,7 @@ async function start(){
   const direct=process.argv.includes('--model-api');
   const reminders=process.argv.includes('--reminders');
   const workflows=process.argv.includes('--workflows');
+  const examples=process.argv.includes('--examples');
   let modelPort;
   const unsent=process.argv.includes('--unsent');
   const recovery=unsent||process.argv.includes('--recovery');
@@ -60,6 +61,10 @@ async function start(){
       if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false,animations:'disabled'});
     };
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    if(examples){
+      await require('./test_examples.cjs')({url,page,snap,get,errors,first,guidance,modelPort});
+      return;
+    }
     if(attention){
       await require('./test_attention.cjs')({url,page,snap,get,errors,scratch});
       return;
@@ -79,8 +84,8 @@ async function start(){
     }
     if(first){
       const cx='当前使用 Codex',cb='当前使用 CodeBuddy';
-      const states={empty:['codex','选择一种方式开始'],both:['codex',cx],
-        codebuddy:['codebuddy',cb],login:['codebuddy','选择一种方式开始'],codexOnly:['codex',cx],
+      const states={empty:['codex','或直接连接助手'],both:['codex',cx],
+        codebuddy:['codebuddy',cb],login:['codebuddy','或直接连接助手'],codexOnly:['codex',cx],
         buddyOnly:['codebuddy',cb],limited:['codebuddy',cb]};
       if(first==='slow'){
         // 只有无人编辑、没有手动选择的新工作台，才能采用较晚确认的可用套餐。
@@ -405,7 +410,12 @@ async function start(){
     await page.click('#owner-send');
     await page.waitForSelector('#owner-error');
     assert.ok((await page.inputValue('#owner-text')).includes('周报'));
-    await page.click('#owner-send');
+    // 首次入队后，轮询会把输入框从欢迎页移至会话底部。布局切换时鼠标按下和松开可能落在不同元素。
+    await page.waitForSelector('.owner-turn .chat-answer',{timeout:20000});
+    await Promise.all([
+      page.waitForRequest(r=>r.url()===url+'api/workspace'&&r.postDataJSON().op==='ownerMessage'),
+      page.click('#owner-send:enabled')
+    ]);
     await page.waitForFunction(()=>!sendingOwner&&!document.querySelector('#owner-error').hidden);
     await page.route(accessURL,phase('login'));
     await page.evaluate(()=>{firstUse.retry();updateComposer()});
