@@ -1,4 +1,5 @@
 'use strict';
+const mockReply=require('./fixture_response.cjs');
 const assert=require('node:assert/strict');
 const {chromium}=require('playwright-core');
 const {spawn}=require('node:child_process');
@@ -138,7 +139,7 @@ async function start(){
       if(first==='empty'){
         // 模拟另一页正在等待 Codex 授权。刷新后也要能独立安装另一个助手。
         await page.route(access,route=>route.request().postDataJSON().provider?route.continue():
-          route.fulfill({json:{phase:'authorizing',attempt:'other'}}));
+          mockReply(route,{json:{phase:'authorizing',attempt:'other'}}));
         await page.reload();
         await page.waitForSelector('#assistant-start [data-assistant=codebuddy]:enabled');
         assert.ok(await page.isDisabled('#assistant-start [data-assistant=codex]'));
@@ -178,12 +179,12 @@ async function start(){
             const payload=route.request().postDataJSON();
             if(payload.provider!=='codebuddy')return route.continue();
             commands.push(payload.action);
-            if(payload.action==='login')return route.fulfill({json:{phase:'authorizing',attempt:'old',started:true}});
+            if(payload.action==='login')return mockReply(route,{json:{phase:'authorizing',attempt:'old',started:true}});
             if(payload.action==='cancel'){
               assert.equal(payload.attempt,'old');
-              return route.fulfill({json:{phase:'ready',attempt:'old'}});
+              return mockReply(route,{json:{phase:'ready',attempt:'old'}});
             }
-            return route.fulfill({json:replaced?{phase:'ready',attempt:'other'}:{phase:'authorizing',attempt:'old'}});
+            return mockReply(route,{json:replaced?{phase:'ready',attempt:'other'}:{phase:'authorizing',attempt:'old'}});
           });
           await page.click('#first-flag');
           await page.click('#assistant-list [data-assistant=codebuddy]');
@@ -267,7 +268,7 @@ async function start(){
       if(r.url()===url+'api/secretary/first-use')setupRequests.push(r.postDataJSON());
     });
     const accessURL=url+'api/secretary/first-use';
-    const phase=value=>route=>route.fulfill({json:{phase:value,attempt:'demo'}});
+    const phase=value=>route=>mockReply(route,{json:{phase:value,attempt:'demo'}});
     await page.route(accessURL,phase('apiKey'));
     await page.goto(url);
     await heading('已识别现有 API Key');
@@ -705,7 +706,7 @@ async function start(){
     const resolved=[];
     await page.route(url+'api/secretary/resolve',route=>{
       resolved.push(route.request().postDataJSON());
-      return route.fulfill({json:{}});
+      return mockReply(route,{json:{}});
     });
     let completeLookup;
     const lookupBlocked=new Promise(resolve=>{completeLookup=resolve});
@@ -714,11 +715,11 @@ async function start(){
       if(input.op==='ownerReceipt'){
         const id=input.requestKey==='failed-key'?'failed-job':'other-job';
         if(id==='failed-job')await lookupBlocked;
-        return route.fulfill({json:{id,state:'queued',jobStatus:'failed'}});
+        return mockReply(route,{json:{id,state:'queued',jobStatus:'failed'}});
       }
       if(input.op==='ownerMessage'){
         fresh.push(input);
-        return route.fulfill({json:{state:'queued'}});
+        return mockReply(route,{json:{state:'queued'}});
       }
       return route.continue();
     });

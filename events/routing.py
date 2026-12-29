@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 
 from .event_bus import Subscription
 from .models import Event
@@ -227,6 +228,10 @@ class Journal:
                         db.execute('INSERT INTO reports VALUES (?,?,?)',(ident,event.data['taskId'],event.data['jobId']))
                     if state != 'pending':
                         return ids, state
+            # 实时来源可能已读到消息。关机期间按原配置和目标持久化，不再启动新工作。
+            # 切换前复查会发现 pending，返回原工作台后由 recover 按事件标识恢复。
+            if getattr(self, 'draining', False):
+                return ids, row['state'] if row else 'pending'
             self.deliver(body, deliver)
             return ids, 'queued'
 
@@ -250,6 +255,8 @@ class Journal:
 
     def recover(self, deliver, ident=None, action='retry'):
         with self.lock:
+            if getattr(self, 'draining', False):
+                return
             with self.db() as db:
                 rows = db.execute("""SELECT * FROM inbox WHERE state IN ('pending','failed','held')
                   AND type!='agent.report' AND (? IS NULL OR id=?) ORDER BY rowid""", (ident, ident)).fetchall()
@@ -442,6 +449,20 @@ class DurableBus:
         return self.publish(event, snapshot=self._poll_snapshot(source, event))
 
     def publish(self, event, *, snapshot=None):
+        # 推送已经离开实时通道，维护关机时要等它真正落盘。只重试同一不可变事件。
+        # 轮询来源使用一次性快照和游标，失败时仍由原采集器按游标处理。
+        for attempt in range(3):
+            try:
+                return self._publish(event, snapshot=snapshot)
+            except (OSError, sqlite3.Error):
+                if snapshot is not None or not getattr(self.config.journal, 'draining', False):
+                    raise
+                if attempt == 2:
+                    self.config.journal.drain_failed = True
+                    raise
+                time.sleep(.15 * (attempt + 1))
+
+    def _publish(self, event, *, snapshot):
         try:
             document = None if snapshot else self.document or self.config.read()
             ids, state = self.config.journal.route(document, event, self.handler, snapshot=snapshot)

@@ -5,10 +5,11 @@ from pathlib import Path
 from urllib.request import build_opener
 
 from . import native
+import desktop
 
 
 VERSION = '0.179.0'
-ROOT = Path(__file__).resolve().parents[1] / '.local' / 'codex'
+ROOT = desktop.tools() / 'codex'
 
 
 MissingCLI = native.MissingCLI

@@ -1,15 +1,19 @@
 """页面配置的校验与 JSON 文件保存。"""
 
+from contextlib import nullcontext
 from copy import deepcopy
+from hashlib import sha256
 from datetime import datetime, timezone
 import json
 import os
 import re
 import sqlite3
+import tempfile
 from pathlib import Path
 import threading
 import unicodedata
 
+from desktop.lease import source_lease, plain
 from events import EventBus, adapters
 from events.routing import Journal, evaluate
 from events.registry import ToolRefused, validate_hit_sample
@@ -295,16 +299,30 @@ def initial_config():
 class ConfigStore:
     """保存前校验，原子替换文件，并防止旧页面覆盖新配置。"""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, leased=False):
+        if os.path.lexists(path):
+            plain(path)
         self.path = path.resolve()
+        if not leased and os.path.lexists(self.path.parent / '.managed'):
+            raise ValueError('该数据目录由安装版管理，请通过原工作台操作。')
         self.lock = threading.RLock()
         self._pending_version = None
+        # 运行服务持有整段生命周期的目录锁，单独调用时只在打开和写入期间持锁。
+        self.queue_leases = {}
+        self._leased = True
+        with nullcontext() if leased else source_lease(self.path.parent):
+            self._load()
+        self._leased = leased
+
+    def _load(self):
         if not self.path.exists():
             self.path.parent.mkdir(parents=True, exist_ok=True)
             initial = initial_config()
             with self.path.open('x', encoding='utf-8') as output:
                 json.dump(initial, output, ensure_ascii=False, indent=2)
-        document = json.loads(self.path.read_text('utf-8'))
+        raw = self.path.read_bytes()
+        self._disk_version = sha256(raw).digest()
+        document = json.loads(raw.decode('utf-8'))
         self.journal = Journal(self.path.with_suffix('.journal.sqlite3'))
         from integrations.chat_setup import SetupReviews
         self.setup = SetupReviews(self)
@@ -390,7 +408,10 @@ class ConfigStore:
 
     def save(self, document: dict) -> dict:
         document = deepcopy(validate_config(document))
-        with self.lock:
+        with self.lock, (nullcontext() if self._leased else source_lease(self.path.parent, owned=self.queue_leases)):
+            plain(self.path)
+            if sha256(self.path.read_bytes()).digest() != self._disk_version:
+                raise ConfigurationConflict('配置文件已被其他工作台修改，请重新打开后再编辑')
             self._finish_version()
             from sessions.model_store import valid_id
             provider = document.get('automationProvider')
@@ -410,10 +431,16 @@ class ConfigStore:
             check_manual_changes(self._document, document, self)
             effective_at = check_schedule_changes(self._document, document)
             document['revision'] += 1
-            temporary = self.path.with_suffix('.tmp')
+            raw = (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
+            fd, name = tempfile.mkstemp(dir=self.path.parent, prefix='.config-', suffix='.tmp')
+            temporary = Path(name)
             try:
-                temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + '\n', 'utf-8')
+                with os.fdopen(fd, 'wb') as output:
+                    output.write(raw)
+                    output.flush()
+                    os.fsync(output.fileno())
                 os.replace(temporary, self.path)
+                self._disk_version = sha256(raw).digest()
             finally:
                 temporary.unlink(missing_ok=True)
             self._finish_version((document, effective_at))

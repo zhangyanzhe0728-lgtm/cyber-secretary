@@ -9,6 +9,14 @@ from . import turn_control
 
 
 class SessionLog:
+    def run_when_ready(self):
+        # 安装版可先取得原生队列的写租约。父进程确认工作台指针前，禁止启动真实助手。
+        gate = getattr(self, 'startup_gate', None)
+        if gate is not None:
+            gate.wait()
+        if not self.stopping.is_set():
+            self.run()
+
     def initialize_log(self, directory):
         self.history_revision = secrets.token_hex(12)
         self.path = Path(directory) / 'secretary.sqlite3'

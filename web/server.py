@@ -139,7 +139,8 @@ def make_server(config, runtime, port=8876, secretary=None, agents=None, agent_t
     return WorkspaceServer(('127.0.0.1', port), handler)
 
 
-def workspace_handler(config, runtime, secretary=None, agents=None, agent_token='', messenger=None):
+def workspace_handler(config, runtime, secretary=None, agents=None, agent_token='', messenger=None, *, maintenance=None):
+    instance_id = maintenance.instance if maintenance else secrets.token_hex(16)
     if runtime and hasattr(config, 'setup'):
         config.setup.applied_revision = lambda: runtime.applied_revision
 
@@ -153,6 +154,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
             self.send_header('Content-Type', mime)
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Workspace-Instance', instance_id)
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
             try:
@@ -167,7 +169,9 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
             if self.headers.get('Host') not in hosts:
                 raise PermissionError('只允许本机访问')
             if write:
-                if self.headers.get('X-Event-Config') != '1' or self.headers.get_content_type() != 'application/json':
+                marker = self.headers.get('X-Event-Config')
+                if (marker not in ('1', '2') or marker == '2' and self.headers.get('X-Workspace-Instance') != instance_id
+                        or self.headers.get_content_type() != 'application/json'):
                     raise PermissionError('需要配置页面的 JSON 请求头')
                 if self.headers.get('Origin') not in (None, *('http://' + host for host in hosts)):
                     raise PermissionError('拒绝跨站写入')
@@ -176,12 +180,33 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
             try:
                 self.guard()
                 path = urlparse(self.path).path
+                if path == '/api/version':
+                    from desktop import VERSION
+                    return self.reply(maintenance.status() if maintenance else
+                                      dict(desktop=False, version=VERSION, instance=instance_id))
+                if (self.headers.get('X-Workspace-Instance', instance_id) != instance_id
+                        or path.startswith('/api/') and self.headers.get('Sec-Fetch-Mode') in ('cors', 'same-origin')
+                        and not self.headers.get('X-Workspace-Instance')):
+                    raise PermissionError('工作台已重启，请刷新页面再继续。')
+                if maintenance and maintenance.paused:
+                    if path == '/api/dingtalk/account-nicknames':
+                        return self.reply({})
+                    if path == '/api/secretary/options':
+                        return self.reply(dict(account=None, models=[]))
+                    if path.startswith('/api/dingtalk/'):
+                        raise PermissionError('请先核对并恢复工作台。')
                 if path == '/api/starter':
                     return self.reply({'configPath': str(config.path), 'format': 1})
                 if path == '/api/config':
                     return self.reply(config.read())
                 if path == '/api/status':
-                    return self.reply(runtime.snapshot())
+                    status = runtime.snapshot()
+                    if maintenance and maintenance.paused:
+                        status['paused'] = True
+                        for source in config.read()['sources']:
+                            entry = status['sources'].setdefault(source['id'], {})
+                            entry.update(state='paused', error='')
+                    return self.reply(status)
                 if path == '/api/event-types':
                     return self.reply(event_types())
                 if path == '/api/workflow-examples':
@@ -295,9 +320,15 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                          '/style.css': ('style.css', 'text/css')}
                 for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','attention.js','inbox.js','reports.js','connectors.js','choices.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css','model-api.js','model-api.css','schedule.js','schedule.css','workflows.js','workflows.css','examples.js','examples.css'):
                     files['/'+name]=(name, 'text/css' if name.endswith('.css') else 'text/javascript')
+                files['/version.css'] = ('version.css', 'text/css')
+                files['/version.js'] = ('version.js', 'text/javascript')
                 if path in files:
                     filename, mime = files[path]
-                    return self.reply((STATIC / filename).read_bytes(), mime=mime + '; charset=utf-8')
+                    content = (STATIC / filename).read_bytes()
+                    if path == '/':
+                        meta = f'<meta name="workspace-instance" content="{instance_id}">'
+                        content = content.replace(b'<head>', b'<head>' + meta.encode(), 1)
+                    return self.reply(content, mime=mime + '; charset=utf-8')
                 self.reply({'error': 'Not found'}, 404)
             except ConfigurationConflict as exc:
                 self.reply({'error': str(exc)}, 409)
@@ -305,10 +336,13 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 self.reply({'error': str(exc)}, 403)
             except (ValueError, TypeError, KeyError) as exc:
                 self.reply({'error': str(exc)}, 400)
+            except sqlite3.Error:
+                self.reply({'error': '工作台记录暂时无法读取，请稍后重试。'}, 503)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 self.reply({'error': f'会话查询失败：{exc}'}, 502)
 
         def do_POST(self):
+            admitted = False
             try:
                 # 在解析或处理前读完有上限的正文。Windows 关闭未读完的套接字会让客户端丢失 403。
                 path = urlparse(self.path).path
@@ -323,17 +357,28 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 self.guard(write=True)
                 if self.headers.get('Authorization') and path != '/api/agent-tools/call':
                     raise PermissionError('工具凭据不可用于工作台操作')
-                if path not in ('/api/workspace','/api/config','/api/model-api', '/api/secretary/first-use', '/api/secretary/respond', '/api/secretary/resolve',
+                if path not in ('/api/version','/api/workspace','/api/config','/api/model-api', '/api/secretary/first-use', '/api/secretary/respond', '/api/secretary/resolve',
                                 '/api/agent-tools/call', '/api/agent-tools/definition', '/api/agent-tasks/respond', '/api/agent-tasks/resolve', '/api/secretary/rebuild', '/api/session-instructions/preview'):
                     return self.reply({'error': 'Not found'}, 404)
                 document = json.loads(body)
                 if not isinstance(document, dict):
                     raise ValueError('请求正文必须为对象')
-                if (path in ('/api/model-api','/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond','/api/agent-tasks/resolve') or (path == '/api/workspace'
+                if (path in ('/api/version','/api/model-api','/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond','/api/agent-tasks/resolve') or (path == '/api/workspace'
                         and document.get('op') in ('inbox', 'deliveryCheck', 'acknowledgeDelivery', 'connections', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask', 'stop'))):
                     if (self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')
                             or self.headers.get('Sec-Fetch-Site') != 'same-origin'):
                         raise PermissionError('仅允许从本机工作台提交')
+                instance = self.headers.get('X-Workspace-Instance')
+                # 源码服务也可能复用安装版的端口。保留无浏览器上下文的本机配置命令。
+                if not maintenance and (instance is not None or self.headers.get('Sec-Fetch-Mode')) and instance != instance_id:
+                    raise PermissionError('工作台已重启，请刷新页面再继续。')
+                if path == '/api/version':
+                    if not maintenance:
+                        return self.reply({'error': '请使用安装版管理版本。'}, 404)
+                    return self.reply(maintenance.handle(document, instance))
+                if maintenance:
+                    maintenance.admit(path, document, instance)
+                    admitted = True
                 if path == '/api/model-api':
                     chats = getattr(secretary, 'conversations', None)
                     if not chats:
@@ -508,5 +553,8 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 self.reply({'error': '文件操作失败，请刷新核对'}, 500)
             except (RuntimeError, TimeoutError) as exc:
                 self.reply({'error': str(exc)}, 502)
+            finally:
+                if admitted:
+                    maintenance.leave()
 
     return Handler

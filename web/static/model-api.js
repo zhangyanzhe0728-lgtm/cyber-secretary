@@ -329,11 +329,13 @@ const modelApi=(()=>{
   $('#model-update').onclick=()=>open(connections.picked());
   $('#model-forget').onclick=async()=>{
     const p=connections.picked();
-    if(!p?.modelApi||changing||!confirm('移除 '+label(p)+' 的本机密钥？\n该连接将暂停调用，历史、排队任务和原绑定会保留。已发送的请求可能仍会计费。'))return;
+    if(!p?.modelApi||changing)return;
+    const question=p.inherited?'停止在这个工作台使用 '+label(p)+' 的旧版密钥？原工作台的密钥会保留。':'移除 '+label(p)+' 的本机密钥？';
+    if(!confirm(question+'\n该连接将暂停调用，历史、排队任务和原绑定会保留。已发送的请求可能仍会计费。'))return;
     changing=true;paint(p);showError('#conversation-error',null);
     try{
       await call('forget',{provider:p.id,version:p.attempt});
-      toast('密钥已移除。该连接已暂停。');
+      toast(p.inherited?'已停止引用原工作台密钥。':'密钥已移除。该连接已暂停。');
     }catch(err){
       showError('#conversation-error',err.status?err:Error('未收到移除回执，请刷新核对连接状态。'));
     }finally{

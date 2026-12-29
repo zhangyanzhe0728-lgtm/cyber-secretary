@@ -1,4 +1,5 @@
 'use strict';
+const mockReply=require('./fixture_response.cjs');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path');
 module.exports=async({url,page,snap,get,errors,scratch})=>{
@@ -62,7 +63,7 @@ module.exports=async({url,page,snap,get,errors,scratch})=>{
     let block=true;
     await page.route('**/api/workspace',r=>{
       const d=r.request().postDataJSON();
-      if(block&&d.op==='inbox'&&d.action==='counts')return r.fulfill({json:null});
+      if(block&&d.op==='inbox'&&d.action==='counts')return mockReply(r,{json:null});
       return r.continue();
     });
     await badge('?');
@@ -78,7 +79,7 @@ module.exports=async({url,page,snap,get,errors,scratch})=>{
     const refresh=()=>page.evaluate(()=>refreshAgentRequests(true));
     const pattern='**/api/agent-tasks?open=1*';
     let stale=false;
-    await page.route(pattern,r=>r.fulfill({json:stale?{stale:true}:waiting}));
+    await page.route(pattern,r=>mockReply(r,{json:stale?{stale:true}:waiting}));
     await refresh();
     const field='#agent-confirmations [data-task=A] [data-request=req-A] textarea';
     const answer=page.locator(field+':not([data-secret])');

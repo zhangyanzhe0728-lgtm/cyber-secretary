@@ -1,4 +1,5 @@
 'use strict';
+const mockReply=require('./fixture_response.cjs');
 // 由 test_start.cjs --group-watch 调用。使用全新本机实例，不连接钉钉或模型。
 const assert=require('node:assert/strict');
 module.exports=async({url,page,snap,get,errors,buddy})=>{
@@ -137,7 +138,7 @@ module.exports=async({url,page,snap,get,errors,buddy})=>{
         await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
         await new Promise(resolve=>setTimeout(resolve,400));
       }else if(body.op==='inbox'&&body.action==='counts'){
-        return route.fulfill({status:200,json:{total:1,unread:1,pending:1,changed:'new-message'}});
+        return mockReply(route,{status:200,json:{total:1,unread:1,pending:1,changed:'new-message'}});
       }
       return route.continue();
     };

@@ -1,5 +1,7 @@
 """工作台本人首次使用 Codex。只检查接入和登录，不创建会话或投递事件。"""
 from contextlib import contextmanager
+import hashlib
+import json
 import queue
 import threading
 import time
@@ -90,6 +92,7 @@ class FirstUse(SetupAttempt):
         self.client.login_completed = self.completed
         self.connection = threading.Lock()
         self.results = None
+        self._identity = None
 
     @contextmanager
     def _probe(self, *, wait=True):
@@ -109,6 +112,11 @@ class FirstUse(SetupAttempt):
         provider = self.client.config.read()['secretary']['modelProvider']
         result = self.client.rpc('account/read', {'refreshToken': False}, timeout=10)
         mode = account_mode(result, provider)
+        if threading.current_thread() is self.worker:
+            account = result['account'] if isinstance(result.get('account'), dict) else {}
+            parts = [account.get(k) for k in ('accountId', 'id', 'email', 'workspaceId')]
+            self._identity = (hashlib.sha256(json.dumps(parts).encode()).digest()
+                              if mode == 'chatgpt' and any(parts) else None)
         if mode == 'chatgpt' and threading.current_thread() is self.worker:
             try:
                 limits = self.client.rpc('account/rateLimits/read', {}, timeout=5)
@@ -116,6 +124,14 @@ class FirstUse(SetupAttempt):
                 limits = {}
             self.details = account_details(result['account'], limits if isinstance(limits, dict) else {})
         return mode
+
+    def check_for_resume(self):
+        # 只供本机两次核对比较，账号指纹不进入页面、磁盘或通用连接状态。
+        state = self.check_now()
+        with self.lock:
+            if self.worker or state != self.state:
+                raise ValueError('正在重新检测，请完成连接后再核对。')
+            return dict(state, identity=self._identity)
 
     def require_ready(self, expected):
         """在配置锁之外再次核对，避免在不同计费方式下发送。"""

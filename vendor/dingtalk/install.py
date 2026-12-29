@@ -60,6 +60,7 @@ def install_archive(archive, name, target):
 
 
 def install():
+    EXECUTABLE.parent.mkdir(parents=True, exist_ok=True)
     name = asset(sys.platform, platform.machine())
     print(f'正在下载钉钉 CLI {VERSION} ({name})…', flush=True)
     with urlopen(f'{BASE}/{name}', timeout=60) as response:

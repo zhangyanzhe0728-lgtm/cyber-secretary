@@ -144,8 +144,14 @@ class ModelStore:
                     db.execute('''CREATE TABLE IF NOT EXISTS profiles (
                         id TEXT PRIMARY KEY, endpoint TEXT NOT NULL, ready INTEGER NOT NULL,
                         version INTEGER NOT NULL, slot INTEGER DEFAULT 1)''')
-                    if 'slot' not in {row[1] for row in db.execute('PRAGMA table_info(profiles)')}:
+                    columns = {row[1] for row in db.execute('PRAGMA table_info(profiles)')}
+                    if 'slot' not in columns:
                         db.execute('ALTER TABLE profiles ADD COLUMN slot INTEGER DEFAULT 1')
+                    if 'credential_id' not in columns:
+                        db.execute('ALTER TABLE profiles ADD COLUMN credential_id TEXT')
+                        db.execute('UPDATE profiles SET credential_id=id')
+                    if 'creating_queue' not in columns:
+                        db.execute('ALTER TABLE profiles ADD COLUMN creating_queue INTEGER NOT NULL DEFAULT 0')
                     db.execute('CREATE TABLE IF NOT EXISTS retired (target TEXT PRIMARY KEY)')
                     db.execute('CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, used INTEGER NOT NULL)')
                     db.execute('CREATE TABLE IF NOT EXISTS limits (id INTEGER PRIMARY KEY, cap INTEGER NOT NULL)')
@@ -170,6 +176,18 @@ class ModelStore:
             return {key: Endpoint(**json.loads(value)) for key, value in
                     db.execute('SELECT id,endpoint FROM profiles ORDER BY rowid')}
 
+    def inherit(self):
+        """只在首次迁入的副本执行。已有槽位只读，不复制密钥，也不接管旧版的删除队列。"""
+        if self.path.exists():
+            with self.db(write=True) as db:
+                db.execute('UPDATE profiles SET credential_id=NULL')
+                db.execute('DELETE FROM retired')
+
+    def queue_ready(self, key):
+        # 首次建库成功、尚未对外发布会话时持久化。只允许恢复从未接过任务的空队列。
+        with self.db(write=True) as db:
+            db.execute('UPDATE profiles SET creating_queue=0 WHERE id=? AND creating_queue=1', (key,))
+
     def usage(self, db=None):
         if db is None:
             if not self.path.exists():
@@ -187,8 +205,10 @@ class ModelStore:
             return self.usage(), {}
         with self.db() as db:
             usage = self.usage(db)
-            return usage, {key: dict(usage, ready=bool(ready), version=version) for key, ready, version in
-                           db.execute('SELECT id,ready,version FROM profiles')}
+            return usage, {key: dict(usage, ready=bool(ready), version=version,
+                                     **({'inherited': True} if inherited else {}))
+                           for key, ready, version, inherited in db.execute(
+                               'SELECT id,ready,version,credential_id IS NULL AND slot IS NOT NULL FROM profiles')}
 
     def status(self, key):
         with self.db() as db:
@@ -233,11 +253,11 @@ class ModelStore:
     def read_key(self, endpoint, key, version):
         with self._credentials[key]:
             with self.db() as db:
-                row = db.execute('SELECT slot FROM profiles WHERE id=? AND ready=1 AND version=?',
+                row = db.execute('SELECT slot,credential_id FROM profiles WHERE id=? AND ready=1 AND version=?',
                                  (key, version)).fetchone()
             if not row or row[0] is None:
                 raise ConnectionIssue('keyRequired')
-            return self.vault.read(endpoint.target(key, row[0]))
+            return self.vault.read(endpoint.target(row[1] or key, row[0]))
 
     @contextmanager
     def _edit(self, key):
@@ -283,31 +303,36 @@ class ModelStore:
                 raise ValueError('上限已变化，请刷新后重新核对')
             self._capacity(db, replace)
             if replace:
-                row = db.execute('SELECT slot FROM profiles WHERE id=? AND endpoint=? AND version=?',
+                row = db.execute('SELECT slot,credential_id FROM profiles WHERE id=? AND endpoint=? AND version=?',
                                  (key, value, version)).fetchone()
                 if not row:
                     raise ValueError('连接已变化，更新密钥时不能更换服务或模型')
-                return row[0]
+                return row
             if db.execute('SELECT 1 FROM profiles WHERE id=?', (key,)).fetchone():
                 raise ValueError('连接标识已存在，请重新检测')
+            return None, key
 
         with self._edit(key):
             with self.db(write=True) as db:
-                validate(db)
+                _, original = validate(db)
                 slot = version + 1 if replace else 1
-                target = endpoint.target(key, slot)
+                # 同一条会话保留原 provider 标识，首次更新继承的密钥时另取随机凭据标识。
+                owner = original or ('text_' if text_only else 'api_') + secrets.token_hex(12)
+                target = endpoint.target(owner, slot)
                 # 落盘登记后才写凭据。提交前退出时，旧版本仍然指向原槽位。
                 db.execute('INSERT OR IGNORE INTO retired VALUES(?)', (target,))
             try:
                 self.vault.write(target, secret)
                 with self.db(write=True) as db:
-                    old_slot = validate(db)
+                    old_slot, original = validate(db)
                     if replace:
-                        db.execute('UPDATE profiles SET ready=1,version=version+1,slot=? WHERE id=?', (slot, key))
-                        if old_slot is not None:
-                            db.execute('INSERT OR IGNORE INTO retired VALUES(?)', (endpoint.target(key, old_slot),))
+                        db.execute('UPDATE profiles SET ready=1,version=version+1,slot=?,credential_id=? WHERE id=?',
+                                   (slot, owner, key))
+                        if old_slot is not None and original:
+                            db.execute('INSERT OR IGNORE INTO retired VALUES(?)', (endpoint.target(original, old_slot),))
                     else:
-                        db.execute('INSERT INTO profiles(id,endpoint,ready,version) VALUES(?,?,1,1)', (key, value))
+                        db.execute('INSERT INTO profiles(id,endpoint,ready,version,credential_id,creating_queue) VALUES(?,?,1,1,?,1)',
+                                   (key, value, owner))
                     db.execute('DELETE FROM retired WHERE target=?', (target,))
                     db.execute('UPDATE limits SET cap=? WHERE id=1', (limit,))
             finally:
@@ -323,10 +348,10 @@ class ModelStore:
             return
         with self._edit(key):
             with self.db(write=True) as db:
-                row = db.execute('SELECT slot FROM profiles WHERE id=? AND version=?', (key, version)).fetchone()
+                row = db.execute('SELECT slot,credential_id FROM profiles WHERE id=? AND version=?', (key, version)).fetchone()
                 if not row:
                     raise ValueError('该连接已变化，请重新核对')
-                if row[0] is not None:
-                    db.execute('INSERT OR IGNORE INTO retired VALUES(?)', (forget.target(key, row[0]),))
+                if row[0] is not None and row[1]:
+                    db.execute('INSERT OR IGNORE INTO retired VALUES(?)', (forget.target(row[1], row[0]),))
                 db.execute('UPDATE profiles SET ready=0,version=version+1,slot=NULL WHERE id=?', (key,))
-            self._cleanup(required=key)
+            self._cleanup(required=row[1] or key)

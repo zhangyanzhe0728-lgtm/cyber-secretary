@@ -33,6 +33,45 @@ class StorageCase(unittest.TestCase):
         self.today = clock.start()
         self.addCleanup(clock.stop)
 
+    def test_imported_credential_can_be_detached_and_replaced_without_modifying_original(self):
+        vault = {}
+        self.vault.write.side_effect = vault.__setitem__
+        self.vault.read.side_effect = vault.__getitem__
+        self.vault.forget.side_effect = vault.__delitem__
+        key = self.store.save(ENDPOINT, self.secret, False, 100, 100)
+        original = ENDPOINT.target(key)
+        # 模拟 v0.13 结构，并保留一条绝不能由另一份工作台执行的清理请求。
+        with self.store.db(write=True) as db:
+            db.execute('ALTER TABLE profiles DROP COLUMN credential_id')
+            db.execute('INSERT INTO retired VALUES (?)', (original,))
+
+        def migrate(name):
+            path = self.path.with_name(name)
+            path.write_bytes(self.path.read_bytes())
+            copy = ModelStore(path, self.vault)
+            copy.inherit()
+            self.assertTrue(copy.snapshot()[1][key]['inherited'])
+            self.assertEqual(copy.read_key(ENDPOINT, key, 1), self.secret)
+            return copy
+
+        detached = migrate('detached.sqlite3')
+        detached.unavailable(key, 1, forget=ENDPOINT)
+        self.vault.forget.assert_not_called()
+        imported = migrate('imported.sqlite3')
+        new = secrets.token_urlsafe(24)
+        imported.save(ENDPOINT, new, False, 100, 100, replace=key, version=1)
+        self.vault.forget.assert_not_called()
+        owner = ModelStore(self.path, self.vault)
+        self.assertEqual(owner.read_key(ENDPOINT, key, 1), self.secret)
+        self.assertEqual(owner.save(ENDPOINT, self.secret, False, 100, 100, replace=key, version=1), key)
+        # 两边均为第二个版本，独立更新、重启、移除均不可影响对方。
+        reopened = ModelStore(imported.path, self.vault)
+        self.assertEqual(reopened.read_key(ENDPOINT, key, 2), new)
+        self.assertNotIn('inherited', reopened.snapshot()[1][key])
+        reopened.unavailable(key, 2, forget=ENDPOINT)
+        self.assertEqual(owner.read_key(ENDPOINT, key, 2), self.secret)
+        self.assertEqual(len(vault), 1)
+
     def test_presets_and_custom_address_validation(self):
         for base in ['http://127.0.0.1:8020/v1', 'http://[::1]:8020/v1', 'https://model.example:443']:
             self.assertEqual(Endpoint('custom', base, 'org/text:latest').base, base)

@@ -242,17 +242,19 @@ class TaskLifecycleTests(WorkspaceCase):
     def test_nested_task_must_end_first(self):
         self.update()
         parent=self.binding()
+        child_id='e'*32
         with self.agents.db() as db:
             db.execute("""INSERT INTO tasks(id,tool_id,request_key,project,message,settings,tool_name,title,created_at,
-                         caller_id,caller_thread_id) SELECT 'nested',tool_id,'nested-key',project,message,settings,
-                         tool_name,title,created_at,id,'synthetic-child' FROM tasks WHERE id=?""",(self.task_id,))
-        nested=self.agents.session(self.agents.task('nested'))
+                         caller_id,caller_thread_id,creating_queue) SELECT ?,tool_id,'nested-key',project,message,settings,
+                         tool_name,title,created_at,id,'synthetic-child',1 FROM tasks WHERE id=?""",(child_id,self.task_id))
+        nested=self.agents.session(self.agents.task(child_id))
+        self.assertEqual(self.agents.task(child_id)['creating_queue'],0)
         nested.thread_id=nested.meta('threadId','nested-child')
         with nested.db() as db:
             db.execute("UPDATE jobs SET status='completed'")
         with self.assertRaisesRegex(ValueError,'下级'):
             self.action('confirmTask',parent)
-        child=self.agents.snapshot(self.agents.task('nested'))
+        child=self.agents.snapshot(self.agents.task(child_id))
         key={k:child[k] for k in task_lifecycle.KEYS}
         self.action('confirmTask',key)
         self.action('confirmTask',parent)

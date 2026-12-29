@@ -4,7 +4,7 @@ import secrets
 
 from .dingtalk_access import DingTalkAccess
 from .setup_guides import GuideLibrary
-from .setup_plan import compile_request
+from .setup_plan import case_scope, compile_request, delivery_summary, safe_source
 
 
 class SetupConnections:
@@ -21,6 +21,32 @@ class SetupConnections:
     def close(self):
         for adapter in self.adapters.values():
             adapter.close()
+
+    def required(self, doc):
+        """由接入适配器自行声明已启用配置依赖的账号，避免维护页面解释业务规则。"""
+        for key, adapter in self.adapters.items():
+            if hasattr(adapter, 'resume_accounts') and (accounts := adapter.resume_accounts(doc)):
+                yield key, adapter, accounts
+
+    @staticmethod
+    def resume_plan(doc):
+        import os
+        subscriptions = [s for s in doc['subscriptions'] if s['enabled'] and s['match']['type'] != 'owner.message']
+        source_ids = {s['match']['sourceId'] for s in subscriptions}
+        source_ids.update(s.get('caseBinding', {}).get('sourceId') for s in subscriptions)
+        for source in doc['sources']:
+            if source['id'] in source_ids and safe_source(source).get('credentialPresent') is False:
+                raise ValueError('工作台未读到「' + source['name'] + '」所需的令牌环境变量，请在本机配置后重启。')
+        tools = {tool for s in subscriptions for tool in s.get('tools', [])}
+        for provider in doc.get('extensions', {}).get('mcp', []):
+            if (provider['enabled'] and any('ext_'+provider['name']+'_'+t['name'] in tools for t in provider['tools'])
+                    and any(k and not os.getenv(k) for k in (provider['urlEnv'], provider['tokenEnv']))):
+                raise ValueError('请先配置 MCP 服务「' + provider['name'] + '」的环境变量并重新启动。')
+        sources = {s['id']: s for s in doc['sources']}
+        return [dict(name=s.get('name') or s['id'], delivery=s.get('delivery', 'ask'),
+                     target=delivery_summary(doc, s), scope=''.join(case_scope(sources, s)),
+                     tools=s.get('tools', []), autoTools=s.get('autoTools', []),
+                     grants=[g['tool'] + '（'+g['conversationId']+'）' for g in s.get('grants', [])]) for s in subscriptions]
 
     def _valid(self, secretary, args, guide):
         from configuration import ConfigurationConflict

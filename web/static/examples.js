@@ -255,5 +255,5 @@ const workflowExamples=(()=>{
     $('#scope-examples').hidden=$('#more-examples').hidden=false;
     if(secretaryHistoryLoaded)updateComposer();
   });
-  return {intro,sync,connected,active,blocked,receipt,accepted,bound:id=>pairs.has(id)};
+  return {intro,sync,connected,active,blocked,receipt,accepted,bound:id=>pairs.has(id),hasDraft:()=>!!waiting||pairs.size>0};
 })();

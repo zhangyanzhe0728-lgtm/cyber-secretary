@@ -26,11 +26,22 @@ class ModelAccess:
     def describe(state):
         ready = state['ready']
         return dict(phase='ready' if ready else 'keyRequired', disconnected=not ready,
+                    **({'inherited': True} if state.get('inherited') else {}),
                     quota='limited' if state['used'] >= state['limit'] else 'available',
                     attempt=str(state['version']))
 
     def check_now(self):
         return self.handle({'action': 'check'})
+
+    def check_for_resume(self):
+        """由本人核对迁入时验证原凭据可取，不向模型提交业务或测试请求。"""
+        state = self.engine.status()
+        if state['ready']:
+            try:
+                self.engine.store.read_key(self.engine.endpoint, self.engine.key, state['version'])
+            except ConnectionIssue:
+                return dict(phase='keyRequired', disconnected=True)
+        return self.describe(state)
 
     def consume_check(self, attempt):
         return not self.stopping.is_set() and self.check_now()['attempt'] == attempt

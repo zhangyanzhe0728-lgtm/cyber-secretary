@@ -328,6 +328,10 @@ const connections=(()=>{
   ownerText.addEventListener('input',()=>{if(!ownerText.value)externalDraft=false});
   return {adopt,paint,paintProcessor,refreshSettings,modelSaved,picked:pickedEntry,title,processorEdited:()=>processorEdited,choose,current,entries,openMenu,verifyDraft,takeDraft,restoreDraft,
     review:id=>choose(entries().find(p=>p.id===id),false,true),
+    hasDraft:()=>!!pendingOwner||sendingOwner||!!ownerText.value.trim()||
+      [...stored.values()].some(d=>d.text?.trim()||d.pendingOwner)||
+      [...questionAnswers.values()].some(d=>d.main.size||d.tasks.size)||
+      [...document.querySelectorAll('.secretary-request textarea')].some(input=>input.value.trim()),
     busy:()=>switching||!!preparing||!!expected,running:()=>savedRuns.some(r=>r.provider===conversation.provider),
     load:()=>{picked=conversation.provider;paint()}};
 })();

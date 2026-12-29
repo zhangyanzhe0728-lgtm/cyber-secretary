@@ -45,21 +45,32 @@ class ToolSession(WorkspaceSession, LocalSession):
 
     def start(self):
         # 与任务库分离的 SQLite 租约，跨进程排他。操作系统在进程退出后释放。
-        lease = sqlite3.connect(self.path.with_suffix('.lock'), timeout=0, check_same_thread=False)
+        lease = self.lease or sqlite3.connect(self.path.with_suffix('.lock'), timeout=0, check_same_thread=False)
         try:
-            lease.execute('BEGIN IMMEDIATE')
+            if not lease.in_transaction:
+                lease.execute('BEGIN IMMEDIATE')
             self.lease = lease
+            if hasattr(self.config, 'queue_leases'):
+                with self.config.lock:
+                    self.config.queue_leases[self.path.with_suffix('.lock')] = lease
             super().start()
         except Exception:
-            self.lease = None
-            lease.close()
+            self._release_lease(lease)
             raise
+
+    def _release_lease(self, lease):
+        if hasattr(self.config, 'queue_leases'):
+            with self.config.lock:
+                key = self.path.with_suffix('.lock')
+                if self.config.queue_leases.get(key) is lease:
+                    del self.config.queue_leases[key]
+        self.lease = None
+        lease.close()
 
     def close(self):
         super().close()
         if self.lease and not self.worker.is_alive():
-            self.lease.close()
-            self.lease = None
+            self._release_lease(self.lease)
 
     def _workspace_enabled(self):
         # 受托会话的 self.config 是委派时的模板。全局开关始终读取发起工作台的最新版本。

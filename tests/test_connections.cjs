@@ -1,4 +1,5 @@
 'use strict';
+const mockReply=require('./fixture_response.cjs');
 const assert=require('node:assert/strict');
 
 module.exports=async({url,page,ctx,snap,get,errors})=>{
@@ -34,6 +35,14 @@ module.exports=async({url,page,ctx,snap,get,errors})=>{
   const row=i=>page.locator('[id="secretary-turn-'+i+'"]');
   const stop=id=>page.locator('[data-interrupt="'+id+'"]:enabled');
   await page.goto(url);await waitFor('codex');
+  // 复用端口的 v0.13 没有实例响应头，新工作台的标识也不同。两者的历史都不能载入原页。
+  for(const headers of [{},{'X-Workspace-Instance':'other'}]){
+    const history='**/api/fixture-history';
+    await page.route(history,r=>r.fulfill({headers,json:{history:'其他工作台'}}));
+    const message=await page.evaluate(()=>api('fixture-history').then(()=>'',error=>error.message));
+    assert.match(message,/刷新页面/);
+    await page.unroute(history);
+  }
   await page.waitForFunction(()=>firstUse.mode()==='chatgpt');
   const original=await get('config');
   // 另一个助手在别的页面等授权。当前助手应很快可用，检测不能通知对方取消授权。
@@ -43,10 +52,10 @@ module.exports=async({url,page,ctx,snap,get,errors})=>{
   await page.route(access,async route=>{
     const data=route.request().postDataJSON();
     if(data.provider!=='codebuddy')return route.continue();
-    if(data.action==='check')return route.fulfill({json:{phase:'authorizing',attempt:'example'}});
+    if(data.action==='check')return mockReply(route,{json:{phase:'authorizing',attempt:'example'}});
     assert.equal(data.action,'status');
     await stalled;
-    return route.fulfill({json:{phase:'ready',attempt:'example'}});
+    return mockReply(route,{json:{phase:'ready',attempt:'example'}});
   });
   await page.evaluate(()=>{firstUse.refresh()});
   await page.fill('#owner-text','草稿不发送');

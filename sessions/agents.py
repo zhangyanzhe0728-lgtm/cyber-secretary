@@ -67,6 +67,8 @@ class AgentTasks:
             if 'caller_id' not in {row['name'] for row in db.execute('PRAGMA table_info(tasks)')}:
                 db.execute("ALTER TABLE tasks ADD COLUMN caller_id TEXT NOT NULL DEFAULT 'secretary'")
             columns = {row['name'] for row in db.execute('PRAGMA table_info(tasks)')}
+            if 'creating_queue' not in columns:
+                db.execute('ALTER TABLE tasks ADD COLUMN creating_queue INTEGER NOT NULL DEFAULT 0')
             for column in ('caller_thread_id', 'caller_job_id'):
                 if column not in columns:
                     db.execute(f'ALTER TABLE tasks ADD COLUMN {column} TEXT')
@@ -176,6 +178,9 @@ class AgentTasks:
                 if not inspect_only and (task['completion'] or self.stopping.is_set()):
                     raise ValueError('事项已完成或服务正在停止。如需继续，请在事项中重新接管原会话')
                 settings = json.loads(task['settings'])
+                # 未指定项目的会话始终归当前工作台，不能在迁入后写入旧目录或备份。
+                if not task['project']:
+                    settings['cwd'] = str((self.directory / task['id'] / 'workspace').resolve())
                 provider = settings.pop('_provider', None)
                 if '_availableTools' in settings:
                     settings['availableTools'] = settings.pop('_availableTools')
@@ -216,6 +221,9 @@ class AgentTasks:
                 # 创建任务后即使服务退出，重启仍能补入尚未入队的首次请求。
                 try:
                     self.enqueue(session, 'initial', task['message'], task)
+                    if task['creating_queue']:
+                        with self.db() as db:
+                            db.execute('UPDATE tasks SET creating_queue=0 WHERE id=?', (task['id'],))
                     session.start()
                 except Exception:
                     self.sessions.pop(task['id'], None)
@@ -328,6 +336,8 @@ class AgentTasks:
             if json.loads(existing['event'])['data']['message'] != message:
                 raise ValueError('相同 requestKey 不能用于不同消息')
             return False
+        if request_key == 'initial' and not (task['creating_queue'] == 1 and task['cycle'] == 1 and not task['completion']):
+            raise ValueError('受托事项缺少原始请求，已阻止自动重发。请先恢复原会话数据。')
         stamp = now()
         data = {'message': message, 'taskCycle': task['cycle'], **self.dispatch_context(task, request_key == 'initial')}
         if json.loads(task['settings']).get('_subscriptionOnly'):
@@ -520,8 +530,8 @@ class AgentTasks:
                     settings['_subscriptionOnly'] = True
                 settings.update(enabled=True, cwd=workdir, eventInstructions='',
                                 mcpServers=configured_mcp_servers(self.config.read(), tool['availableTools']))
-                db.execute('INSERT INTO tasks (id,tool_id,request_key,project,message,settings,tool_name,title,created_at,caller_id,caller_thread_id,caller_job_id) '
-                           'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', (task_id, tool['id'], stored_key,
+                db.execute('INSERT INTO tasks (id,tool_id,request_key,project,message,settings,tool_name,title,created_at,caller_id,caller_thread_id,caller_job_id,creating_queue) '
+                           'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)', (task_id, tool['id'], stored_key,
                            project_id, message, json.dumps(settings, ensure_ascii=False), name,
                            tool['displayName'] + (' · ' + project_id if project_id else '') + ' · ' + message[:40], now(), caller_id, caller_thread_id, caller_job_id))
             return self.snapshot(self.task(task_id))

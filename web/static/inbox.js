@@ -1,5 +1,5 @@
 'use strict';
-let refreshAttention;
+let refreshAttention,hasMailDraft;
 (()=>{
 const request=(action,args={})=>ws('inbox',{action,...args});
 const narrow=()=>matchMedia('(max-width: 800px)').matches;
@@ -30,6 +30,7 @@ const day=stamp=>new Date(stamp).toLocaleDateString('zh-CN',{timeZone:'Asia/Shan
 const time=stamp=>new Date(stamp).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false,timeZone:'Asia/Shanghai'});
 const moment=stamp=>(day(stamp)===day(Date.now())?'今天':day(stamp))+' '+time(stamp);
 let items=[],filter='all',letter=null,counts=null,selected='',target='',loading=false,editing=false,receipt=null;
+hasMailDraft=()=>editing||busy;
 let seq=0,busy=false,loadingLetter=false,loadedCounts=null,lastPoll=0;
 const icon='<svg width="36" height="36" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3" y="6" width="26" height="20" rx="4"/><path d="m4 9 10 8q2 1.5 4 0l10-8"/></svg>';
 function badges(next,notify=false){
@@ -210,6 +211,8 @@ async function resize(file){
 }
 function bind(m){
   const compose=$('#mail-compose'),form=$('#mail-check');
+  let replyChanged=()=>false,correctionChanged=()=>false;
+  const refreshEditing=()=>{editing=replyChanged()||correctionChanged()};
   if(compose&&m.kind==='thread'){
     const note=$('#mail-note'),feedback=compose.querySelector('button[type=submit]'),approve=$('#mail-thread-confirm');
     const update=()=>{
@@ -239,9 +242,10 @@ function bind(m){
   if(compose){
     const preview=$('#mail-preview'),note=$('#mail-note'),file=$('#mail-file');
     let image='',reading=false;
-    const clear=()=>{file.value='';preview.hidden=true;preview.replaceChildren();image='';editing=!!note.value};
+    replyChanged=()=>!!note.value||!!image||reading;
+    const clear=()=>{file.value='';preview.hidden=true;preview.replaceChildren();image='';refreshEditing()};
     $('#mail-pick').onclick=()=>file.click();
-    note.oninput=()=>editing=!!note.value||!!image;
+    note.oninput=refreshEditing;
     file.onchange=()=>action(async()=>{
       const upload=file.files[0];if(!upload)return;
       clear();reading=true;editing=true;
@@ -251,7 +255,7 @@ function bind(m){
         image=url.split(',')[1];preview.hidden=false;
         preview.innerHTML='<img alt="回执截图预览"><button class="quiet" type="button">移除图片</button>';
         preview.querySelector('img').src=url;preview.querySelector('button').onclick=clear;
-      }finally{reading=false;editing=!!image||!!note.value}
+      }finally{reading=false;if(compose.isConnected)refreshEditing()}
     });
     compose.onsubmit=e=>{e.preventDefault();action(async()=>{
       if(reading)throw Error('正在准备截图');
@@ -262,8 +266,9 @@ function bind(m){
   if(form){
     const draft=m.drafts.at(-1),button=$('#mail-confirm');
     const values=()=>Object.fromEntries(new FormData(form));
-    const changed=()=>draft.state==='rejected'||Object.entries(values()).some(([k,v])=>draft.values[k]!==v);
-    const update=()=>{editing=Object.entries(values()).some(([k,v])=>draft.values[k]!==v);button.textContent=changed()?'提交更正':draft.label};
+    correctionChanged=()=>Object.entries(values()).some(([k,v])=>draft.values[k]!==v);
+    const changed=()=>draft.state==='rejected'||correctionChanged();
+    const update=()=>{refreshEditing();button.textContent=changed()?'提交更正':draft.label};
     form.oninput=update;form.onchange=update;update();
     form.onsubmit=e=>{e.preventDefault();action(async()=>{
       if(!changed()&&!confirm('已核对本版本全部字段，确定'+draft.label+'？'))return;

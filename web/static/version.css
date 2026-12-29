@@ -1,0 +1,37 @@
+#version-panel{max-width:680px;margin:clamp(14px,6vh,70px) auto 50px;line-height:1.65;overflow-wrap:anywhere}
+#version-panel h2{font-size:24px;margin:0 0 4px;line-height:1.4;letter-spacing:-.02em}
+#version-panel p{margin:4px 0 0;color:#567166}
+#version-panel .version-card{background:#fff;border:1px solid var(--edge);border-radius:18px;box-shadow:0 8px 32px #143b3006;padding:clamp(18px,4vw,36px)}
+#version-panel .version-icon{display:flex;align-items:center;justify-content:center;width:48px;height:48px;border-radius:14px;background:var(--soft);color:var(--leaf);margin-bottom:18px}
+.version-icon svg{height:25px;width:25px;stroke:currentColor;stroke-width:1.7;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.version-rows{margin:22px 0 0;border-top:1px solid var(--edge)}
+.version-row{display:flex;align-items:center;gap:14px;justify-content:space-between;padding:17px 0;border-bottom:1px solid var(--edge)}
+.version-row>div{min-width:0}
+.version-row strong{font-size:15px}
+#version-panel .version-row p{font-size:13px;margin-top:1px}
+.version-row button{flex:none}
+.version-consent{display:flex;align-items:flex-start;gap:10px;margin:18px 0;line-height:1.6;font-size:14px}
+.version-consent input{flex:none;width:17px;height:17px;accent-color:var(--leaf);margin:3px 0 0}
+body.paused #model-forget{display:none!important}
+.version-ops{margin-top:24px;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:8px}
+.version-ops button{min-height:42px}
+#version-panel .version-warn,#migration-paused{color:#825419;background:#fff7e7;border:1px solid #ead9b7;padding:12px 14px;border-radius:10px;font-size:14px;white-space:normal}
+#version-panel .version-warn{margin-top:18px}
+#migration-paused{display:block;margin:12px auto}
+#migration-paused[hidden],#use-previous[hidden]{display:none}
+#use-previous{font-size:13px;color:var(--leaf);margin:6px auto 0;padding:4px 8px}
+#use-previous:hover{text-decoration:underline}
+body.paused :is(.mail-reply,#mail-options,#mail-check,[data-op="mailRetry"],[data-op="mailAck"],[data-op="mailReview"]){display:none!important}
+body.paused #view-inbox .mail-title::after{content:"仅查看";font-size:12px;color:#825419;background:#fff7e7;border-radius:6px;padding:2px 6px}
+#version-panel .version-links{display:flex;justify-content:space-between;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap;font-size:13px;color:#62796d}
+#version-panel [role="alert"]{color:#933d2d}
+#version-panel .version-busy{font-size:15px;margin:0;padding:25px 0;text-align:center}
+#version-panel progress{display:block;width:100%;height:6px;accent-color:var(--leaf)}
+body.paused #connection,body.paused #owner-send,body.paused #owner-text,body.paused #owner-hint,body.paused #first-label{display:none}
+@media(max-width:540px){
+  #version-panel{margin-top:10px}
+  #version-panel h2{font-size:21px}
+  .version-row{align-items:flex-start;gap:7px;flex-wrap:wrap}
+  .version-ops button{flex:auto}
+  #version-panel .version-links{font-size:12px}
+}

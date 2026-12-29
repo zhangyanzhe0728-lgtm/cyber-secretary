@@ -171,6 +171,36 @@ class DingTalkAccess:
     samples = staticmethod(dingtalk_selection.samples)
 
     @staticmethod
+    def available():
+        return installed()
+
+    @staticmethod
+    def resume_accounts(doc):
+        """只检查在用的来源和交付目标，不读取聊天、成员或订阅内容。"""
+        active = [s for s in doc['subscriptions'] if s['enabled']]
+        sources = {s['match']['sourceId'] for s in active}
+        required = {s['config']['accountId'] for s in doc['sources']
+                    if s['kind'] == 'dingtalk' and s['id'] in sources}
+        for subscription in active:
+            for key in ('groupTarget', 'selfTarget'):
+                if subscription.get(key):
+                    required.add(subscription[key]['accountId'])
+            required.update(grant['accountId'] for grant in subscription.get('grants', []))
+        return [DingTalkAccount(**entry) for entry in doc['dingtalk']['accounts'] if entry['id'] in required]
+
+    @staticmethod
+    def verify_resume(accounts):
+        if not installed():
+            raise ValueError('需要先安装钉钉 CLI 并核对原账号。')
+        for expected in accounts:
+            try:
+                account, _ = _account(_key(expected.profile))
+                if account.profile != expected.profile:
+                    raise ValueError()
+            except (ValueError, RuntimeError):
+                raise ValueError('未能核实原钉钉账号「' + expected.name + '」，请重新授权同一组织和账号。') from None
+
+    @staticmethod
     def verify(directory):
         return resolve(directory)
 

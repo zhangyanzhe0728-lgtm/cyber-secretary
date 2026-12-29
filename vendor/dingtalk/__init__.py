@@ -3,9 +3,11 @@
 import os
 from pathlib import Path
 import sys
+import desktop
 
 VERSION = '1.0.71'
-EXECUTABLE = Path(__file__).with_name('dws.exe' if sys.platform == 'win32' else 'dws')
+DIRECTORY = desktop.tools() / 'dingtalk' if desktop.HOME else Path(__file__).parent
+EXECUTABLE = DIRECTORY / ('dws.exe' if sys.platform == 'win32' else 'dws')
 
 
 def installed():

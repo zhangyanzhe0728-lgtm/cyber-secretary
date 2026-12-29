@@ -16,7 +16,13 @@ let conversationRequest=0, conversationOptions=[], selectedConversations=new Map
 let conversationPage=1, conversationPages=1, conversationTotal=0, conversationQuery='', conversationsLoading=false;
 let sourceKind='';
 async function api(path,body){
-  const response=await fetch('/api/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Event-Config':'1'},body:JSON.stringify(body)});
+  const instance=document.querySelector('meta[name="workspace-instance"]')?.content;
+  // 旧版不认识实例标识。新版页面也使用独立的写入协议标记，旧服务会拒绝它。
+  const headers={'Content-Type':'application/json','X-Event-Config':instance?'2':'1'};
+  if(instance)headers['X-Workspace-Instance']=instance;
+  const response=await fetch('/api/'+path,body===undefined?{headers}:{method:'POST',headers,body:JSON.stringify(body)});
+  if(instance&&(path!=='version'||body!==undefined)&&response.headers.get('X-Workspace-Instance')!==instance)
+    throw new Error('工作台已重启，请刷新页面再继续。');
   const result=await response.json();
   if(!response.ok)throw Object.assign(new Error(result.error||'请求失败'),{status:response.status});
   return result;
@@ -24,9 +30,14 @@ async function api(path,body){
 function toast(message,error=false){clearTimeout(toastTimer);$('#toast').textContent=message;$('#toast').className=error?'toast-error':'';$('#toast').hidden=false;toastTimer=setTimeout(()=>$('#toast').hidden=true,5000);}
 async function action(fn){try{await fn();}catch(error){toast(error.message,true);}}
 function showError(selector,error){$(selector).textContent=error?error.message:'';$(selector).hidden=!error;}
-function navigate(view){document.querySelectorAll('main>section').forEach(section=>section.hidden=section.id!=='view-'+view);document.querySelectorAll('nav button').forEach(button=>button.classList.toggle('active',button.dataset.view===view));$('#breadcrumb').textContent=({sources:'事件源','event-types':'事件类型',subscriptions:'事件订阅','secretary-chat':'秘书会话',secretary:'秘书配置',tools:'工具与授权',records:'知识记录',inbox:'站内信'})[view];workspaceEnter(view);}
+function navigate(view){document.querySelectorAll('main>section').forEach(section=>section.hidden=section.id!=='view-'+view);document.querySelectorAll('nav button').forEach(button=>button.classList.toggle('active',button.dataset.view===view));$('#breadcrumb').textContent=({sources:'事件源','event-types':'事件类型',subscriptions:'事件订阅','secretary-chat':'秘书会话',secretary:'秘书配置',tools:'工具与授权',records:'知识记录',inbox:'站内信',version:'版本与更新'})[view];workspaceEnter(view);}
 function formatTime(value){return value?new Date(value).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'尚未检查';}
 function renderConnection(){
+  if(status.paused){
+    $('#connection').textContent='迁入后已暂停接收';
+    $('#connection').className='connection pending';
+    return;
+  }
   const pending=status.appliedRevision!==config.revision;
   const failed=Object.values(status.sources).some(source=>source.state==='error');
   $('#connection').textContent=status.appliedRevision>config.revision?'配置有更新 · 请刷新页面':pending?'配置已保存 · 事件接收待应用':failed?'事件接收配置已应用 · 接收异常':'事件接收配置已应用';

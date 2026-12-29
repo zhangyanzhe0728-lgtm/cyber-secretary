@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 
+import desktop
 from . import turn_control
 from .agent_cli import AgentCLI
 from .work_session import WorkspaceSession
@@ -62,7 +63,7 @@ SECRETARY_INSTRUCTIONS = _secretary_instructions('关键信息不足时，按本
 
 def defaults():
     return {**session_defaults(), 'enabled': False, 'availableTools': ['get_event_definition'],
-            'cwd': str(Path(__file__).resolve().parents[1]),
+            'cwd': str(desktop.work()),
             'developerInstructions': SECRETARY_INSTRUCTIONS,
             'eventInstructions': EVENT_INSTRUCTIONS, 'mcpServers': default_mcp_servers()}
 
@@ -323,7 +324,7 @@ class CodexSession(CodexConnection, WorkspaceSession):
         self.turn_id = None
         self.rebuild_request = None
         self.rebuild_state = {'state': 'idle', 'error': ''}
-        self.worker = threading.Thread(target=self.run, daemon=True)
+        self.worker = threading.Thread(target=self.run_when_ready, daemon=True)
 
     def bind_connection(self, event_id, mode):
         """仅由本人消息入口调用。在工作进程首次收件前，普通和优先队列沿用相同的确认。"""

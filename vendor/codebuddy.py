@@ -4,10 +4,11 @@ from pathlib import Path
 from urllib.request import build_opener
 
 from . import native
+import desktop
 
 
 VERSION = '2.191.3'
-ROOT = Path(__file__).resolve().parents[1] / '.local' / 'codebuddy'
+ROOT = desktop.tools() / 'codebuddy'
 RELEASES = 'https://acc-1258344699.cos.accelerate.myqcloud.com/@tencent-ai/codebuddy-code/releases'
 
 

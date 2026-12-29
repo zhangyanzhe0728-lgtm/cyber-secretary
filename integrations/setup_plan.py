@@ -175,6 +175,44 @@ def _build(base, raw, mode, *, bindings=False, config=None):
     return candidate, plan, selected_tools
 
 
+def delivery_summary(doc, sub):
+    """试配和迁入核对共用真实目标，不携带登录标识或凭据。"""
+    delivery = sub.get('delivery', 'ask')
+    if delivery == 'ask':
+        return '按次确认交付，执行前核对目标和内容'
+    if delivery not in ('self', 'group'):
+        return ''
+    target = sub['selfTarget'] if delivery == 'self' else sub['groupTarget']
+    account = next(a['name'] for a in doc['dingtalk']['accounts'] if a['id'] == target['accountId'])
+    account += '（'+target['accountId']+'）'
+    if delivery == 'self':
+        return '自动发送钉钉本人通知 · '+account
+    source = next(s for s in doc['sources'] if s['id'] == target['sourceId'])
+    conv = next(c for c in source['config']['conversations'] if c['id'] == target['conversationId'])
+    return ('自动发送到钉钉群 '+conv.get('name','')+'（'+conv['id']+'） · '+account+
+            (' · @所有人' if target['atAll'] else ' · 不 @所有人'))
+
+
+def case_scope(sources, sub):
+    """核对时说明实际读取的范围。只取项目和资源类型，不带凭据。"""
+    binding = sub.get('caseBinding') or {}
+    if binding.get('kind') == 'gitlab':
+        project = sources[binding['sourceId']]['config']
+        resource = ('合并请求的代码差异' if project['feed'] == 'merge_requests' else
+                    '失败任务及脱敏日志片段' if binding.get('includeLogs') else '流水线和任务状态，不读取日志')
+        yield f"允许将 {project['url'].rstrip('/')}/{project['project']} 的{resource}交给执行助手。"
+        if binding.get('includeLogs'):
+            yield '自动脱敏无法识别所有敏感信息，请核实日志可交给所选模型。'
+    elif binding.get('kind') == 'event':
+        source = sources[sub['match']['sourceId']]
+        if source['kind'] == 'manual':
+            yield '手动提交的正文和对应的本人反馈将交给执行助手。'
+        else:
+            yield f"「{source['name']}」自动触发时，匹配的事件正文和对应的本人反馈将交给执行助手。"
+    elif binding.get('kind') == 'response':
+        yield '对应的站内信回复和原事项内容将交给执行助手。'
+
+
 def _review(base, candidate, plan, tools, mode):
     checked = inspect_plan(candidate, plan)
     event_ids = {s['id'] for s in plan['subscriptions']}
@@ -215,29 +253,11 @@ def _review(base, candidate, plan, tools, mode):
             deliver = '自动更新本人站内信' if write in auto else '每次更新本人站内信需确认'
             who = f'这 {len(subs)} 项订阅均' if shared else '「' + (sub.get('name') or sub['id']) + '」'
             external.append(who + check + '，' + deliver + '。处理可能消耗模型用量。')
-            if binding['kind'] == 'gitlab':
-                project = sources[binding['sourceId']]['config']
-                resource = ('合并请求的代码差异' if project['feed'] == 'merge_requests' else
-                            '失败任务及脱敏日志片段' if binding.get('includeLogs') else '流水线和任务状态，不读取日志')
-                external.append(f"允许将 {project['url'].rstrip('/')}/{project['project']} 的{resource}交给执行助手。")
-                if binding.get('includeLogs'):
-                    external.append('自动脱敏无法识别所有敏感信息，请核实日志可交给所选模型。')
-            elif binding['kind'] == 'event':
-                external.append('手动提交的正文和对应的本人反馈将交给执行助手。')
+            external.extend(case_scope(sources, sub))
         if delivery in ('self','group'):
             uses_ding = True
-            target = sub['selfTarget'] if delivery=='self' else sub['groupTarget']
-            account = next(a['name'] for a in base['dingtalk']['accounts'] if a['id']==target['accountId'])
-            account += '（'+target['accountId']+'）'
-            if delivery == 'self':
-                external.append('自动发送钉钉本人通知 · '+account)
-            else:
-                conv = next(c for c in sources[target['sourceId']]['config']['conversations']
-                            if c['id']==target['conversationId'])
-                external.append('自动发送到钉钉群 '+conv.get('name','')+'（'+conv['id']+'） · '+account+
-                                (' · @所有人' if target['atAll'] else ' · 不 @所有人'))
-        if delivery == 'ask':
-            external.append('按次确认交付，执行前核对目标和内容')
+        if note := delivery_summary(candidate, sub):
+            external.append(note)
         if sub.get('tools') and 'reply_dingtalk_message' in sub['tools']:
             uses_ding = True
     if uses_ding and not installed():

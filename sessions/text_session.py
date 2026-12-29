@@ -35,7 +35,7 @@ class LocalSession(SessionLog):
         self.wakeup = threading.Event()
         self.active = None
         self.paused = False
-        self.worker = threading.Thread(target=self.run, daemon=True)
+        self.worker = threading.Thread(target=self.run_when_ready, daemon=True)
         self.dormant = False
         self.error = ''
 

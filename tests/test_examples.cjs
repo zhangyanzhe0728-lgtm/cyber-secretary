@@ -1,4 +1,5 @@
 'use strict';
+const mockReply=require('./fixture_response.cjs');
 // node tests/test_start.cjs --examples --first=empty | --first=login | --first=both [--guidance] | --model-api
 const assert=require('node:assert/strict');
 module.exports=async({url,page,snap,get,errors,first,guidance,modelPort})=>{
@@ -147,7 +148,7 @@ module.exports=async({url,page,snap,get,errors,first,guidance,modelPort})=>{
       const b={...a,id:'b',body:'已归还',actions:[]};
       const custom={id:'equipment',name:'设备借还',lead:'TryReviewProductionDeploymentComplianceNotificationsInGitLab',intent:'我想登记器材。',demo:[a,b]};
       let response=[custom,...samples];
-      await page.route(samplePath,r=>r.fulfill({json:response}));
+      await page.route(samplePath,r=>mockReply(r,{json:response}));
       await page.reload();await idle();await page.waitForSelector('#try-examples');
       await fit(320,'light');await open();
       assert.equal(await page.textContent('#example-lead'),'免登录，'+custom.lead);

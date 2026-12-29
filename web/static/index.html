@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"><link rel="stylesheet" href="/first-use.css"><link rel="stylesheet" href="/setup-guide.css"><link rel="stylesheet" href="/schedule.css"><link rel="stylesheet" href="/workflows.css"><link rel="stylesheet" href="/model-api.css"><link rel="stylesheet" href="/examples.css"></head>
+<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"><link rel="stylesheet" href="/first-use.css"><link rel="stylesheet" href="/setup-guide.css"><link rel="stylesheet" href="/schedule.css"><link rel="stylesheet" href="/workflows.css"><link rel="stylesheet" href="/model-api.css"><link rel="stylesheet" href="/examples.css"><link rel="stylesheet" href="/version.css"></head>
 <body>
 <aside id="sidebar">
 <div class="brand"><span class="brand-mark">S</span><div>赛博秘书</div></div>
@@ -9,7 +9,9 @@
 <nav aria-label="更多功能"><button data-view="records"><span class="nav-icon">▤</span>知识记录</button></nav>
 <div class="nav-label config-nav-label">配置</div>
 <nav aria-label="配置"><button data-view="subscriptions"><span class="nav-icon">⇢</span>事件订阅<span class="nav-count" id="subscription-count">0</span></button><button data-view="sources"><span class="nav-icon">◈</span>事件源<span class="nav-count" id="source-count">0</span></button><button data-view="event-types"><span class="nav-icon">◇</span>事件类型<span class="nav-count" id="event-type-count">0</span></button><button data-view="tools"><span class="nav-icon">⚒</span>工具与授权</button><button data-view="secretary"><span class="nav-icon">⚙</span>秘书配置</button></nav>
-<button class="history-link" id="history-link">◷　配置历史</button></details></aside>
+<button class="history-link" id="history-link">◷　配置历史</button></details>
+<nav aria-label="软件"><button data-view="version"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 15-6l3 3m0-6v6h-6M21 13a9 9 0 0 1-15 6l-3-3m0 6v-6h6"/></svg></span>版本与更新</button></nav>
+</aside>
 <main>
 <div class="topline"><button id="menu" aria-label="切换导航" aria-controls="sidebar">☰</button><span>工作空间 <span class="divider">/</span> <span id="breadcrumb">秘书会话</span></span><span id="draft" hidden></span><span class="connection" id="connection">正在连接</span>
 <div id="assistant-picker" hidden>
@@ -17,6 +19,11 @@
 <div id="assistant-menu" role="group" aria-label="切换助手" hidden>
 <div id="assistant-list"></div><p id="assistant-hint"></p>
 <div class="assistant-menu-actions"><button type="button" id="more-examples" class="quiet" hidden>体验示例</button><button id="assistant-refresh" type="button" class="quiet">重新检测</button><button type="button" class="quiet" data-model-open>连接模型 API</button><button id="chat-settings" type="button" class="quiet">连接设置</button></div></div></div></div>
+<button type="button" id="migration-paused" hidden>迁入后已暂停自动任务　核对并恢复 →</button>
+<section id="view-version" hidden>
+<div class="heading"><h1>版本与更新</h1></div>
+<div id="version-panel" aria-live="polite"></div>
+</section>
 <section id="view-inbox" hidden>
 <div class="heading"><h1>站内信</h1>
 <div class="line mail-controls"><div id="mail-tabs" role="group" aria-label="筛选站内信"></div>
@@ -81,6 +88,7 @@
 <div id="example-intro" hidden>
 <button id="try-examples" type="button"><svg aria-hidden="true" viewBox="0 0 18 18" width="18" height="18"><circle cx="9" cy="9" r="7.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M7.5 5.7v6.6L12.5 9z" fill="currentColor"/></svg>先看示例</button>
 <span id="example-lead"></span></div>
+<button type="button" class="quiet" id="use-previous" hidden>沿用旧版数据 →</button>
 <p id="start-caption" aria-live="polite">正在检测助手…</p>
 </section>
 <div id="chat-dock">
@@ -368,4 +376,4 @@
 <dialog id="wizard" aria-labelledby="wizard-title"></dialog>
 <div id="toast" role="status" hidden></div><script src="/connectors.js"></script><script src="/app.js"></script><script src="/runtime.js"></script><script src="/session-settings.js"></script><script src="/reports.js"></script><script src="/secretary.js"></script><script src="/tools.js"></script>
 <script src="/workspace.js"></script><script src="/business.js"></script><script src="/activity.js"></script><script src="/delivery.js"></script>
-<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/schedule.js"></script><script src="/workflows.js"></script><script src="/examples.js"></script><script src="/attention.js"></script><script src="/inbox.js"></script></body></html>
+<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/schedule.js"></script><script src="/workflows.js"></script><script src="/examples.js"></script><script src="/attention.js"></script><script src="/inbox.js"></script><script src="/version.js"></script></body></html>

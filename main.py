@@ -5,6 +5,8 @@ import secrets
 import sqlite3
 import sys
 import threading
+from desktop.lease import source_lease, InUse
+from desktop.storage import validate_assignments
 
 from configuration import ConfigStore
 from events.runtime import EventRuntime
@@ -36,20 +38,34 @@ def main() -> None:
     except OSError as exc:
         parser.error(f'无法监听本机端口 {args.port}，请先关闭原工作台再重试。{exc}')
     with server:
-        serve(args, server)
+        try:
+            args.config = args.config.absolute()
+            with source_lease(args.config.parent) as held:
+                serve(args, server, held=held)
+        except (InUse, OSError, ValueError, sqlite3.Error) as exc:
+            parser.error(f'不能独占或打开工作台数据。{exc}')
 
 
-def serve(args, server):
-    config = ConfigStore(args.config)
+def serve(args, server, maintenance=None, *, held=None):
+    config = ConfigStore(args.config, leased=True)
     conversations = Conversations(config, registered())
+    if held:
+        path, lease = held
+        session = next((s for s in conversations.sessions.values() if s.path.with_suffix('.lock') == path), None)
+        if not session or not hasattr(session, 'lease'):
+            raise ValueError('无法接管原工作台的会话租约，请核对安装。')
+        session.lease = lease
     secretary = conversations.primary
     runtime = EventRuntime(config, secretary.enqueue, streams=[DingTalkStreams(ReplyReferences(config, secretary))],
                            services=[config.mailbox.maintain])
     agents = AgentTasks(config, args.config.parent)
+    if not maintenance:
+        validate_assignments(args.config.parent.resolve(), live=True)
     agents.secretary = secretary
     token = secrets.token_urlsafe(32)
     messenger = DingTalkMessages(config, args.config.parent)
-    server.RequestHandlerClass = workspace_handler(config, runtime, secretary, agents, token, messenger)
+    server.RequestHandlerClass = workspace_handler(config, runtime, secretary, agents, token, messenger,
+                                                  maintenance=maintenance)
     secretary.agent_bridge = {'url': f'http://127.0.0.1:{server.server_port}/api/agent-tools/call', 'token': token}
     agents.bridge_url = secretary.agent_bridge['url']
     conversations.bind(agents, messenger)
@@ -57,10 +73,36 @@ def serve(args, server):
     if sender:
         config.mailbox.notifications = DesktopNotifications(config.mailbox, server.server_port, sender)
     stopping = threading.Event()
-    worker = threading.Thread(target=runtime.run, args=(stopping,), daemon=True)
-    worker.start()
-    secretary.start()
-    conversations.start()
+    gate = threading.Event()
+    finished = threading.Event()
+
+    def receive():
+        gate.wait()
+        runtime.run(stopping)
+        finished.set()
+
+    worker = threading.Thread(target=receive, daemon=True)
+    paused = maintenance and maintenance.paused
+    if not paused:
+        if maintenance:
+            for session in conversations.sessions.values():
+                session.startup_gate = gate
+        secretary.start()
+        conversations.start()
+        worker.start()
+    if maintenance:
+        maintenance.ready(server, config, conversations, agents)
+        if paused:
+            try:
+                server.serve_forever(poll_interval=0.2)
+            finally:
+                config.setup.connections.close()
+                conversations.close()
+                secretary.close()
+                if config.mailbox.notifications:
+                    config.mailbox.notifications.close()
+            return
+    gate.set()
     agents.start()
     print(f'配置页面：http://127.0.0.1:{server.server_port}/；Ctrl+C 停止。', flush=True)
     try:
@@ -73,12 +115,15 @@ def serve(args, server):
     finally:
         stopping.set()
         config.setup.connections.close()
-        worker.join(timeout=40)
+        # 安装版须等实时通道排空并落盘，才能通知启动器重新检查工作台。
+        worker.join(timeout=None if maintenance else 40)
         agents.close()
         conversations.close()
         secretary.close()
         if config.mailbox.notifications:
             config.mailbox.notifications.close()
+        if maintenance and (not finished.is_set() or getattr(config.journal, 'drain_failed', False)):
+            raise RuntimeError('实时接收未能正常落盘或退出，已停止版本切换。请核对原工作台及磁盘状态。')
 
 
 if __name__ == '__main__':

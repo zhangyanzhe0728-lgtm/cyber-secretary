@@ -61,6 +61,8 @@ class Conversations:
     def _open(self, engine):
         key = engine.key
         session = engine.open_session(self.config, self.config.path.parent / 'conversations' / key)
+        if getattr(engine, 'store', None) is self.models.store:
+            self.models.store.queue_ready(key)
         session.conversations = self
         session.provider, session.target = key, 'chat/' + key
         if self.services and isinstance(engine, ToolAssistant):

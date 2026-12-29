@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from pathlib import Path
 from queue import Queue
 import sys
@@ -146,6 +147,49 @@ class StreamTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.save({**document, 'subscriptions': [{'id': 'bad', 'enabled': True,
                     'match': {'sourceId': store.agent_source_id, 'type': 'dingtalk.message.received'}}]})
+
+    def test_switch_drains_received_messages_before_restart(self):
+        from desktop.storage import check_idle
+        with TemporaryDirectory() as directory, patch.object(DingTalkStream, 'start'):
+            store = ConfigStore(Path(directory) / 'config.json')
+            sources = DingTalkStreams()
+            runtime = EventRuntime(store, self.seen.append, streams=[sources])
+            runtime.apply(self.document)
+            stream = next(iter(sources.streams.values()))
+            sources.inbox.put((stream, 'ready', None))
+            for _ in range(2):
+                sources.inbox.put((stream, 'message', (self.payload, '2026-12-07T09:00:00+00:00')))
+            store.journal.draining = True
+            route = store.journal.route
+            def blocked_once(*args, **kwargs):
+                if attempts.call_count == 1:
+                    raise sqlite3.OperationalError('database is locked')
+                return route(*args, **kwargs)
+            with patch.object(store.journal, 'route', side_effect=blocked_once) as attempts:
+                sources.close()
+                self.assertEqual(attempts.call_count, 2)
+            self.assertTrue(sources.inbox.empty())
+            with self.assertRaisesRegex(ValueError, '正在投递'):
+                check_idle(Path(directory))
+            store.journal.recover(self.seen.append)
+            self.assertEqual([], self.seen)
+            reopened = ConfigStore(store.path)
+            for _ in range(2):
+                reopened.journal.recover(self.seen.append)
+            self.assertEqual(len(self.seen), 1)
+            self.assertEqual(self.seen[0].sourceId, 'source')
+
+    def test_shutdown_reports_a_failed_write_instead_of_accepting_the_update(self):
+        from events.routing import DurableBus
+        with TemporaryDirectory() as directory:
+            store = ConfigStore(Path(directory) / 'config.json')
+            self.receiver.receive(self.payload, '2026-12-07T09:00:00+00:00')
+            store.journal.draining = True
+            with patch.object(store.journal, 'route', side_effect=sqlite3.OperationalError('disk full')) as route:
+                with self.assertRaises(sqlite3.OperationalError):
+                    DurableBus(store, self.seen.append).publish(self.seen[0])
+                self.assertEqual(3, route.call_count)
+            self.assertTrue(store.journal.drain_failed)
 
     def test_stream_pipe_is_read_immediately_and_stops_on_stdin_eof(self):
         inbox = Queue()

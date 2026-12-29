@@ -1,0 +1,5 @@
+# 仅在 Intel 构建机使用。cffi 和 pycparser 与 macos.txt 中的运行时保持一致。
+maturin==1.17.3 --hash=sha256:1f851ee515e5693d437eabda3708b2e735ad483072eafbbeb6827511d6639721
+setuptools==84.2.1 --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
+cffi==2.1.1 --hash=sha256:c8c69575568085ba0b1b10c0249d779a214aea6f6522e949a0fc9fb0fcb449d0
+pycparser==3.12 --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e

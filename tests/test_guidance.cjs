@@ -1,4 +1,5 @@
 'use strict';
+const mockReply=require('./fixture_response.cjs');
 // 浏览器和工作台、目录选择、入队、草案都走真实代码。仅模型、CLI 与外部账号由夹具提供。
 const assert=require('node:assert/strict');
 module.exports=async({url,page,snap,get,errors,buddy})=>{
@@ -217,7 +218,7 @@ module.exports=async({url,page,snap,get,errors,buddy})=>{
         });
       }else if(slow){
         const frozen=await get('secretary/status?scope=conversation');
-        await page.route(statusUrl,route=>route.fulfill({json:frozen}));
+        await page.route(statusUrl,route=>mockReply(route,{json:frozen}));
       }
       await answer(pick);
       await page.evaluate(()=>{

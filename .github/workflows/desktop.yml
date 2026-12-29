@@ -1,0 +1,38 @@
+name: Desktop packages
+on:
+  workflow_dispatch:
+  push:
+    branches: ['build/v*']
+permissions:
+  contents: read
+jobs:
+  package:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2025, platform: windows-x64}
+          - {runner: macos-15, platform: macos-arm64}
+          - {runner: macos-15-intel, platform: macos-x64}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Build with locked runtime and wheels
+        run: python -I -B -X utf8 distribution/build.py --output packages
+      - name: Exercise the extracted package in a temporary workspace
+        shell: bash
+        run: python -I -B -X utf8 distribution/verify.py packages/*-${{ matrix.platform }}.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: packages/*-${{ matrix.platform }}.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 5
