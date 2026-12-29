@@ -5,12 +5,15 @@ import json
 from inbox import listing
 from inbox.storage import digest
 from sessions.dispatch import approval_current
+from sessions.roles import DEFAULT
+from events.assignment import UNASSIGNED
 
 
 def _route(db, replies):
     """异常不受活动页最近 500 条限制。按事件标识关联，多个分条回执只提示一次。"""
     db.execute('BEGIN')
-    rows = db.execute("""SELECT id,received,state,target FROM inbox WHERE state IN ('held','failed')
+    rows = db.execute("""SELECT i.id,received,state,target,coalesce(r.role,'default') AS role
+        FROM inbox i LEFT JOIN event_roles r USING(id) WHERE state IN ('held','failed')
         OR id IN (SELECT value FROM json_each(?))
         OR id IN (SELECT id FROM receipts
                   WHERE json_extract(detail,'$.status') IN ('unknown','failed','rejected'))""",
@@ -96,11 +99,15 @@ def _tasks(agents):
         base = dict(provider=task['provider'], task=task['taskId'], cycle=task['cycle'])
         for request in task['requests']:
             link = dict(base, kind='request', token=digest(request['id']))
-            yield _item(_question(request['method']), link, task['updated'])
-        if task['status'] in ('failed', 'uncertain'):
+            if request.get('revoked'):
+                yield _item('revoked', link, task['updated'], 'following')
+            else:
+                yield _item(_question(request['method']), link, task['updated'])
+        blocked = task['status'] == 'pending' and task.get('blockedReason') == 'delegation'
+        if blocked or task['status'] in ('failed', 'uncertain'):
             link = dict(base, kind='task', job=task['jobId'], status=task['status'],
                         attempt=_attempt(task['turnId'], task['queueVersion']))
-            yield _item(task['status'], link, task['updated'])
+            yield _item('delegation' if blocked else task['status'], link, task['updated'])
 
 
 def _event_items(routes, jobs, replies, active_requests, delivered, superseded):
@@ -144,12 +151,7 @@ def _event_items(routes, jobs, replies, active_requests, delivered, superseded):
         yield _item(reason, target, job.get('created_at') or route.get('received'))
 
 
-def overview(config, secretary, agents, counts=False):
-    """只从已有证据生成工作台视图。任何一方读取失败时让页面明确提示，禁止用空列表替代。"""
-    totals, letters = listing.read(config.mailbox, counts)
-    replies = {item['replyEventId']: item for item in letters if item.get('replyEventId')}
-    with config.journal.db() as db:
-        routes = _route(db, replies)
+def _role_items(config, secretary, agents, routes, replies):
     chats = getattr(secretary, 'conversations', None)
     sessions = chats.sessions if chats else {getattr(secretary, 'provider', None): secretary}
     jobs, extra = {}, []
@@ -164,6 +166,36 @@ def overview(config, secretary, agents, counts=False):
     extra.extend(_event_items(routes, jobs, replies, active, delivered, superseded))
     if agents:
         extra.extend(_tasks(agents))
+    return extra
+
+
+def overview(config, secretary, agents, counts=False, role_id=None):
+    """只从已有证据生成工作台视图。任何一方读取失败时让页面明确提示，禁止用空列表替代。"""
+    totals, letters = listing.read(config.mailbox, counts, role_id)
+    replies = {item['replyEventId']: item for item in letters if item.get('replyEventId')}
+    with config.journal.db() as db:
+        routes = _route(db, replies)
+    chats = getattr(secretary, 'conversations', None)
+    roles = {rid: h.primary for rid, h in chats.root.roles.items()} if chats else {DEFAULT: secretary}
+    extra = []
+    if role_id is not None and role_id not in roles:
+        raise ValueError('找不到负责秘书')
+    for rid, primary in roles.items():
+        if role_id and role_id != rid:
+            continue
+        manager = agents.for_secretary(primary) if agents and len(roles) > 1 else agents
+        own = {key: v for key,v in routes.items() if v['role'] == rid and v['target'] != UNASSIGNED}
+        own_replies = {key: v for key,v in replies.items() if v.get('roleId', DEFAULT) == rid}
+        items = _role_items(config, primary, manager, own, own_replies)
+        if len(roles) > 1:
+            for item in items + list(own_replies.values()):
+                if item.get('target'):
+                    item['target']['roleId'] = rid
+                item['roleId'] = rid
+        extra.extend(items)
+    if not role_id:
+        extra.extend(_item('role-conflict', dict(kind='trace', event=ident), row['received'])
+                     for ident, row in routes.items() if row['target'] == UNASSIGNED and row['state'] == 'held')
     totals['total'] += len(extra)
     # 未读数、最近写信时间都可能不变，例如请求被替换、路由失败或授权后的等待。
     totals['revision'] = digest(sorted((m['id'], m['reason'], m.get('target'), m.get('version'),

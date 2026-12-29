@@ -36,9 +36,9 @@ class Attempt:
 
 class ModelConnections:
     """检测不改选择和自动任务。只凭同一页面一次性确认票据保存已验证的参数。"""
-    def __init__(self, hub):
+    def __init__(self, hub, store=None):
         self.hub = hub
-        self.store = ModelStore(hub.config.path.with_suffix('.models.sqlite3'))
+        self.store = store if store is not None else ModelStore(hub.config.path.with_suffix('.models.sqlite3'))
         self.lock = threading.RLock()
         self.pending = {}
         self.cancelled = deque(maxlen=128)  # 关闭请求可能先于对应的检测抵达。只保留随机标识。

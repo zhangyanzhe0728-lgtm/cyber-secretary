@@ -1,10 +1,14 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"><link rel="stylesheet" href="/first-use.css"><link rel="stylesheet" href="/setup-guide.css"><link rel="stylesheet" href="/schedule.css"><link rel="stylesheet" href="/workflows.css"><link rel="stylesheet" href="/model-api.css"><link rel="stylesheet" href="/examples.css"><link rel="stylesheet" href="/version.css"></head>
+<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"><link rel="stylesheet" href="/first-use.css"><link rel="stylesheet" href="/setup-guide.css"><link rel="stylesheet" href="/schedule.css"><link rel="stylesheet" href="/workflows.css"><link rel="stylesheet" href="/model-api.css"><link rel="stylesheet" href="/examples.css"><link rel="stylesheet" href="/version.css"><link rel="stylesheet" href="/team.css"></head>
 <body>
 <aside id="sidebar">
 <div class="brand"><span class="brand-mark">S</span><div>赛博秘书</div></div>
-<nav aria-label="会话"><button data-view="secretary-chat" class="active"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 16a8 8 0 0 1 6-13h4a8 8 0 0 1 0 16h-4l-6 3 1-5Z"/><path d="M8 11h.3m3.5 0h.3m3.5 0h.3"/></svg></span>秘书会话</button><button data-view="inbox"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 6 9 7 9-7"/></svg></span>站内信<i id="mail-dot" hidden aria-label="有未读信件"></i><span class="nav-count" id="mail-count" hidden></span></button></nav>
+<nav aria-label="会话">
+<div class="team-heading"><button data-view="secretary-chat" class="active"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 16a8 8 0 0 1 6-13h4a8 8 0 0 1 0 16h-4l-6 3 1-5Z"/><path d="M8 11h.3m3.5 0h.3m3.5 0h.3"/></svg></span>秘书会话</button>
+<button id="team-add" data-op="teamAdd" aria-label="添加秘书" title="添加秘书" hidden>＋</button></div>
+<div id="team-roster" hidden></div>
+<button data-view="inbox"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 6 9 7 9-7"/></svg></span>站内信<i id="mail-dot" hidden aria-label="有未读信件"></i><span class="nav-count" id="mail-count" hidden></span></button></nav>
 <details id="workspace-settings"><summary><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 6h4m5 0h11M2 18h12m5 0h3"/><circle cx="8.5" cy="6" r="2.5"/><circle cx="16.5" cy="18" r="2.5"/></svg></span>工作台设置</summary>
 <nav aria-label="更多功能"><button data-view="records"><span class="nav-icon">▤</span>知识记录</button></nav>
 <div class="nav-label config-nav-label">配置</div>
@@ -26,7 +30,7 @@
 </section>
 <section id="view-inbox" hidden>
 <div class="heading"><h1>站内信</h1>
-<div class="line mail-controls"><div id="mail-tabs" role="group" aria-label="筛选站内信"></div>
+<div class="line mail-controls"><select id="mail-role" aria-label="按秘书查看" hidden></select><div id="mail-tabs" role="group" aria-label="筛选站内信"></div>
 <button class="mail-refresh" data-op="mailRefresh" aria-label="刷新站内信" title="刷新站内信"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-1 5M20 4v7h-7"/></svg></button>
 <details id="mail-options"><summary aria-label="站内信设置" title="站内信设置">···</summary><div><button data-op="mailNotifications">系统通知</button><button data-op="mailRules">回执订阅</button></div></details>
 </div></div>
@@ -57,11 +61,12 @@
 </section>
 <section id="view-subscriptions" hidden>
 <div class="heading"><h1>事件订阅</h1><button class="primary" id="add-subscription">＋ 添加订阅</button></div>
+<div id="team-sub-alert" hidden></div>
 <div class="list-heading"><h2>订阅规则 <span id="subscription-total"></span></h2></div>
 <div id="sub-filter" class="line"></div><div id="subscription-list"></div>
 </section>
 <section id="view-secretary-chat">
-<div class="heading"><h1>秘书会话</h1><div class="card-actions"><button id="manual-request" data-op="manual" class="primary" hidden>发起请求</button><button id="secretary-rebuild" hidden disabled>归档并重建</button></div></div>
+<div class="heading"><h1>秘书会话</h1><div class="card-actions"><button id="team-edit" data-op="teamEdit" class="quiet" hidden>分工设置</button><button id="manual-request" data-op="manual" class="primary" hidden>发起请求</button><button id="secretary-rebuild" hidden disabled>归档并重建</button></div></div>
 <div id="activity-bar">
 <p class="muted" id="primary-waiting" hidden>原助手有待处理的请求。<button class="quiet" type="button" id="review-primary">切回处理</button></p>
 <div class="line"><div id="tabs" class="seg"><button data-tab="feed" class="on">会话动态</button><button data-tab="tasks">事项</button><button data-tab="log">事件记录</button></div><button id="inbox">查看待办</button></div>
@@ -103,7 +108,7 @@
 <form id="owner-form" aria-label="给秘书发消息">
 <div id="owner-runs" aria-live="polite" hidden></div>
 <label for="owner-text" id="first-label" hidden>第一条消息</label>
-<textarea id="owner-text" aria-label="给秘书的消息" rows="2" maxlength="8000" placeholder="给秘书发消息…" required></textarea>
+<textarea id="owner-text" aria-label="给秘书的消息" rows="2" maxlength="8000" autocomplete="off" placeholder="给秘书发消息…" required></textarea>
 <div class="compose-controls">
 <div id="first-account" hidden>
 <span class="first-icon" aria-hidden="true">
@@ -143,6 +148,7 @@
 </section>
 <section id="view-secretary" hidden>
 <div class="heading"><h1>秘书配置</h1><button type="button" id="return-chat" class="quiet">返回会话</button></div>
+<div id="team-settings" class="line" hidden><span></span><button type="button" data-op="teamEdit">分工设置</button></div>
 <section id="conversation-settings" aria-labelledby="conversation-heading">
 <div class="card-head"><h2 id="conversation-heading">会话助手</h2><button type="button" class="quiet" data-model-open>连接模型 API</button></div>
 <div id="conversation-choices" role="group" aria-label="选择会话助手"></div>
@@ -173,7 +179,7 @@
 <div id="automation-choices" role="radiogroup" aria-label="自动任务执行助手"></div>
 <p id="automation-note" class="muted"></p>
 </section>
-<label class="check"><input name="enabled" type="checkbox">启用秘书，处理对话和自动任务</label>
+<label class="check"><input name="enabled" type="checkbox"><span id="secretary-enabled-label">启用秘书，处理对话和自动任务</span></label>
 <p class="muted">启用后会继续处理已入队事件。停用后如需暂停接收，请同时暂停对应订阅。</p>
 <h3>会话与工具</h3>
 <p id="session-scope" class="muted"></p>
@@ -184,6 +190,7 @@
 </section>
 <section id="view-tools" hidden>
 <div class="heading"><h1>工具与授权</h1><button id="add-agent-tool" class="primary">＋ 添加工具</button></div>
+<p id="team-tool-scope" class="muted" hidden></p>
 <div class="source-tabs" id="tool-tabs" role="group" aria-label="工具与授权视图">
 <button data-tools-view="list" aria-pressed="true">工具配置</button>
 <button data-tools-view="access" aria-pressed="false">授权管理</button>
@@ -376,4 +383,4 @@
 <dialog id="wizard" aria-labelledby="wizard-title"></dialog>
 <div id="toast" role="status" hidden></div><script src="/connectors.js"></script><script src="/app.js"></script><script src="/runtime.js"></script><script src="/session-settings.js"></script><script src="/reports.js"></script><script src="/secretary.js"></script><script src="/tools.js"></script>
 <script src="/workspace.js"></script><script src="/business.js"></script><script src="/activity.js"></script><script src="/delivery.js"></script>
-<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/schedule.js"></script><script src="/workflows.js"></script><script src="/examples.js"></script><script src="/attention.js"></script><script src="/inbox.js"></script><script src="/version.js"></script></body></html>
+<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/schedule.js"></script><script src="/workflows.js"></script><script src="/examples.js"></script><script src="/attention.js"></script><script src="/team.js"></script><script src="/inbox.js"></script><script src="/version.js"></script></body></html>

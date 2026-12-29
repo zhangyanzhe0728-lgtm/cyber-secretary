@@ -4,18 +4,56 @@ import sqlite3
 import sys
 
 from events.impl.inbox import InboxResponded, RESPONDED
+from . import ownership
 from .storage import Storage, digest, encode, field, image_bytes, latest, letter, one, post, stamp, uid
 
 
-def _reply_title(db, info, response):
+def _reply_data(db, info, response):
     # 同一事件恢复投递时必须保持提交时的内容。版本信的最新标题可能已经改变。
+    title = info['title']
     if info['kind'] == 'thread':
-        return one(db, 'SELECT title FROM thread_versions WHERE letter=? AND reply=?',
-                   info['id'], response)['title']
-    return info['title']
+        title = one(db, 'SELECT title FROM thread_versions WHERE letter=? AND reply=?',
+                    info['id'], response['id'])['title']
+    return dict(messageId=info['id'], responseId=response['id'], originEventId=info['origin'],
+                originSubscriptionId=info['subscription'], purpose=info['purpose'], title=title,
+                caseKey=info['case_key'], action=response['action'], text=response['text'], choice=response['choice'],
+                attachmentId=response['attachment'], draftId=response['draft'], confirmationId=response['confirmation'])
 
 
 class Mailbox(Storage):
+    @staticmethod
+    def case_keys(event, doc, matches):
+        """同一事项在第一次写信前也要固定目标。键只含核实后的本地标识。"""
+        from integrations.case_tools import bound_resources
+        return {sid: digest([sid, purpose, key]) for sid, purpose, key in bound_resources(event, doc, matches)}
+
+    def continuation(self, event, doc, matches):
+        """路由只读查询。原信或已核验的本机回执可以续接原目标，正文不能指定秘书。"""
+        # 原目标只能决定投递去向。即使本轮可见的规则已清空，也要先核验回执。
+        # 规则正文和工具授权在 Journal.matched 按收件时的分工另行裁剪。
+        from integrations.case_tools import bound_resources, verified_origin
+        origin = verified_origin(self.config.journal, event, doc)
+        if origin:
+            target = self.config.journal.target_for(origin)
+            return {s['id']: target for s in matches}
+        required = 'team' in doc
+        with self.db() as db:
+            db.execute('BEGIN')
+            if event['type'] == RESPONDED:
+                _, message = self._response(db, event)
+                target = ownership.original(self, db, message, required=required)
+                return {s['id']: target for s in matches} if target else {}
+            targets = {}
+            for sid, purpose, key in bound_resources(event, doc, matches):
+                row = db.execute("""SELECT id,origin FROM letters WHERE subscription=?
+                                    AND purpose=? AND case_key=? AND kind='thread'""",
+                                 (sid, purpose, key)).fetchone()
+                if row:
+                    target = ownership.original(self, db, row, required=required)
+                    if target:
+                        targets[sid] = target
+            return targets
+
     def _stage(self, db, response, key, document):
         event_id = uid()
         db.execute('INSERT INTO outbox VALUES (?,?,?,?,?,?)',
@@ -151,11 +189,7 @@ class Mailbox(Storage):
             entry = one(db, 'SELECT * FROM outbox WHERE id=?', event_id)
             row = one(db, 'SELECT * FROM responses WHERE id=?', entry['response'])
             info = letter(db, row['letter'])
-            title = _reply_title(db, info, row['id'])
-        data = dict(messageId=info['id'], responseId=row['id'], originEventId=info['origin'],
-                    originSubscriptionId=info['subscription'], purpose=info['purpose'], title=title,
-                    caseKey=info['case_key'], action=row['action'], text=row['text'], choice=row['choice'],
-                    attachmentId=row['attachment'], draftId=row['draft'], confirmationId=row['confirmation'])
+            data = _reply_data(db, info, row)
         state = entry['state']
         if state in ('saved', 'failed'):
             event = InboxResponded(id=event_id, sourceId=self.config.inbox_source_id,
@@ -187,25 +221,24 @@ class Mailbox(Storage):
             if stopping.wait(3600):
                 break
 
-    def bound(self, db, event, *, threaded=False):
-        """附件及表单只准通过当前真实回执访问，工具不接收任意路径或记录 ID。"""
+    def _response(self, db, event):
+        """路由前和调用工具时，均核验同一份本人回执。"""
         entry = one(db, 'SELECT * FROM outbox WHERE id=?', event['id'])
         row = one(db, 'SELECT * FROM responses WHERE id=?', entry['response'])
         msg = letter(db, row['letter'])
-        if (msg['kind'] == 'thread') != threaded:
-            raise PermissionError('当前工具不能处理此类型的回执')
-        data = event['data']
         current = one(db, 'SELECT id FROM outbox WHERE response=? ORDER BY rowid DESC LIMIT 1', row['id'])
         if (event['type'] != RESPONDED or entry['state'] == 'unmatched' or event['sourceId'] != self.config.inbox_source_id
-                or current['id'] != event['id'] or data.get('text') != row['text'] or data.get('choice') != row['choice']
-                or data.get('responseId') != row['id'] or data.get('messageId') != row['letter']
-                or data.get('action') != row['action'] or data.get('confirmationId') != row['confirmation']
-                or data.get('draftId') != row['draft'] or data.get('attachmentId') != row['attachment']
-                or data.get('originEventId') != msg['origin'] or data.get('originSubscriptionId') != msg['subscription']
-                or data.get('caseKey') != msg['case_key'] or data.get('purpose') != msg['purpose']
-                or (threaded and data.get('title') != _reply_title(db, msg, row['id']))
+                or current['id'] != event['id'] or event.get('data') != _reply_data(db, msg, row)
                 or latest(db, row['letter'])['id'] != row['id']):
             raise PermissionError('本次回执不匹配或已由新版本替换')
+        return row, msg
+
+    def bound(self, db, event, *, threaded=False):
+        """附件及表单只准通过当前真实回执访问，工具不接收任意路径或记录 ID。"""
+        row, msg = self._response(db, event)
+        ownership.check(self, db, msg, self.config.journal.target_for(event['id']))
+        if (msg['kind'] == 'thread') != threaded:
+            raise PermissionError('当前工具不能处理此类型的回执')
         return row, msg
 
     def follow_up(self, subscription, event, args):

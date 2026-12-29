@@ -73,7 +73,7 @@ function questionNeedsSync(r){
 }
 function processorText(){
   const key=conversation.automationProvider;
-  return key?'执行助手 · '+providerLabel(key):'';
+  return [team.multiple()?'负责秘书 · '+team.name():'',key?'执行助手 · '+providerLabel(key):''].filter(Boolean).join('　');
 }
 function setupBody(r){
   if(r.mode==='ask'){
@@ -131,7 +131,7 @@ function setupBody(r){
     `<div class="setup-tests"><span>✓　试配通过</span>${esc(counts)}</div>${setupEvidence(r)}`;
   return `<div class="setup-head"><span>${pause?'暂停订阅':'配置方案'}</span>${pill(r.blockers.length?'待补充':'待确认')}</div>
     ${detail}
-    ${!pause?'<p class="muted">'+esc(processorText())+'</p>':''}
+    ${!pause?'<p class="muted">'+esc(processorText())+'</p>':team.multiple()?'<p class="muted">负责秘书 · '+esc(team.name())+'</p>':''}
     ${r.external.map(text=>`<p class="setup-risk">${esc(text)}</p>`).join('')}
     ${r.blockers.map(text=>`<p class="form-error">${esc(text)}</p>`).join('')}
     <div class="setup-actions"><small>${r.blockers.length?'补齐后请重新试配':'要修改，直接在下方告诉秘书'}</small>
@@ -146,7 +146,7 @@ function renderSetupReview(){
   const channel=r.mode==='guided'?status.sources?.[r.subscriptions[0].match.sourceId]?.state:null;
   const signature=JSON.stringify([r.id,r.state,r.savedRevision,r.currentRevision,config.revision,r.appliedRevision,
     r.state==='saved'&&status.appliedRevision,r.access,r.progress,channel,r.schedule,
-    r.stopped,r.canRefreshSources,(r.schedule||r.workflows?.length)&&conversation.automationProvider]);
+    r.stopped,r.canRefreshSources,team.multiple()&&team.name(),conversation.automationProvider]);
   if(setupCard.dataset.signature!==signature){
     setupCard.innerHTML=setupBody(r);
     if(r.mode==='ask')showQuestion(r);
@@ -231,6 +231,7 @@ async function decideSetup(id,action,subscriptionId,scheduleConfig,workflow){
       const latest=await api('config');
       if(!dirty.size&&latest.revision>=config.revision){
         config=latest;secretarySettingsLoaded=toolsSettingsLoaded=false;
+        if(team.multiple())await team.refresh();
         render();
       }
       await refreshStatus();

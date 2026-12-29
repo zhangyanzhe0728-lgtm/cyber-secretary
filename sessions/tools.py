@@ -216,11 +216,13 @@ def handle_mcp(message, definitions, env=None):
 
 def serve():
     env = os.environ
+    ready = None
     if sys.argv[1:2] == ['--turn']:
         # 工具较多时读取单轮交接文件，避免 Windows 环境变量长度限制。
         path = Path(sys.argv[2])
         env = json.loads(path.read_text('utf-8'))
         path.unlink()
+        ready = path.with_suffix('.ready')
     definitions = json.loads(env.get('CYBER_SECRETARY_TOOLS', '[]'))
     agents = json.loads(env.get('CYBER_SECRETARY_AGENT_TOOLS', '[]'))
     validate_agent_tools(agents, check_references=False)
@@ -247,6 +249,11 @@ def serve():
             response = {'jsonrpc': '2.0', 'id': message.get('id') if isinstance(message, dict) else None,
                         'error': {'code': -32602, 'message': str(exc)}}
         print(json.dumps(response, ensure_ascii=False), flush=True)
+        if (ready is not None and 'result' in response and message.get('method') == 'tools/list'
+                and isinstance(response['result'].get('tools'), list)):
+            # 仅本轮的私有临时目录。收到工具枚举并写完响应后才允许助手提交首条消息。
+            ready.touch(exist_ok=False)
+            ready = None
 
 
 if __name__ == '__main__':

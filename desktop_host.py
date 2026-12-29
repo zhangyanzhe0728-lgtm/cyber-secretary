@@ -29,7 +29,7 @@ def check():
     examples()
     html = (STATIC / 'index.html').read_text('utf-8')
     assets = set(re.findall(r'(?:src|href)="/([^"/]+\.(?:js|css))"', html))
-    if not {'app.js', 'connectors.js', 'version.js', 'version.css'} <= assets:
+    if not {'app.js', 'connectors.js', 'version.js', 'version.css', 'team.js', 'team.css'} <= assets:
         raise ValueError('页面入口不完整。')
     for name in assets:
         if not (STATIC / name).is_file() or not (STATIC / name).stat().st_size:

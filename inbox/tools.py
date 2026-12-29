@@ -32,6 +32,16 @@ def send(context, args):
         raise PermissionError('请指定一个已命中且获准发信的订阅')
     subscription = selected[0]
     event, config = context.event, context.config
+    # 工具发现和本轮授权均可能早于改派。返回旧凭据前也要核对这次调用。
+    from sessions.dispatch import approved
+    with config.lock:
+        doc = config.read()
+        if subscription not in approved(config, event, NAME, document=doc, role_id=context.role_id):
+            raise PermissionError('本轮站内信权限已变化，请核对原秘书与订阅')
+        return _send(config, doc, subscription, event, args)
+
+
+def _send(config, doc, subscription, event, args):
     if event['type'] == RESPONDED:
         if set(args) - {'requestKey','subscriptionId','body','state'}:
             raise ValueError('只能在当前原信内更新')
@@ -47,15 +57,16 @@ def send(context, args):
     if not isinstance(ids, list) or len(ids)>20 or any(not isinstance(k, str) for k in ids):
         raise ValueError('请提供有效的关联事件')
     for key in ids:
-        if not any(s['id'] == subscription['id'] and s['match']['sourceId'] == event['sourceId']
-                   for s in config.journal.matched(key)):
-            raise PermissionError('关联事件必须来自同一来源和订阅')
+        if (config.journal.target_for(key) != config.journal.target_for(event['id']) or
+                not any(s['id'] == subscription['id'] and s['match']['sourceId'] == event['sourceId']
+                        for s in config.journal.matched(key))):
+            raise PermissionError('关联事件必须来自同一秘书、助手、来源和订阅')
     signature = digest(args)
     # 首次写入后的同请求重试只读回执，避免因时限或资源后续变化产生第二次写入。
-    previous = config.mailbox.previous(subscription['id'], field(args.get('requestKey'),500), signature)
+    previous = config.mailbox.previous(subscription['id'], field(args.get('requestKey'),500), signature, origin=event['id'])
     if previous:
         return previous
-    source = next(s for s in config.read()['sources'] if s['id']==event['sourceId'])
+    source = next(s for s in doc['sources'] if s['id']==event['sourceId'])
     adapter = adapters.sources.get(source['kind'])
     if adapter and adapter.resource:
         # 来源可提供只读原文和有效期。不可由外部事件数据或模型指定处理函数。

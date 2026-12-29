@@ -84,7 +84,7 @@ const connections=(()=>{
     if(!all.length)return;
     const configured=!!config.automationProvider||config.secretary?.enabled||!conversation.initialProcessor;
     // 连接轮询和配置重载可能先后返回。表单始终以这次要提交的配置版本为准。
-    const saved=config.automationProvider||conversation.automationProvider;
+    const saved=config.automationProvider||team.defaultProvider()||conversation.automationProvider;
     const original=all.find(p=>p.id===saved);
     const selected=(processorEdited&&box.querySelector(':checked')?.value)||(!configured&&firstUse.ready(current())&&!current().textOnly?current().id:saved);
     const choice=all.find(p=>p.id===selected)||original;
@@ -95,7 +95,7 @@ const connections=(()=>{
       const focused=box.contains(document.activeElement);box.innerHTML=html;box.dataset.render=html;
       if(focused)box.querySelector(':checked')?.focus();
     }
-    const mismatch=config.automationProvider&&conversation.automationProvider&&saved!==conversation.automationProvider;
+    const mismatch=roleSession.roleId==='default'&&config.automationProvider&&conversation.automationProvider&&saved!==conversation.automationProvider;
     $('#automation-current').textContent=mismatch?'执行助手有变，请刷新核对':
       configured&&original?'当前使用 '+title(original):'首次启用时确定';
     $('#automation-note').textContent=(configured&&selected!==saved?'保存后，新触发的事件会交给 '+title(choice)+' 处理，可能消耗该账号额度。':'右上角切换对话不会更改这里。')+
@@ -204,15 +204,35 @@ const connections=(()=>{
     questionDraft=d?.questionDraft||null;questionAtEdit=d?.questionAtEdit||null;
     externalDraft=!!d?.externalDraft;
   }
+  // 切换秘书时仅保留各助手的普通输入。审批、问题、示例和待核实的回执不写进浏览器存储。
+  function roleDrafts({refresh=false}={}){
+    if(!loaded&&ownerText.value)throw Error('正在加载会话，草稿已保留，请稍后再切换。');
+    const drafts=new Map(stored);
+    if(loaded)drafts.set(conversation.provider,{...takeDraft(),pendingOwner});
+    const sensitive=d=>d.pendingOwner||d.questionDraft||d.text&&d.questionAtEdit;
+    if(!refresh&&(workflowExamples.hasDraft()||[...drafts.values()].some(sensitive)||
+      [...questionAnswers.values()].some(d=>d.main.size||d.tasks.size)||
+      [...document.querySelectorAll('.secretary-request textarea')].some(input=>input.value)))
+      throw Error('有待核对的发送结果、问题回答或示例草稿，请先处理后再切换秘书。');
+    // 首次状态还未返回时，本页无法判断原来有哪些助手草稿。
+    if(!loaded)return null;
+    // 刷新不能像主动切换一样拦截。每位助手独立筛选，保留其他助手的普通草稿。
+    return [...drafts].filter(([id,d])=>d.text&&!sensitive(d)&&!workflowExamples.bound(id))
+      .map(([id,d])=>[id,{text:d.text,draftTurn:d.draftTurn,externalDraft:d.externalDraft}]);
+  }
   function adopt(next,runs=[]){
     if(!next)return;
     const changed=conversation.selection!==next.selection;
+    if(!loaded){
+      for(const [id,d] of team.takeDrafts())stored.set(id,d);
+      if(stored.has(next.provider)&&!ownerText.value){restoreDraft(stored.get(next.provider));stored.delete(next.provider)}
+    }
     if(loaded&&changed){
       const different=conversation.provider!==next.provider;
       if(different){
         // 普通草稿留在输入框。与审批、旧轮次或丢失回执绑定的草稿仅在原助手恢复。
         const own=stored.get(next.provider);
-        const bound=questionDraft||pendingSubmission(ownerText.value.trim())||workflowExamples.bound(conversation.provider);
+        const bound=team.multiple()||questionDraft||pendingSubmission(ownerText.value.trim())||workflowExamples.bound(conversation.provider);
         // 已改写的普通草稿可以随用户切换。旧回执单独保存，不用空白覆盖新稿。
         const resume=own?.text||workflowExamples.bound(next.provider);
         const keep=bound||resume&&ownerText.value;
@@ -326,7 +346,7 @@ const connections=(()=>{
     externalDraft=false;return true;
   }
   ownerText.addEventListener('input',()=>{if(!ownerText.value)externalDraft=false});
-  return {adopt,paint,paintProcessor,refreshSettings,modelSaved,picked:pickedEntry,title,processorEdited:()=>processorEdited,choose,current,entries,openMenu,verifyDraft,takeDraft,restoreDraft,
+  return {adopt,paint,paintProcessor,refreshSettings,modelSaved,picked:pickedEntry,title,processorEdited:()=>processorEdited,choose,current,entries,openMenu,verifyDraft,takeDraft,restoreDraft,roleDrafts,
     review:id=>choose(entries().find(p=>p.id===id),false,true),
     hasDraft:()=>!!pendingOwner||sendingOwner||!!ownerText.value.trim()||
       [...stored.values()].some(d=>d.text?.trim()||d.pendingOwner)||

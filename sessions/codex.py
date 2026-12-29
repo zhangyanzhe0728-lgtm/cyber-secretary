@@ -565,6 +565,13 @@ class CodexSession(CodexConnection, WorkspaceSession):
         params = {key: settings[key] or None for key in ('model', 'modelProvider', 'cwd', 'sandbox',
                   'approvalPolicy', 'approvalsReviewer', 'baseInstructions', 'developerInstructions', 'serviceTier')}
         params['config'] = deepcopy(settings['config'])
+        if settings.get('_workspaceOnly'):
+            # 工作台是多秘书唯一的工具授权入口，避免使用原生进程的共享扩展或本机命令。
+            params['config'].update({'features.' + key: False for key in (
+                'shell_tool', 'unified_exec', 'view_image', 'image_generation', 'memories',
+                'multi_agent', 'multi_agent_v2', 'apps', 'plugins', 'code_mode')})
+            params['config']['web_search'] = 'disabled'
+            params['config']['project_doc_max_bytes'] = 0
         params['config']['mcp_servers'] = mcp_config(settings['mcpServers'], settings.get('_agentTools', []),
                                                      self.agent_bridge, secretary=self.identity_task_id == 'secretary')
         params['developerInstructions'] = instruction_bundle(
@@ -684,7 +691,7 @@ class CodexSession(CodexConnection, WorkspaceSession):
             raise ValueError('回报目标会话已变化，保留记录，不投递到新会话')
         if self.agent_bridge and self.identity_task_id == 'secretary':
             from .dispatch import automatic_tools
-            auto = automatic_tools(self.config, event)
+            auto = automatic_tools(self.config, event, self)
             if auto:
                 settings = deepcopy(settings)
                 settings['mcpServers']['events']['_autoApproved'] = auto
@@ -710,7 +717,7 @@ class CodexSession(CodexConnection, WorkspaceSession):
                               (json.dumps(request, ensure_ascii=False), job['id'])).rowcount:
                 return
             # 连接、账号核对或获取队列写锁期间仍可能停用。提交前原样保留排队记录。
-            if not self.workspace_config.secretary_enabled:
+            if not self.workspace_config.secretary_enabled or not self.delegation_current(job):
                 db.rollback()
                 return
         result = self.rpc('turn/start', params)
@@ -850,6 +857,12 @@ class CodexSession(CodexConnection, WorkspaceSession):
             try:
                 # 维护连接期间可能刚刚启用了新配置并收到第一条事件。
                 # 取到任务后再读一次，使本轮工具和开关至少包含入队前的变更。
+                if not self.delegation_current(job):
+                    # 受托事项按排队轮次展示原因，避免用户取消后仍显示连接错误。
+                    self.state, self.error = 'idle', ''
+                    self.wakeup.wait(1)
+                    self.wakeup.clear()
+                    continue
                 settings = self.settings()
                 if not settings['enabled']:
                     self.state = 'idle'

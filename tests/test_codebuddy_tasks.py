@@ -15,7 +15,7 @@ import guide
 from configuration import ConfigurationConflict
 from events import adapters
 from sessions import task_lifecycle
-from sessions.agent_cli import ConnectionIssue
+from sessions.agent_cli import Cancelled, ConnectionIssue
 from sessions.codebuddy import CodeBuddy, PREFIX, ToolExchange
 from sessions.text_session import TextSession
 from events.impl.chat import CHAT_SOURCE, OWNER_MESSAGE
@@ -583,6 +583,36 @@ class Tasks(unittest.TestCase):
 
 
 class Permissions(unittest.TestCase):
+    def test_tool_exchange_requires_its_own_list_response_before_submitting(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp) / 'empty'
+            folder.mkdir()
+            cancel, disconnected = threading.Event(), threading.Event()
+            submit = Mock()
+            wire = ToolExchange(SimpleNamespace(), cancel, SimpleNamespace(disconnected=disconnected))
+            def phase(rpc, method, params):
+                return {1: dict(protocolVersion=1), 2: dict(sessionId='only'), 3: dict(stopReason='end_turn')}[rpc]
+            wire.rpc = Mock(side_effect=phase)
+            wire.answer = ['ok']
+            def run():
+                return wire.exchange(str(folder), '合成消息', submit)
+            with patch('sessions.codebuddy.time.monotonic', side_effect=[1, 17]):
+                with self.assertRaises(ConnectionIssue):
+                    run()
+            disconnected.set()
+            with self.assertRaises(ConnectionIssue):
+                run()
+            disconnected.clear()
+            cancel.set()
+            with self.assertRaises(Cancelled):
+                run()
+            cancel.clear()
+            submit.assert_not_called()
+            self.assertTrue(all(c.args[0] != 3 for c in wire.rpc.call_args_list))
+            (Path(temp) / 'bridge.ready').touch()
+            self.assertEqual(run(), 'ok')
+            submit.assert_called_once_with()
+
     def request(self, name, *, repeat=False, session='one', raw=None, announced=True):
         proc = SimpleNamespace(stdin=BytesIO())
         tool = Mock()

@@ -25,6 +25,7 @@ from integrations import dingtalk_config, dingtalk_notices, case_tools
 from sessions.codex import (PREVIOUS_SECRETARY_INSTRUCTIONS, SECRETARY_INSTRUCTIONS,
                             defaults as secretary_defaults, validate_settings)
 from sessions.tool_config import validate_agent_tools, BUILTIN_TOOL_NAMES
+from sessions.roles import assigned, profile, profiles, target_for, validate_team
 
 
 class ConfigurationConflict(ValueError):
@@ -36,7 +37,7 @@ class ConfigurationPending(OSError):
 
 
 def validate_config(document: dict) -> dict:
-    if not isinstance(document, dict) or set(document) - {'eventHandlingRules','extensions','automationProvider'} != {'revision', 'dingtalk', 'sources', 'subscriptions', 'secretary', 'agentTools'}:
+    if not isinstance(document, dict) or set(document) - {'eventHandlingRules','extensions','automationProvider','team'} != {'revision', 'dingtalk', 'sources', 'subscriptions', 'secretary', 'agentTools'}:
         raise ValueError('配置需要 revision、dingtalk、sources、subscriptions、secretary、agentTools，请刷新页面后重试')
     if 'automationProvider' in document:
         from sessions.agent_cli import registered
@@ -155,6 +156,7 @@ def validate_config(document: dict) -> dict:
         case_tools.validate(document, subscription)
     from integrations.external import validate_extensions
     validate_extensions(document.get('extensions',{}))
+    validate_team(document)
     json.dumps(document, allow_nan=False)
     return document
 
@@ -183,7 +185,7 @@ def _tool_gaps(doc, sub):
     from sessions.model_store import valid_id
     from sessions.tools import tool_output
     outputs = None
-    if valid_id(doc.get('automationProvider')):
+    if valid_id(profile(doc, assigned(doc, sub['id']))['automationProvider']):
         from sessions.model_api import ToolModel
         outputs = ToolModel.output_types
     missing, unsupported = set(), set()
@@ -230,14 +232,15 @@ def _tool_gaps(doc, sub):
 
 def _check_enabled_outputs(previous, document):
     """只阻止新产生的能力冲突。允许打开旧配置、关闭秘书、暂停或逐项修复。"""
-    unchanged = (previous.get('automationProvider') == document['automationProvider'] and
-                 (previous['secretary']['enabled'] or not document['secretary']['enabled']))
+    unchanged = previous['secretary']['enabled'] or not document['secretary']['enabled']
     old = {s['id']: s for s in previous['subscriptions'] if s['enabled']} if unchanged else {}
     for sub in document['subscriptions']:
         if not sub['enabled']:
             continue
         unsupported = _tool_gaps(document, sub)[1]
-        if unsupported and sub['id'] in old:
+        if (unsupported and sub['id'] in old and assigned(previous, sub['id']) == assigned(document, sub['id'])
+                and profile(previous, assigned(previous, sub['id']))['automationProvider']
+                == profile(document, assigned(document, sub['id']))['automationProvider']):
             unsupported -= _tool_gaps(previous, old[sub['id']])[1]
         if unsupported:
             tools = '、'.join(sorted(unsupported))
@@ -306,16 +309,24 @@ class ConfigStore:
         if not leased and os.path.lexists(self.path.parent / '.managed'):
             raise ValueError('该数据目录由安装版管理，请通过原工作台操作。')
         self.lock = threading.RLock()
+        self._mail_lock = threading.RLock()
         self._pending_version = None
         # 运行服务持有整段生命周期的目录锁，单独调用时只在打开和写入期间持锁。
         self.queue_leases = {}
         self._leased = True
         with nullcontext() if leased else source_lease(self.path.parent):
+            # 配置工具可以在同一目录离线试读多个版本。只有运行服务会接管共用的任务和会话库。
+            if leased and not os.path.lexists(self.path.with_suffix('.journal.sqlite3')):
+                from desktop.storage import check_new_config
+                check_new_config(self.path)
             self._load()
         self._leased = leased
 
     def _load(self):
+        ledger = self.path.with_suffix('.journal.sqlite3')
         if not self.path.exists():
+            if os.path.lexists(ledger):
+                raise ValueError('原配置缺失，已保留原事件库，请恢复完整配置')
             self.path.parent.mkdir(parents=True, exist_ok=True)
             initial = initial_config()
             with self.path.open('x', encoding='utf-8') as output:
@@ -323,7 +334,31 @@ class ConfigStore:
         raw = self.path.read_bytes()
         self._disk_version = sha256(raw).digest()
         document = json.loads(raw.decode('utf-8'))
-        self.journal = Journal(self.path.with_suffix('.journal.sqlite3'))
+        if isinstance(document, dict) and 'team' in document:
+            from desktop.storage import database
+            if not ledger.exists():
+                raise ValueError('分工记录与原事件库不完整，请恢复完整工作台')
+            with database(ledger, live=True) as db:
+                if not db.execute('SELECT 1 FROM versions LIMIT 1').fetchone():
+                    raise ValueError('原事件库缺少版本记录，请恢复完整工作台')
+        self.journal = Journal(ledger)
+        with self.journal.db() as db:
+            last = db.execute('SELECT revision, document FROM versions ORDER BY revision DESC LIMIT 1').fetchone()
+        if last and isinstance(document, dict):
+            previous = json.loads(last['document'])
+            if ('team' in previous or 'team' in document) and previous != document:
+                # 文件原子替换和版本落库之间可能退出，只允许恢复连续的下一版。
+                if (document.get('revision') != last['revision'] + 1
+                        or not {r['id'] for r in profiles(previous)} <= {r['id'] for r in profiles(document)}
+                        or 'team' in previous and 'team' not in document):
+                    raise ValueError('配置和分工记录不一致，不能覆盖旧队列或自动重建')
+        from integrations.shared_records import SCHEMA
+        with self.journal.db() as db:
+            db.execute(SCHEMA)
+        self.journal.needs_binding = case_tools.needs_binding
+        self.journal.continuation = lambda event, doc, matched: self.mailbox.continuation(event, doc, matched)
+        self.journal.case_keys = lambda event, doc, matched: self.mailbox.case_keys(event, doc, matched)
+        self.journal.current = self.published_snapshot
         from integrations.chat_setup import SetupReviews
         self.setup = SetupReviews(self)
         # 只升级内置项和完全相同的旧默认指令。保留自定义内容和历史版本，不更改启用状态。
@@ -358,7 +393,7 @@ class ConfigStore:
     @property
     def mailbox(self):
         from inbox.service import Mailbox
-        with self.lock:
+        with self._mail_lock:
             if not hasattr(self, '_mailbox'):
                 self._mailbox = Mailbox(self)
             return self._mailbox
@@ -406,21 +441,34 @@ class ConfigStore:
                     raise ConfigurationPending('配置版本尚未写入，等待重试') from exc
             return deepcopy(self._document)
 
-    def save(self, document: dict) -> dict:
-        document = deepcopy(validate_config(document))
+    def save(self, document: dict, *, team_change=False) -> dict:
+        document = deepcopy(document)
         with self.lock, (nullcontext() if self._leased else source_lease(self.path.parent, owned=self.queue_leases)):
             plain(self.path)
             if sha256(self.path.read_bytes()).digest() != self._disk_version:
                 raise ConfigurationConflict('配置文件已被其他工作台修改，请重新打开后再编辑')
             self._finish_version()
+            if isinstance(document, dict) and not team_change:
+                if ('team' in document) != ('team' in self._document) or document.get('team') != self._document.get('team'):
+                    raise ConfigurationConflict('秘书分工已变化，请刷新后从分工设置操作')
+                if 'team' in document and isinstance(document.get('subscriptions'), list):
+                    team = document['team']
+                    team['roles'][0]['automationProvider'] = document.get('automationProvider', 'codex')
+                    live = [s.get('id') for s in document['subscriptions'] if isinstance(s, dict)]
+                    team['assignments'] = {s: r for s, r in team['assignments'].items() if s in live}
+            validate_config(document)
+            if team_change and not {r['id'] for r in profiles(self._document)} <= {r['id'] for r in profiles(document)}:
+                raise ConfigurationConflict('不能删除已有秘书或丢弃历史')
             from sessions.model_store import valid_id
-            provider = document.get('automationProvider')
-            if (valid_id(provider) and provider != self._document.get('automationProvider')
-                    and 'chat/' + provider not in self.journal.secretary_targets):
-                raise ConfigurationConflict('请先在工作台验证模型的工具调用能力')
+            old = {r['id']: r['automationProvider'] for r in profiles(self._document)}
+            for role in profiles(document):
+                provider = role['automationProvider']
+                if (valid_id(provider) and provider != old.get(role['id'])
+                        and target_for(role['id'], provider) not in self.journal.secretary_targets):
+                    raise ConfigurationConflict('请先在工作台验证模型的工具调用能力')
             if document['revision'] != self._document['revision']:
                 raise ConfigurationConflict('配置已被其他页面修改，请重新加载后再编辑')
-            if valid_id(provider):
+            if any(valid_id(role['automationProvider']) for role in profiles(document)):
                 _check_enabled_outputs(self._document, document)
             if not any(source['kind'] == AGENT_SOURCE['kind'] and source['id'] == self.agent_source_id
                        for source in document['sources']):

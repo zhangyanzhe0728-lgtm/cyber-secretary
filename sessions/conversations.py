@@ -1,4 +1,6 @@
 """工作台会话选择。聊天选择与自动任务相互独立。回报与重投始终保留原目标。"""
+from collections import OrderedDict
+from contextvars import ContextVar
 import re
 import secrets
 import threading
@@ -7,20 +9,31 @@ from configuration import ConfigurationConflict
 from events.impl.chat import CHAT_SUBSCRIPTION
 from .agent_cli import Assistant, TextAssistant, ToolAssistant
 from .model_setup import ModelConnections
+from .queues import open_queue
+from .roles import DEFAULT, profile, profiles, target_role, target_provider
+
+
+browser_tab = ContextVar('secretary_browser_tab', default=None)
 
 
 class Conversations:
     """每个连接有自己的持久队列。连接偏好独立于业务配置版本，切换不使已有方案失效。"""
 
-    def __init__(self, config, engines: list[Assistant]):
+    def __init__(self, config, engines: list[Assistant], *, root=None, role_id=DEFAULT, proposed=None):
         self.config = config
         self.lock = config.journal.lock
-        self.check_lock = threading.Lock()
-        self.models = ModelConnections(self)
+        self.root = root or self
+        self.role_id = role_id
+        self.check_lock = root.check_lock if root else threading.Lock()
+        self.models = ModelConnections(self, root.models.store if root else None)
+        doc = proposed if proposed is not None else self.config.read()
+        self.protect_history = 'team' in doc
+        if root is None:
+            self.roles = {DEFAULT: self}
         self.services = None
         self.started = False
         self.providers = {}
-        engines = list(engines) + self.models.registered()
+        engines = list(engines) + ([] if root else self.models.registered())
         for engine in engines:
             if (not re.fullmatch('[a-z][a-z0-9_-]{0,39}', engine.key) or engine.key in self.providers
                     or engine.text_only != isinstance(engine, TextAssistant)):
@@ -30,25 +43,25 @@ class Conversations:
         if len(primary_keys) != 1:
             raise ValueError('工作台需要且仅允许一个使用原始队列的助手')
         self.primary_key = primary_keys[0]
-        directory = config.path.parent
-        self.primary = primary = self.providers[self.primary_key].open_session(config, directory)
+        self.primary = primary = open_queue(self, self.providers[self.primary_key], fresh=proposed is not None)
         self.sessions = {self.primary_key: primary}
         self.text = {}
-        primary.conversations = self
-        primary.provider, primary.target = self.primary_key, 'secretary'
+        if proposed is None and (root or self.protect_history):
+            self._register(primary)
         for engine in engines:
             if engine is not self.providers[self.primary_key]:
-                self._open(engine)
-        config.journal.automatic_target = lambda doc: self.processor(doc).target
+                session = self._prepare(engine, fresh=proposed is not None)
+                self._attach(engine, session, publish=proposed is None)
         self._initial_revision = self._initial = None
-        self.selection = primary.meta('ownerSelection')
+        self._tabs = OrderedDict()
+        self._tab_lock = threading.Lock()
+        self._selection = primary.meta('ownerSelection')
         self.automatic = False
         if not self.selection:
             # 启动服务不连接模型。本人打开页面并完成检测后才依据登录方式与额度推荐。
-            doc = self.config.read()
             # 命令行可在首次打开页面前配置执行助手。没有旧会话时从已配置的助手开始。
             self.selection = self.primary_key
-            if doc.get('automationProvider') and not primary.thread_id:
+            if (root or doc.get('automationProvider')) and not primary.thread_id:
                 with primary.db() as db:
                     if not db.execute('SELECT 1 FROM jobs LIMIT 1').fetchone():
                         self.selection = self.processor(doc).provider
@@ -57,26 +70,95 @@ class Conversations:
                 installed = [key for key in self.providers if key != self.primary_key and self.providers[key].installed()]
                 if len(installed) == 1:
                     self.selection = installed[0]
+            if root:
+                self.selection = primary.meta('ownerSelection', self.selection + ':' + secrets.token_hex(12))
+        if not root:
+            config.journal.automatic_target = lambda doc: self.processor(doc).target
+            config.journal.role_target = lambda doc, rid: self.for_role(rid).processor(doc).target
+            for item in profiles(doc)[1:]:
+                rid = item['id']
+                self.roles[rid] = Conversations(config, engines, root=self, role_id=rid)
+            for engine in engines:
+                if getattr(engine, 'store', None) is self.models.store:
+                    self.models.store.queue_ready(engine.key)
 
-    def _open(self, engine):
+    def for_role(self, role_id):
+        if not isinstance(role_id, str) or role_id not in self.root.roles:
+            raise ConfigurationConflict('该秘书不可用，请刷新工作台')
+        return self.root.roles[role_id]
+
+    def all_sessions(self):
+        return tuple(session for hub in self.root.roles.values() for session in hub.sessions.values())
+
+    def _register(self, session):
+        if session.provider not in self.text:
+            self.config.journal.secretary_targets.add(session.target)
+        self.config.journal.destinations[session.target] = session.enqueue
+
+    def _publish_role(self, child):
+        self.roles = {**self.roles, child.role_id: child}
+        for session in child.sessions.values():
+            child._register(session)
+        self._register(self.primary)
+        self.protect_history = True
+
+    def create_role(self, rid, doc):
+        """先建独立空队列。配置持久化前不接任务，失败的目录不能复用于别的身份。"""
+        root = self.root
+        with root.lock:
+            if rid in root.roles:
+                raise ConfigurationConflict('秘书已存在，请刷新工作台')
+            child = Conversations(self.config, root.providers.values(), root=root, role_id=rid, proposed=doc)
+            gate = threading.Event()
+            # 在同一把投递锁内确认新角色已建好的工具队列。配置校验需要它们，
+            # 实际的投递入口只在保存分工后注册，失败时不保留任何候选。
+            targets = {s.target for k, s in child.sessions.items() if k not in child.text}
+            try:
+                if root.services:
+                    child.bind(*root.services)
+                if root.started:
+                    for session in child.sessions.values():
+                        session.startup_gate = gate
+                    child.start()
+                self.config.journal.secretary_targets.update(targets)
+                self.config.save(doc, team_change=True)
+            except Exception:
+                if self.config._pending_version is not None:
+                    root._publish_role(child)
+                    gate.set()
+                else:
+                    self.config.journal.secretary_targets.difference_update(targets)
+                    for session in child.sessions.values():
+                        session.stopping.set()
+                    gate.set()
+                    child.close()
+                raise
+            root._publish_role(child)
+            gate.set()
+            return child
+
+    def _prepare(self, engine, fresh=False):
+        session = open_queue(self, engine, fresh=fresh)
+        try:
+            if self.services and isinstance(engine, ToolAssistant):
+                agents, messenger = self.services
+                session.agent_manager = agents.for_secretary(session)
+                session.bind(session.agent_manager, messenger)
+            if self.started:
+                session.start()
+            return session
+        except Exception:
+            session.close()
+            raise
+
+    def _attach(self, engine, session, *, publish=True):
         key = engine.key
-        session = engine.open_session(self.config, self.config.path.parent / 'conversations' / key)
-        if getattr(engine, 'store', None) is self.models.store:
-            self.models.store.queue_ready(key)
-        session.conversations = self
-        session.provider, session.target = key, 'chat/' + key
-        if self.services and isinstance(engine, ToolAssistant):
-            agents, messenger = self.services
-            session.bind(agents.for_secretary(session), messenger)
-        if self.started:
-            session.start()
         # 使用新映射发布，会话历史、回报和审批查询可以继续遍历原快照。
         self.sessions = {**self.sessions, key: session}
         if engine.text_only:
             self.text = {**self.text, key: session}
-        else:
-            self.config.journal.secretary_targets.add(session.target)
-        self.config.journal.destinations[session.target] = session.enqueue
+        if publish:
+            self._register(session)
 
     def add_assistant(self, engine):
         """只允许本机装配层在投递锁内注册，连接标识和原队列不可复用。"""
@@ -84,20 +166,40 @@ class Conversations:
                 not re.fullmatch('[a-z][a-z0-9_-]{0,39}', engine.key)
                 or engine.text_only != isinstance(engine, TextAssistant)):
             raise ValueError('助手标识或能力声明无效')
-        self._open(engine)
-        self.providers = {**self.providers, engine.key: engine}
+        with self.lock:
+            prepared = []
+            try:
+                for hub in self.root.roles.values():
+                    prepared.append((hub, hub._prepare(engine)))
+                if getattr(engine, 'store', None) is self.models.store:
+                    self.models.store.queue_ready(engine.key)
+            except Exception:
+                for _, session in prepared:
+                    session.close()
+                raise
+            # 任意一个角色未就绪时都不能选择该连接或把订阅交给它。
+            for hub, session in prepared:
+                hub._attach(engine, session)
+                hub.providers = {**hub.providers, engine.key: engine}
 
     def bind(self, agents, messenger):
         self.services = agents, messenger
         agents.messenger = messenger
+        if self is not self.root:
+            self.primary.agent_bridge = dict(url=agents.bridge_url, token=secrets.token_urlsafe(32))
         for key, session in self.sessions.items():
+            session.agent_manager = agents.for_secretary(session)
             if isinstance(self.providers[key], ToolAssistant):
-                session.bind(agents.for_secretary(session), messenger)
+                session.bind(session.agent_manager, messenger)
+        if self is self.root:
+            for child in self.roles.values():
+                if child is not self:
+                    child.bind(agents, messenger)
 
     def initial_processor(self, doc=None):
         """仅全新工作台允许首次发消息时自动绑定执行助手，旧版停用不等于从未启用。"""
         doc = doc or self.config.read()
-        if ('automationProvider' in doc or doc['secretary']['enabled'] or self.primary.thread_id
+        if ('team' in doc or 'automationProvider' in doc or doc['secretary']['enabled'] or self.primary.thread_id
                 or any(s['id'] != CHAT_SUBSCRIPTION['id'] for s in doc['subscriptions'])):
             return False
         if self._initial_revision != doc['revision']:
@@ -112,7 +214,9 @@ class Conversations:
 
     def processor(self, doc=None):
         """旧配置沿用原队列，只有本人明确改变配置后才切换。"""
-        key = (doc or self.config.read()).get('automationProvider', self.primary_key)
+        doc = doc or self.config.read()
+        key = (profile(doc, self.role_id)['automationProvider'] if 'team' in doc
+               else doc.get('automationProvider', self.primary_key))
         if key not in self.providers or self.providers[key].text_only:
             raise ConfigurationConflict('原任务助手不可用，请核对秘书配置')
         return self.sessions[key]
@@ -124,14 +228,58 @@ class Conversations:
                     return session
         raise ConfigurationConflict('原会话已变化，请刷新后核对')
 
-    def backlog(self):
+    def backlog(self, *, active_only=False):
         counts = {}
+        where = "WHERE status IN ('pending','running','uncertain')" if active_only else ''
         for key, session in self.sessions.items():
             if not self.providers[key].text_only:
                 with session.db() as db:
-                    for state, count in db.execute('SELECT status,count(*) FROM jobs GROUP BY status'):
+                    for state, count in db.execute(f'SELECT status,count(*) FROM jobs {where} GROUP BY status'):
                         counts[state] = counts.get(state, 0) + count
         return counts
+
+    def has_unfinished_work(self):
+        """首条消息只能直接开启没有积压的整个工作台，不能顺带唤醒其他秘书。"""
+        for hub in self.root.roles.values():
+            for key, session in hub.sessions.items():
+                if hub.providers[key].text_only:
+                    continue
+                with session.db() as db:
+                    if db.execute("SELECT 1 FROM jobs WHERE status IN ('pending','running','uncertain') LIMIT 1").fetchone():
+                        return True
+        if self.root.services:
+            manager = self.root.services[0]
+            from .task_lifecycle import TASKS
+            with manager.db() as db:
+                if db.execute(TASKS + ' WHERE c.receipt IS NULL LIMIT 1').fetchone():
+                    return True
+        with self.config.journal.db() as db:
+            return bool(db.execute("SELECT 1 FROM inbox WHERE state IN ('pending','paused') LIMIT 1").fetchone())
+
+    @property
+    def selection(self):
+        # 工作台保存下次打开的偏好。已打开的标签页保留自己的选择与版本。
+        tab = browser_tab.get()
+        if not tab:
+            return self._selection
+        with self._tab_lock:
+            # 单秘书仍跟随工作台选择，同时记住各页最后看到的助手。首次新增秘书
+            # 会立即离开原会话，切回时不能从其他页面后来写入的偏好初始化。
+            if len(self.root.roles) < 2:
+                self._tabs[tab] = self._selection
+            value = self._tabs.setdefault(tab, self._selection)
+            self._tabs.move_to_end(tab)
+            if len(self._tabs) > 256:
+                self._tabs.popitem(last=False)
+            return value
+
+    @selection.setter
+    def selection(self, value):
+        tab = browser_tab.get()
+        with self._tab_lock:
+            self._selection = value
+            if tab:
+                self._tabs[tab] = value
 
     @property
     def key(self):
@@ -158,27 +306,40 @@ class Conversations:
             raise ConfigurationConflict('原助手不可用，请在秘书配置中重新选择')
         return self.sessions[self.key]
 
-    def for_job(self, ident):
+    def for_target(self, target, *, any_role=False):
+        hub = self.for_role(target_role(target))
+        if hub is not self and not any_role:
+            raise ConfigurationConflict('请回到负责秘书的原会话操作')
+        return hub.primary if target == 'secretary' else hub.session(target_provider(target))
+
+    def for_job(self, ident, *, any_role=False):
         with self.config.journal.db() as db:
             row = db.execute('SELECT target FROM inbox WHERE id=?', (ident,)).fetchone()
-        if row and row[0] and row[0].startswith('chat/'):
-            session = self.sessions.get(row[0][5:])
-            if session is None:
-                raise ValueError('原助手不可用，不能更换处理目标')
-            return session
+        if row and row[0]:
+            return self.for_target(row[0], any_role=any_role)
+        if 'team' in self.config.read():
+            raise ValueError('未找到原会话，不能切换负责人')
         return self.primary
 
     def start(self):
         for session in self.sessions.values():
-            if session is not self.primary:
+            if session is not self.root.primary:
                 session.start()
+        if self is self.root:
+            for child in self.roles.values():
+                if child is not self:
+                    child.start()
         self.started = True
 
     def close(self):
+        if self is self.root:
+            for child in self.roles.values():
+                if child is not self:
+                    child.close()
         self.models.close()
         self.started = False
         for session in self.sessions.values():
-            if session is not self.primary:
+            if session is not self.root.primary:
                 session.close()
 
     def _profiles(self, states):

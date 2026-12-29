@@ -42,12 +42,17 @@ function matchDescription(path,v){
 }
 function renderSubscriptions(){
   $('#subscription-count').textContent=config.subscriptions.length;
-  const list=config.subscriptions.filter(s=>(!subFilter.source||subFilter.source===s.match.sourceId)&&(!subFilter.type||s.match.type===subFilter.type));
+  const list=config.subscriptions.filter(s=>(!subFilter.source||subFilter.source===s.match.sourceId)&&(!subFilter.type||s.match.type===subFilter.type)&&
+    (!subFilter.roleId||s.match.type!=='owner.message'&&team.owner(s.id)===subFilter.roleId));
   $('#subscription-total').textContent=list.length;
   $('#sub-filter').innerHTML=`<select aria-label="筛选来源" id="ss">${option('','全部来源')}${config.sources.map(s=>option(s.id,s.name,subFilter.source)).join('')}</select>
   <select aria-label="筛选事件" id="st">${option('','全部类型')}${eventTypes.filter(t=>config.sources.some(s=>supportsEvent(s,t))||config.subscriptions.some(s=>s.match.type===t.type)).map(t=>option(t.type,t.name,subFilter.type)).join('')}</select>${subBack?cmd('← 返回','backSub'):''}${draft?cmd('继续编辑草稿','draft','subscriptions'):''}`;
   $('#ss').onchange=e=>{subFilter.source=e.target.value;renderSubscriptions()};
   $('#st').onchange=e=>{subFilter.type=e.target.value;renderSubscriptions()};
+  if(team.multiple()){
+    $('#sub-filter').insertAdjacentHTML('beforeend',`<select id="sub-role" aria-label="按负责秘书筛选">${team.options(subFilter.roleId||'',true)}</select>`);
+    $('#sub-role').onchange=e=>{subFilter.roleId=e.target.value;renderSubscriptions()};
+  }
   $('#subscription-list').innerHTML=list.map(s=>{
     const m=s.match,groups=asGroups(m);
     if(m.type==='owner.message')return `<article class="sheet"><header><div>
@@ -55,10 +60,12 @@ function renderSubscriptions(){
       <div class="line">${cmd('去对话','goChat')}${cmd('最近事件','sourceLog',m.sourceId)}</div></header>
       <p>只在你从秘书会话发送消息时触发。可以问答、澄清需求和试配方案。配置改动由本人在会话中确认后生效。</p></article>`;
     const source=sourceBy(m.sourceId);
+    const role=team.owner(s.id);
+    const assign=team.multiple()?cmd('负责秘书 · '+team.name(role)+(team.current(role)?.paused?' · 暂停接单':'')+' ›','teamAssign',s.id,'team-keeper'):'';
     const schedule=source?.kind==='timer'?`<small>${esc(schedules.summary(source.config))}</small>`:'';
     const enabled=schedule&&s.enabled?`<span data-timer-id="${esc(source.id)}" class="badge ok">${schedules.subscriptionState(source)}</span>`:pill(s.enabled?'已启用':'已停用',s.enabled?'ok':'');
     return `<article class="sheet"><header><div><h2>${esc(s.name||s.id)}　${enabled}</h2><small>${esc(source?.name)}　→　${esc(eventType(m.type)?.name)}</small>${schedule}</div>
-    <div class="line"><button type="button" class="delivery-toggle" data-op="checkSub" data-key="${esc(s.id)}" aria-expanded="false">为什么没收到？</button>${cmd('编辑','editSub',s.id)}${cmd('试配','testSub',s.id)}${cmd('复制','copySub',s.id)}</div></header>
+    <div class="line">${assign}<button type="button" class="delivery-toggle" data-op="checkSub" data-key="${esc(s.id)}" aria-expanded="false">为什么没收到？</button>${cmd('编辑','editSub',s.id)}${cmd('试配','testSub',s.id)}${cmd('复制','copySub',s.id)}</div></header>
     <section class="delivery-check" aria-label="核对收件和交付" hidden></section>
     <div class="columns"><div><small>匹配条件</small>${groups.length?groups.map(g=>esc(g.rows.map(r=>
       (eventType(m.type).fields.find(f=>f.path===r.path)?.name||r.path)+' '+matchDescription(r.path,r.value).text
@@ -72,7 +79,7 @@ function renderSubscriptions(){
     ${s.grants?.length?'<br>'+pill([...new Set(s.grants.map(g=>g.tool))].join('、')+' 原群预授权')+' · '+(s.replyMode==='single'?'合并为一条':'逐条发送'):''}</div></div>
     <footer><small>${esc(s.id)} ${cmd('复制标识','copy',s.id,'quiet')} ${cmd('配置历史','history','','quiet')}</small><div class="line">${cmd(s.enabled?'停用':'启用','toggleSub',s.id)}
     <button class="danger" data-delete-subscription="${esc(s.id)}">删除</button></div></footer></article>`;
-  }).join('')||empty('当前范围内暂无订阅');
+  }).join('')||empty('当前范围内暂无订阅')+(subFilter.roleId?cmd('从全部订阅中分配','teamRules'):'');
 }
 actions.history=()=>$('#history-link').click();
 function filterBy(v,filter){subBack={v,filter:subFilter};subFilter=filter;renderSubscriptions();navigate('subscriptions')}
@@ -245,7 +252,7 @@ function stepTwo(d){
   <div class="line"><h3>业务规则</h3>${cmd('＋ 添加规则组','rule')}</div>
   ${d.rules.map((g,i)=>`<div class="box"><div class="line"><input required aria-label="规则标题" data-title="${i}" placeholder="规则标题" value="${esc(g.title)}">${cmd('上移','up',i)}${cmd('复制','clone',i)}${cmd('删除','delRule',i)}</div>
   <textarea required aria-label="规则正文" data-lines="${i}" rows="5" placeholder="每行一条，写明受托人、执行要求与回报方式">${esc(g.rules.join('\n'))}</textarea></div>`).join('')}
-  <details><summary>查看通用规则</summary>${pretty(currentEventRules(eventType(d.match.type)))}</details>`;
+  <details><summary>查看通用规则</summary>${pretty(currentEventRules(eventType(d.match.type),team.owner(draft.id)))}</details>`;
 }
 function caseLogs(binding){
   if(typeof binding?.includeLogs!=='boolean')return '';
@@ -323,10 +330,11 @@ function stepThree(d,source){
 }
 function stepFour(d,source){
   draft.sample??=JSON.stringify(subscriptionExample(d),null,2);
-  return scopeNotice(d,source)+caseLogs(editedBinding(d))+`<div class="line">${cmd('示例','sample','yes')}${cmd('其他来源反例','sample','no')}${cmd('最近同类事件','sample','last')}${cmd('运行试配','simulate','','primary')}</div>
+  const role=team.multiple()?`<p>负责秘书 · ${esc(team.name(team.owner(draft.id)))}　保存后可在订阅列表调整分工。</p>`:'';
+  return role+scopeNotice(d,source)+caseLogs(editedBinding(d))+`<div class="line">${cmd('示例','sample','yes')}${cmd('其他来源反例','sample','no')}${cmd('最近同类事件','sample','last')}${cmd('运行试配','simulate','','primary')}</div>
   <textarea id="sample" aria-label="试配样本" rows="8">${esc(draft.sample)}</textarea>
   <small>仅本地匹配，不调用模型、创建任务或发送消息。反例只检验来源隔离。要核对筛选条件，请在示例中改一个字段再试配。</small>
-  <div id="test-result"></div><details><summary>查看本次生效规则</summary>${pretty([...currentEventRules(eventType(d.match.type)),...d.rules])}</details>`;
+  <div id="test-result"></div><details><summary>查看本次生效规则</summary>${pretty([...currentEventRules(eventType(d.match.type),team.owner(draft.id)),...d.rules])}</details>`;
 }
 function openWizard(){
   if(!draft)return;

@@ -216,6 +216,7 @@ class Exchange:
             raise ConnectionIssue('protocol')
         if prompt is None:
             return
+        self.prepare_prompt(directory)
         before_send()
         final = self.rpc(3, 'session/prompt', dict(sessionId=self.session,
                          prompt=[dict(type='text', text=prompt)]))
@@ -229,6 +230,9 @@ class Exchange:
         if final.get('stopReason') != 'end_turn' or not answer:
             raise ConnectionIssue('incomplete')
         return answer
+
+    def prepare_prompt(self, directory):
+        """纯文字会话不依赖工具。"""
 
 
 PREFIX = 'mcp__secretary_events__'
@@ -244,6 +248,20 @@ class ToolExchange(Exchange):
         self.disconnected = tools.disconnected
         self.calls = {}
         self.decided = set()
+
+    def prepare_prompt(self, directory):
+        # ACP 会话就绪时，MCP 可能还在启动。等待本轮实际的工具枚举响应，
+        # 失败或取消时不提交正文，不计为可能已送达，也不自动补发。
+        ready = Path(directory).parent / 'bridge.ready'
+        deadline = time.monotonic() + 15
+        while True:
+            if self.cancel.is_set():
+                raise Cancelled()
+            if self.disconnected.is_set() or time.monotonic() >= deadline:
+                raise ConnectionIssue('tools')
+            if ready.is_file():
+                return
+            self.cancel.wait(.04)
 
     def update(self, msg):
         if msg.get('method') != 'session/update':

@@ -152,7 +152,10 @@ def connect(session, timeout=60):
 
 
 def prepare(session, settings):
-    session.thread_id = session.meta('threadId','test-thread' if session.identity_task_id=='secretary' else 'test-child')
+    thread = 'test-thread' if session.identity_task_id == 'secretary' else 'test-child'
+    if getattr(session, 'role_id', 'default') != 'default':
+        thread += '-' + session.role_id
+    session.thread_id = session.meta('threadId', thread)
     session.active_settings = settings
     session.process = Mock()
     session.process.poll.return_value = None
@@ -558,12 +561,12 @@ if __name__ == '__main__':
         doc['secretary']['enabled']=True
         cfg.save(doc)
     if os.environ.get('SECRETARY_UI_ATTENTION')=='1':
-        from types import SimpleNamespace
+        from configuration import ConfigStore
         from inbox import threads
-        from inbox.service import Mailbox
         path = Path(sys.argv[sys.argv.index('--config')+1])
         delivered = path.parent/'allow-delivery'
-        box = Mailbox(SimpleNamespace(path=path))
+        # 和实际工作台一样先创建配置与事件库，再准备合成信件。
+        box = ConfigStore(path).mailbox
         for key, title, body, label in [
             ('build', '流水线 #42 · 等待重试', '打包失败，同一条流水线重试后会在这里更新。', ''),
             ('review', '合并请求 !83 · 等待复审', '还有两处问题，等待提交人再次请求评审。', ''),

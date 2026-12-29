@@ -1,5 +1,6 @@
 """工作空间的只读投影、试配以及用户显式操作。"""
 from contextlib import closing
+from copy import deepcopy
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
@@ -9,11 +10,17 @@ import regex
 import sqlite3
 
 from events import adapters
-from events.impl.chat import CHAT_SOURCE, OWNER_MESSAGE, has_active_automations
+from events.impl.chat import CHAT_SOURCE, CHAT_SUBSCRIPTION, OWNER_MESSAGE, has_active_automations
 from events.routing import conflict
 from integrations.external import invoke
+from integrations.dingtalk_notices import PUBLIC as GROUP_NOTICE, SELF_PUBLIC as SELF_NOTICE
 from inbox import api as inbox_api
 from .attention import overview
+from . import team
+from desktop.lease import plain
+from events.assignment import UNASSIGNED
+from integrations import shared_records
+from sessions.roles import assigned, profile, role_of
 from .delivery import delivery_check, task_origin
 from sessions.dispatch import dispatch, mask
 from integrations.dingtalk_images import verified_download
@@ -24,14 +31,19 @@ from sessions.text_session import require_lookup
 
 
 def records(directory, data):
-    root = (directory / 'records').resolve()
+    root = directory / 'records'
+    if root.exists() or root.is_symlink():
+        plain(root)
+    root = root.resolve()
     if root.parent != directory.resolve():
         raise ValueError('记录目录不可用')
     if data.get('path'):
-        path = (root / data['path']).resolve()
-        if not path.is_relative_to(root) or path.suffix.lower() != '.md' or not path.is_file():
-            raise ValueError('仅可读取记录目录内的 Markdown 文件')
-        return {'text':path.read_text('utf-8-sig',errors='replace')}
+        return {'text':shared_records.read(directory, data['path'])[0]}
+    index = directory / 'records-index.sqlite3'
+    for suffix in ('','-wal','-shm','-journal'):
+        candidate = index.with_name(index.name + suffix)
+        if candidate.exists() or candidate.is_symlink():
+            plain(candidate)
     with closing(sqlite3.connect(directory / 'records-index.sqlite3',timeout=8)) as db, db:
         # 一些 Python 发行包的 SQLite 缺少 FTS5/trigram，仍允许按子串搜索。
         try:
@@ -49,13 +61,21 @@ def records(directory, data):
         for path in root.rglob('*.md'):
             if not path.is_file() or not path.resolve().is_relative_to(root):
                 continue
-            name, stat = path.relative_to(root).as_posix(), path.stat()
-            if previous.pop(name,None) == str(stat.st_mtime_ns):
+            name = path.relative_to(root).as_posix()
+            try:
+                _, stat = shared_records.locate(directory, name)
+                stamp = f'{stat.st_mtime_ns}-{stat.st_size}-{stat.st_ino}'
+                if previous.get(name) == stamp:
+                    previous.pop(name)
+                    continue
+                content = shared_records.read(directory, name)[0]
+            except (OSError, ValueError):
                 continue
-            body = path.read_text('utf-8-sig',errors='replace')
+            previous.pop(name, None)
+            body = content
             day = re.search(r'\d{4}-\d\d-\d\d',name)
             db.execute('DELETE FROM docs WHERE path=?',(name,))
-            db.execute('INSERT INTO docs VALUES(?,?,?,?)',(name,str(stat.st_mtime_ns),
+            db.execute('INSERT INTO docs VALUES(?,?,?,?)',(name,stamp,
                 day[0] if day else datetime.fromtimestamp(stat.st_mtime).date().isoformat(),body))
         db.executemany('DELETE FROM docs WHERE path=?',[(k,) for k in previous])
         where, params = ['day BETWEEN ? AND ?'],[data.get('from') or '', data.get('to') or '9999']
@@ -76,12 +96,15 @@ def task_rounds(agents, task):
     cached = agents.closed_rounds.get(ident)
     if task['confirmed'] and cached and cached[0]==task['cycle']:
         return cached[1]
-    path = agents.directory / ident / 'secretary.sqlite3'
+    path = agents.queue_path(ident)
     if not path.is_file():
         return []
     rounds = []
     with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
-        version = 'queue_version' if any(r[1]=='queue_version' for r in db.execute('PRAGMA table_info(jobs)')) else '0'
+        columns = {r[1] for r in db.execute('PRAGMA table_info(jobs)')}
+        if not columns and not task['confirmed'] and task['cycle'] == 1 and agents.task(ident)['creating_queue'] == 1:
+            return []  # 刚分配事项 ID，首次建表尚未提交。
+        version = 'queue_version' if 'queue_version' in columns else '0'
         for job_id,raw,status,stamp,turn,index in db.execute(
                 'SELECT id,event,status,created_at,turn_id,' + version + ' FROM jobs ORDER BY rowid'):
             event = json.loads(raw)
@@ -96,8 +119,11 @@ def task_rounds(agents, task):
 def activity(config, secretary, agents, closed_limit=100):
     journal = config.journal
     with journal.db() as db:
-        rows = [dict(r) for r in db.execute("""SELECT id,source,type,revision,state,received,error,origin,relation,matches
-          FROM inbox WHERE state!='expired' ORDER BY rowid DESC LIMIT 500""")]
+        rows = [dict(r, roleConflict=r['target']==UNASSIGNED and r['state']=='held') for r in db.execute("""
+          SELECT i.id,source,type,revision,state,received,error,origin,relation,matches,target,r.role AS roleId
+          FROM inbox i LEFT JOIN event_roles r USING(id)
+          WHERE state!='expired' AND (COALESCE(r.role,'default')=? OR target=?)
+          ORDER BY i.rowid DESC LIMIT 500""", (role_of(secretary), UNASSIGNED))]
         reports = {}
         for row in db.execute('SELECT r.id,r.task,r.job,i.state FROM reports r JOIN inbox i ON i.id=r.id ORDER BY i.rowid DESC LIMIT 500'):
             reports.setdefault(row['task'], []).append(dict(row))
@@ -127,7 +153,8 @@ def activity(config, secretary, agents, closed_limit=100):
     with agents.db() as db:
         rows_by_id = db.execute("""SELECT t.id,t.cycle,t.project,t.title,t.caller_job_id,json_extract(t.settings,'$._provider') AS provider,c.receipt IS NOT NULL AS confirmed
              FROM tasks t LEFT JOIN task_completions c ON c.task_id=t.id AND c.cycle=t.cycle
-             ORDER BY t.rowid DESC""").fetchall()
+             WHERE coalesce(json_extract(t.settings,'$._role'),'default')=?
+             ORDER BY t.rowid DESC""", (role_of(secretary),)).fetchall()
     tasks, closed, more = [], 0, False
     referenced = {v['task'] for v in jobs.values() if v['task']}
     for row in rows_by_id:
@@ -152,11 +179,73 @@ def activity(config, secretary, agents, closed_limit=100):
     return dict(events=rows,jobs=jobs,tasks=tasks,moreClosed=more)
 
 
+def _restore_preview(previous, current):
+    """历史版本只恢复业务配置。预览使用保存后的版本号和仍然存在的分工。"""
+    doc = deepcopy(previous)
+    doc['revision'] = current['revision'] + 1
+    for key in ('team', 'secretary', 'automationProvider', 'agentTools', 'extensions'):
+        if key in current:
+            doc[key] = deepcopy(current[key])
+        else:
+            doc.pop(key, None)
+    if not any(s['kind'] == CHAT_SOURCE['kind'] for s in doc['sources']):
+        doc['sources'].append(deepcopy(CHAT_SOURCE))
+        doc['subscriptions'].append(deepcopy(CHAT_SUBSCRIPTION))
+
+    sources = {s['id']: s for s in doc['sources']}
+    active_sources = {s['id']: s for s in current['sources']}
+    active_rules = {s['id']: s for s in current['subscriptions']}
+    paused = []
+    for i, sub in enumerate(doc['subscriptions']):
+        if sub['match']['type'] == OWNER_MESSAGE:
+            doc['subscriptions'][i] = deepcopy(CHAT_SUBSCRIPTION)
+            continue
+        sid = sub['id']
+        if 'team' in current and sub['enabled']:
+            rule = active_rules.get(sid)
+            source = sources[sub['match']['sourceId']]
+            old_role, new_role = assigned(previous, sid), assigned(current, sid)
+            reason = None
+            if not rule:
+                reason = '当前没有这条订阅'
+            elif old_role != new_role:
+                reason = '负责秘书已变化'
+            elif not rule['enabled']:
+                reason = '当前已停用'
+            elif (source != active_sources.get(source['id'])
+                  or source['kind'] == 'dingtalk' and previous['dingtalk'] != current['dingtalk']
+                  or any(sub.get(k) != rule.get(k) for k in ('match', 'caseBinding', 'rules', 'tools', 'delivery'))):
+                reason = '来源、匹配条件或处理方式已变化'
+            if reason:
+                sub['enabled'] = False
+                paused.append(dict(id=sid, name=sub.get('name') or sid, reason=reason,
+                                   previous=profile(previous, old_role)['name'], current=profile(current, new_role)['name']))
+        # 历史自动授权不随配置复活。保留现用的助手、工具定义与连接设置。
+        sub.setdefault('rules', [])
+        sub.pop('autoTools', None)
+        sub.pop('grants', None)
+        if 'groupTarget' in sub or 'selfTarget' in sub:
+            sub.pop('groupTarget', None)
+            sub.pop('selfTarget', None)
+            sub['delivery'] = 'internal'
+            sub['tools'] = [t for t in sub['tools'] if t not in (GROUP_NOTICE, SELF_NOTICE)]
+    if 'team' in doc:
+        live = {s['id'] for s in doc['subscriptions']}
+        assignments = doc['team']['assignments']
+        doc['team']['assignments'] = {sid: rid for sid, rid in assignments.items() if sid in live}
+    return dict(document=doc, paused=paused)
+
+
 def detail(journal, ident, secretary, agents=None):
     with journal.db() as db:
         item = db.execute("""SELECT trace,id,source,type,revision,state,received,error,origin,target
                              FROM inbox WHERE id=?""",(ident,)).fetchone()
         event = dict(item) if item else {}
+        if event and event.get('target') != UNASSIGNED:
+            event['roleId'] = journal.role_for(ident)
+        if event.get('target') == UNASSIGNED and event['state'] == 'held':
+            payload = db.execute('SELECT payload FROM inbox WHERE id=?', (ident,)).fetchone()[0]
+            event.update(roleConflict=True, data=json.loads(payload)['data'] if payload else {})
         receipts, version = journal.delivery_view(db, ident)
         for info in receipts:
             if info.get('error'):
@@ -168,11 +257,19 @@ def detail(journal, ident, secretary, agents=None):
     if event:
         target = event.pop('target') or 'secretary'
         chats = getattr(secretary, 'conversations', None)
-        session = chats.sessions.get(target[5:]) if chats and target.startswith('chat/') else secretary
+        session = None if target == UNASSIGNED else secretary
+        if chats and (target == 'secretary' or target.startswith('chat/')):
+            session = chats.for_target(target)
         if event['type'] == 'agent.report' and target != 'secretary' and not target.startswith('chat/'):
             # 下级回报的来源是上级事项内的局部轮次，先定位到事件日志中的原消息。
             event['origin'] = task_origin(agents, target, event['origin'])
             session = None
+        if event['origin']:
+            # 不同来源可关联到另一位秘书已收到的事件。这里只提供导航，原链路仍须在原秘书处读取。
+            try:
+                event['originRoleId'] = journal.role_for(event['origin'])
+            except ValueError:
+                pass  # 关联事件可能尚未分配，或历史记录已不存在。
         status = None
         if session:
             with session.db() as db:
@@ -361,8 +458,7 @@ def _admit(data, config, primary, session, event, condition, checked):
         if not settings['enabled']:
             if not data['enable']:
                 raise ValueError('秘书已停用，请先确认启用')
-            backlog = chats.backlog() if chats else {}
-            if waiting or has_active_automations(doc) or any(backlog.get(k) for k in ('pending', 'running', 'uncertain')):
+            if waiting or has_active_automations(doc) or chats and chats.has_unfinished_work():
                 raise ValueError('还有已启用的订阅或积压任务，请先在秘书配置中核对并启用秘书')
         if not native:
             state = session.first_use.handle({'action': 'status'})
@@ -406,6 +502,34 @@ def _admit(data, config, primary, session, event, condition, checked):
 def workspace(data, config, secretary, agents, messenger):
     method = data['op']
     chats = getattr(secretary, 'conversations', None)
+    if method == 'team':
+        if not chats:
+            raise ValueError('请先启动完整工作台')
+        if data.get('action') in ('save', 'assign') and 'team' not in config.published_snapshot():
+            from sessions.task_lifecycle import check_team_transition
+            if data.get('action') != 'save' or data.get('roleId') != '' or agents is None:
+                raise ValueError('请先从工作台添加第二位秘书')
+            # 和受托操作保持相同的锁顺序，阻止项目核对与发布分工之间再派出旧权限任务。
+            with agents.lock, chats.lock:
+                check_team_transition(agents)
+                for session in (chats.root.primary, *agents.sessions.values()):
+                    if getattr(session, 'provider', None) not in (None, chats.root.primary_key):
+                        continue
+                    with session.db() as db:
+                        if db.execute("SELECT 1 FROM jobs WHERE status IN ('pending','running','uncertain') LIMIT 1").fetchone():
+                            raise ConfigurationConflict('请先在原助手处理待执行、运行中和待核对的任务，再开启秘书分工')
+                return team.handle(chats, data)
+        return team.handle(chats, data)
+    if chats and len(chats.root.roles) > 1:
+        task = data.get('taskId') if method in ('taskDetail','confirmTask','reopenTask') else (
+            data.get('task') if method in ('stop', 'resume') else None)
+        if task and agents.role_for_task(agents.task(task)) != chats.role_id:
+            raise ConfigurationConflict('请回到原秘书处理这项任务')
+        if method in ('trace','acknowledgeDelivery','resolve','continueReport','retryDelivery'):
+            with config.journal.db() as db:
+                row = db.execute('SELECT target FROM inbox WHERE id=?', (data.get('id'),)).fetchone()
+            if row and row[0] != UNASSIGNED and config.journal.role_for(data['id']) != chats.role_id:
+                raise ConfigurationConflict('请回到原秘书处理这条事件')
     if method == 'connections' and chats:
         return chats.configure(data)
     if method=='taskDetail':
@@ -425,7 +549,7 @@ def workspace(data, config, secretary, agents, messenger):
     journal = config.journal
     if method == 'inbox':
         if data.get('action') in ('list', 'counts'):
-            return overview(config, secretary, agents, data['action']=='counts')
+            return overview(config, secretary, agents, data['action']=='counts', data.get('roleId') or None)
         if data.get('action') in ('respond', 'redeliver'):
             # 取配置、落盘回执和入队之间，不能插入一次改变原处理规则的确认。
             with journal.lock:
@@ -455,7 +579,7 @@ def workspace(data, config, secretary, agents, messenger):
         with journal.lock, secretary.lock, journal.db() as db:
             row = db.execute('SELECT state FROM inbox WHERE id=? AND source=? AND type=?',
                              (event.id, event.sourceId, event.type)).fetchone()
-            target = chats.for_job(event.id) if chats else secretary
+            target = chats.for_job(event.id) if chats and row else secretary
             with target.db() as jobs:
                 job = jobs.execute('SELECT status FROM jobs WHERE id=?',(event.id,)).fetchone()
             doc = config.read()
@@ -471,12 +595,29 @@ def workspace(data, config, secretary, agents, messenger):
         with journal.lock:
             doc = config.read()
             source = next((s for s in doc['sources'] if s['kind'] == 'manual' and s['id'] == data.get('sourceId')), None)
+            stale = ('team' in doc or 'revision' in data) and (
+                type(data.get('revision')) is not int or data['revision'] != doc['revision'])
+            changed = '来源、订阅或秘书分工已变化，请核对后再提交。'
+            if stale and not source:
+                raise ConfigurationConflict(changed)
             if not source or not isinstance(key, str) or not re.fullmatch('[a-zA-Z0-9_-]{8,80}', key):
                 raise ValueError('请选择有效的手动来源并提供请求标识')
             now = datetime.now(timezone.utc)
             event = adapters.make_event(source, 'manual.request', key, now.isoformat(), now, dict(text=text.strip()))
+            if stale:
+                # 允许按原标识核对已收件的请求。重试时由 route 核验原文并保留原目标。
+                with journal.db() as db:
+                    if not db.execute('SELECT 1 FROM inbox WHERE id=?', (event.id,)).fetchone():
+                        raise ConfigurationConflict(changed)
             matches, state = journal.route(doc, event, secretary.enqueue)
-        return dict(id=event.id, state=state, matches=matches)
+            result = dict(id=event.id, state=state, matches=matches)
+            if 'team' in doc and state in ('queued', 'paused'):
+                result['roleId'] = journal.role_for(event.id)
+            if state == 'held':
+                with journal.db() as db:
+                    result['roleConflict'] = db.execute(
+                        'SELECT target FROM inbox WHERE id=?', (event.id,)).fetchone()[0] == UNASSIGNED
+        return result
     if method == 'catalog':
         return dict(sources={k:dict(label=a.label, settings=a.settings, alternateSettings=a.alternate_settings)
                              for k,a in adapters.sources.items()},
@@ -488,8 +629,16 @@ def workspace(data, config, secretary, agents, messenger):
         with journal.db() as db:
             return [dict(r) for r in db.execute('SELECT revision,at FROM versions ORDER BY revision DESC LIMIT 80')]
     if method == 'version':
-        return journal.revision(int(data['revision']))
+        version = journal.revision(int(data['revision']))
+        if 'baseRevision' not in data:
+            return version
+        current = config.published_snapshot()
+        if type(data['baseRevision']) is not int or data['baseRevision'] != current['revision']:
+            raise ConfigurationConflict('配置已更新，请刷新后重新对比')
+        return _restore_preview(version, current)
     if method == 'records':
+        if data.get('path'):
+            return shared_records.describe(config, data['path'])
         return records(config.path.parent,data)
     if method == 'discover':
         return invoke(data['provider'])
@@ -536,7 +685,8 @@ def workspace(data, config, secretary, agents, messenger):
         if report:
             agents.recover_report(data['id'])
         else:
-            journal.recover(secretary.enqueue,data['id'],data['action'])
+            if journal.recover(secretary.enqueue,data['id'],data['action']) == 'paused':
+                return dict(ok=True, result='paused')
         return {'ok':True}
     if method == 'retryDelivery':
         return messenger.reply_origin({'reportId':data['id']}, agents, retry=True)

@@ -222,7 +222,7 @@ const firstUse=(()=>{
         default:return show(label(p),'请检查本机 CLI 版本和连接。','alert',hint,'check','重新检测');
       }
     }
-    const billing=enable?'发出第一条消息后将启用秘书。可在「秘书配置」中停用。':'确认后发送给当前模型。';
+    const billing=enable?(team.multiple()?'发送后将启用整个工作台的对话和自动任务。':'发出第一条消息后将启用秘书。')+'可在「秘书配置」中停用。':'确认后发送给当前模型。';
     const loginHint='登录时会打开官方页面。';
     const retry='请检查网络或稍后重试。';
     switch(phase){

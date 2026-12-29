@@ -28,6 +28,7 @@ function panel(title,body){
   $('#panel').scrollTop=0;
 }
 function workspaceEnter(view){
+  team.paintSelected(view);
   if($('#workspace-settings').querySelector('button.active'))$('#workspace-settings').open=true;
   if(viewHandlers.has(view)||viewHandlers.has(location.hash.slice(1)))history.replaceState(null,'',location.pathname+location.search+(viewHandlers.has(view)?'#'+view:''));
   document.body.classList.remove('expanded');
@@ -176,7 +177,9 @@ function linkedRecords(task){
 actions.record=async path=>{
   const r=await ws('records',{path});
   const links=activity.tasks.filter(t=>linkedRecords(t).includes(path)).map(t=>cmd('关联事项 · '+t.title,'task',t.taskId));
-  panel(path,links.join('')+`<div class="prose">${markdown(r.text)}</div><details><summary>原文</summary><pre>${esc(r.text)}</pre></details>`)};
+  panel(path,links.join('')+`<div class="prose">${markdown(r.text)}</div><details><summary>原文</summary><pre>${esc(r.text)}</pre></details>`+team.scopeMarkup(r));
+  team.bindScope(r,path);
+};
 function markdown(text){
   const html=esc(text).replace(/^#{1,5} (.+)$/gm,'<h3>$1</h3>').replace(/\*\*([^*\n]+)\*\*/g,'<strong>$1</strong>').replace(/`([^`\n]+)`/g,'<code>$1</code>');
   return html.replace(/\[([^\]\n]+)\]\(([^)\n]+)\)/g,(raw,label,url)=>{
@@ -191,27 +194,36 @@ function flatten(x,p='',out={}){
   else out[p]=JSON.stringify(x);
   return out;
 }
-actions.version=async id=>{
-  const prior=await ws('version',{revision:id}),a=flatten(config),b=flatten(prior);
+actions.version=async(id,button)=>{
+  const baseRevision=config.revision;
+  const {document:next,paused}=await ws('version',{revision:id,baseRevision});
+  if(button&&(!button.isConnected||!$('#panel').open))return;
+  if(baseRevision!==config.revision)throw Error('配置已更新，请重新对比。');
+  const a=flatten(config),b=flatten(next);
   const keys=[...new Set([...Object.keys(a),...Object.keys(b)])].filter(k=>a[k]!==b[k]);
-  panel('当前 v'+config.revision+' → v'+id,keys.map(k=>`<div class="diff"><small>${esc(k)}</small><del>${esc(a[k]??'—')}</del><ins>${esc(b[k]??'—')}</ins></div>`).join('')+
+  const note='保留当前秘书、助手、工具和扩展设置。同一订阅沿用当前分工。自动发送站内信、本人通知、群通知和原群回复需重新授权。';
+  const live=new Set(next.subscriptions.map(s=>s.id));
+  const removed=config.subscriptions.filter(s=>!live.has(s.id));
+  const removal=removed.length?`此版本不含 ${removed.length} 条现有订阅，将移除这些订阅及分工。`:'';
+  const warning=paused.length?`将停用 ${paused.length} 条订阅，请先核对负责秘书、处理范围和授权，再逐条启用。`:'';
+  const affected=paused.map(s=>`<li><strong>${esc(s.name)}</strong> · ${esc(s.reason)}<br>历史由${esc(s.previous)}负责，恢复后归${esc(s.current)}，保持停用。</li>`).join('');
+  panel(`恢复 v${id} 的业务配置 · 当前 v${baseRevision} → 拟保存 v${next.revision}`,`<p>${note}</p>`+
+    (removal?`<div class="notice warn">${removal}<ul>${removed.map(s=>`<li>${esc(s.name||s.id)}</li>`).join('')}</ul></div>`:'')+
+    (warning?`<div class="notice warn" id="restore-paused">${warning}<ul>${affected}</ul></div>`:'')+
+    keys.map(k=>`<div class="diff"><small>${esc(k)}</small><del>${esc(a[k]??'—')}</del><ins>${esc(b[k]??'—')}</ins></div>`).join('')+
     cmd('恢复为新版本','restore',id,'primary'));
+  // 保存用当前版本和完整分工做并发校验。后端会移除已删除订阅的分工，并递增版本号。
+  const body={...next,revision:baseRevision};
+  if(config.team)body.team=structuredClone(config.team);
+  $('#panel-body [data-op=restore]').plan={body,confirmation:[removal,warning,note,'确认按预览保存新版本？不会重放历史事件。'].filter(Boolean).join('\n')};
 };
-actions.restore=async id=>{
+actions.restore=async(id,button)=>{
   if(dirty.size)throw Error('请先处理页面草稿');
-  const prev=await ws('version',{revision:id});
-  if(!confirm('恢复配置并新建版本？不重放历史。站内信自动发送、本人通知、群通知、原群回复、本地扩展和外部 MCP 需重新授权。'))return;
-  const builtIn=config.subscriptions.find(s=>s.match.type==='owner.message');
-  if(!prev.sources.some(s=>s.kind==='owner-chat')){
-    prev.sources.push(config.sources.find(s=>s.kind==='owner-chat'));
-    prev.subscriptions.push(structuredClone(builtIn));
-  }else prev.subscriptions=prev.subscriptions.map(s=>s.match.type==='owner.message'?structuredClone(builtIn):s);
-  prev.revision=config.revision;prev.subscriptions.forEach(s=>{delete s.autoTools;delete s.grants;s.rules??=[];if(s.groupTarget||s.selfTarget)revokeNotice(s)});
-  delete prev.extensions;
-  // 历史业务配置不改变本人当前选择的处理助手。
-  if(config.automationProvider)prev.automationProvider=config.automationProvider;
-  else delete prev.automationProvider;
-  await save(prev);toolsSettingsLoaded=secretarySettingsLoaded=false;$('#panel').close();navigate('subscriptions');
+  const plan=button?.plan;
+  if(plan?.body.revision!==config.revision)throw Error('配置已更新，请重新对比。');
+  if(!confirm(plan.confirmation))return;
+  await save(plan.body);toolsSettingsLoaded=secretarySettingsLoaded=false;
+  if(button.isConnected&&$('#panel').open){$('#panel').close();navigate('subscriptions')}
 };
 $('#history-link').onclick=()=>action(async()=>{
   const rows=await ws('versions');
@@ -310,7 +322,9 @@ actions.provider=i=>{
 
 const manualExamples=new Map();
 actions.manual=sourceId=>{
-  const sources=config.sources.filter(s=>s.kind==='manual');
+  // 展示和提交必须来自同一份配置。侧栏轮询取得的新分工不能偷偷改掉接收方。
+  let doc={...config};
+  const sources=doc.sources.filter(s=>s.kind==='manual');
   if(!sources.length)throw Error('请先添加手动请求来源');
   panel('发起请求',`<form id="manual-form">
     <label>事件来源<select name="sourceId">${sources.map(s=>option(s.id,s.name,sourceId)).join('')}</select></label>
@@ -321,9 +335,15 @@ actions.manual=sourceId=>{
   </form>`);
   const form=$('#manual-form'),source=form.elements.sourceId,input=form.elements.text,send=form.querySelector('button');
   let previous='',key='',busy=false;
+  const active=()=>form.isConnected&&$('#panel').open;
+  const role=id=>doc.team?.roles.find(r=>r.id===id);
   function update(){
-    const subs=config.subscriptions.filter(s=>s.enabled&&s.match.sourceId===source.value&&s.match.type==='manual.request');
-    $('#manual-routing').textContent=subs.length?'启用的订阅 · '+subs.map(s=>(s.name||s.id)+'（'+policies[s.delivery||'ask']+'）').join('、'):'暂无启用的订阅';
+    const subs=doc.subscriptions.filter(s=>s.enabled&&s.match.sourceId===source.value&&s.match.type==='manual.request');
+    $('#manual-routing').textContent=subs.length?'启用的订阅 · '+subs.map(s=>{
+      const r=role(Object.hasOwn(doc.team?.assignments||{},s.id)?doc.team.assignments[s.id]:'default');
+      const target=r?r.name+' · '+providerLabel(r.automationProvider)+' · ':'';
+      return (s.name||s.id)+'（'+target+policies[s.delivery||'ask']+'）';
+    }).join('、'):'暂无启用的订阅';
     send.disabled=!subs.length;
     const examples=$('#manual-examples');
     examples.replaceChildren();
@@ -346,21 +366,39 @@ actions.manual=sourceId=>{
     const text=input.value.trim(),sourceId=source.value,identity=JSON.stringify([sourceId,text]);
     if(!text){$('#panel-error').textContent='请填写请求内容';return}
     if(identity!==previous){previous=identity;key=crypto.randomUUID()}
-    busy=true;$('#panel-error').textContent='';
-    for(const el of form.elements)el.disabled=true;
+    busy=true;form.inert=true;$('#panel-error').textContent='';
     try{
-      const result=await ws('manualRequest',{sourceId,text,requestKey:key});
-      if(!form.isConnected||!$('#panel').open){toast('请求已提交，请查看事件记录');return}
+      let result;
+      try{
+        result=await ws('manualRequest',{sourceId,text,requestKey:key,revision:doc.revision});
+      }catch(err){
+        if(err.status!==409||!active())throw err;
+        doc=await team.reloadConfiguration();
+        if(!active())return;
+        source.innerHTML=doc.sources.filter(s=>s.kind==='manual').map(s=>option(s.id,s.name,sourceId)).join('');
+        source.value=sourceId;
+        update();
+        $('#panel-error').textContent=source.value?'分工或配置已变化，本次未提交。请核对最新订阅和接收方后再提交。':'原来源已变化，本次未提交。请重新选择来源。';
+        return;
+      }
+      if(!active()){toast('请求已提交，请查看事件记录');return}
       if(result.state==='unmatched')throw Error('未命中启用的订阅，请检查匹配条件。');
+      if(result.roleConflict){
+        $('#panel').close();
+        if(dirty.size||doc.revision!==config.revision)return toast('请求已接收，请在站内信中核对分配。');
+        return await actions.teamResolve(result.id);
+      }
+      const recipient=role(result.roleId)?.name;
+      if(result.state==='paused'){$('#panel').close();toast((recipient||'负责秘书')+'已暂停接单，等待恢复后处理。');return}
       if(result.state==='held')throw Error('订阅的交付范围冲突，请在事件记录中处理。');
       if(result.state!=='queued')throw Error('请求状态已变化，请查看事件记录。');
-      $('#panel').close();navigate('secretary-chat');toast('请求已入队');await refreshSecretary();
+      $('#panel').close();toast(recipient?'请求已交给'+recipient+'，等待处理。':'请求已入队');
+      if(!result.roleId||result.roleId===roleSession.roleId){navigate('secretary-chat');await refreshSecretary()}
     }catch(err){
       if(form.isConnected&&$('#panel').open)$('#panel-error').textContent=err.message;
       else toast(err.message,true);
     }finally{
-      busy=false;
-      for(const el of form.elements)el.disabled=false;
+      busy=false;form.inert=false;
     }
   };
 };

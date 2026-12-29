@@ -1,6 +1,7 @@
 """同一事项的一封信。目标由工具核对，版本与本人回执在收件箱事务中绑定。"""
 import json
 
+from . import ownership
 from .storage import digest, encode, field, one, stamp, uid
 
 
@@ -8,12 +9,15 @@ def _current(db, ident):
     return one(db, 'SELECT * FROM thread_versions WHERE letter=? ORDER BY seq DESC LIMIT 1', ident)
 
 
-def _find(db, subscription, purpose, case):
-    row = db.execute('SELECT * FROM letters WHERE subscription=? AND purpose=? AND case_key=?',
+def _find(box, db, subscription, purpose, case, target):
+    row = db.execute('SELECT id,origin,kind FROM letters WHERE subscription=? AND purpose=? AND case_key=?',
                      (subscription, purpose, case)).fetchone()
-    if row and row['kind'] != 'thread':
+    if not row:
+        return None
+    ownership.check(box, db, row, target)
+    if row['kind'] != 'thread':
         raise PermissionError('原信不支持版本更新，请核对事项标识')
-    return row
+    return one(db, 'SELECT * FROM letters WHERE id=?', row['id'])
 
 
 def bind_reply(db, info, version, choice, response):
@@ -85,11 +89,14 @@ def _history(db, ident, current):
     return history
 
 
-def read(box, subscription, purpose, case_key, *, event=None):
+def read(box, subscription, purpose, case_key, *, event=None, origin=None):
     """只读指定订阅的单个事项。回执轮须传入事件以校验本轮归属。"""
+    if origin is None and event is not None:
+        origin = event.get('id') if isinstance(event, dict) else None
+    target = ownership.sender(box.config, origin) if origin else None
     with box.db() as db:
         db.execute('BEGIN')
-        info = _find(db, subscription, purpose, case_key)
+        info = _find(box, db, subscription, purpose, case_key, target)
         if not info:
             if event is not None:
                 raise PermissionError('找不到该回执的原信')
@@ -120,16 +127,18 @@ def write(box, subscription, origin, source, *, purpose, case_key, request_key, 
     if event is not None and (not confirm_label or not isinstance(event, dict) or event.get('id') != origin):
         raise PermissionError('请核对回执事件与原信')
     signature = digest(['thread', origin, purpose, case_key, title, body, state, resource_version, confirm_label])
+    target = ownership.sender(box.config, origin)
     with box.db(True) as db:
         old = db.execute("""SELECT s.signature,s.letter,v.version FROM sends s LEFT JOIN thread_versions v
                             ON v.letter=s.letter AND v.request=s.request
                             WHERE s.subscription=? AND s.request=?""", (subscription, request_key)).fetchone()
         if old:
+            ownership.check_request(box, db, old, target)
             if not old['version'] or old['signature'] != signature:
                 raise ValueError('同一请求不能更换事项或内容')
             return _receipt(old['letter'], old['version'], 'existing')
 
-        info = _find(db, subscription, purpose, case_key)
+        info = _find(box, db, subscription, purpose, case_key, target)
         now, version, result = stamp(), uid(), ''
         choices = encode([confirm_label] if confirm_label and state == 'attention' else [])
         if not info:
@@ -139,6 +148,7 @@ def write(box, subscription, origin, source, *, purpose, case_key, request_key, 
             db.execute('INSERT INTO letters VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (ident, origin, subscription, source, '[]', 'thread', title, body, purpose,
                         case_key, choices, '', now, now, 1, state))
+            ownership.record(db, ident, target)
         else:
             ident = info['id']
             current = _current(db, ident)

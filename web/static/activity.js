@@ -1,7 +1,7 @@
 'use strict';
 let tab='feed',activity={jobs:{},tasks:[],events:[]},filter={source:'',sender:'',project:'',state:''};
 let closedLimit=100;
-const stateNames={...secretaryStatusNames,open:'未确认完成',confirmed:'已确认完成',ok:'调用成功',declined:'已拒绝',historical:'旧版已入队',queued:'已入队',held:'交付冲突',linked:'已关联',unmatched:'未匹配',dismissed:'已忽略',stopped:'已停止',waiting:'待确认',sent:'已发送',delivered:'已送达',success:'成功',unknown:'待核对',rejected:'被拒绝',interrupting:'中断请求已提交'};
+const stateNames={...secretaryStatusNames,open:'未确认完成',confirmed:'已确认完成',ok:'调用成功',declined:'已拒绝',historical:'旧版已入队',queued:'已入队',held:'交付冲突',paused:'暂停接单',linked:'已关联',unmatched:'未匹配',dismissed:'已忽略',stopped:'已停止',waiting:'待确认',sent:'已发送',delivered:'已送达',success:'成功',unknown:'待核对',rejected:'被拒绝',interrupting:'中断请求已提交'};
 const stateTag=s=>pill(stateNames[s]||s,['failed','uncertain','unknown','rejected','held'].includes(s)?'error':['sent','delivered','completed'].includes(s)?'ok':'');
 function delivery(receipts=[]){
   if(!receipts.length)return '';
@@ -89,7 +89,7 @@ function applyFeed(){
   }else{
     html=activity.events.filter(e=>matches({...activity.jobs[e.id],source:e.source},e.state)).map(e=>`<article class="logline">
     <div><strong>${esc(eventType(e.type)?.name||e.type)}</strong> · ${esc(sourceBy(e.source)?.name||e.source)}<small>${friendly(e.received)}　${e.revision?'v'+e.revision:'历史记录'}　${esc(activity.jobs[e.id]?.sender||'')}</small></div>
-    ${stateTag(e.state)}${activity.jobs[e.id]?stateTag(activity.jobs[e.id].status):''}${delivery(activity.jobs[e.id]?.receipts)}${cmd('查看链路','trace',e.id)}</article>`).join('');
+    ${e.roleConflict?pill('待分配','warn'):stateTag(e.state)}${activity.jobs[e.id]?stateTag(activity.jobs[e.id].status):''}${delivery(activity.jobs[e.id]?.receipts)}${cmd('查看链路','trace',e.id)}</article>`).join('');
     html=`<p class="muted">最近 500 条接收记录 · 明细保留 90 天。未收件时请检查来源连接与接收范围。</p>`+(html||empty('暂无匹配的收件记录'));
   }
   if($('#other-feed').dataset.html!==html){$('#other-feed').dataset.html=html;$('#other-feed').innerHTML=html||empty('暂无相关事项')}
@@ -144,6 +144,7 @@ actions.task=async id=>{
   panel('事项详情',`<h2>${esc(t.title)}</h2><p>${esc(t.error||'')}</p><div class="line">${taskBadge(t)} ${pill(t.project||'独立工作目录')} ${pill(taskConnection(t))}
   ${t.threadId&&nativeProvider(t.provider)?`<a href="codex://threads/${encodeURIComponent(t.threadId)}">在 Codex 中打开 ↗</a>`:''}
   ${cmd('刷新状态','task',id,'quiet')}</div>
+  ${t.requests?.some(request=>request.revoked)?'<p class="notice warn">本事项有操作的授权已变更，请回到 '+esc(providerLabel(t.provider))+' 的待确认请求中拒绝该操作。</p>':''}
   ${t.result?`<details class="latest-task-result"><summary>查看最新一轮结果</summary><pre>${esc(t.result)}</pre></details>`:''}
   <div class="box task-control">${management}</div>
   ${references.length?'<h3>关联记录</h3>'+references.map(path=>cmd(path,'record',path)).join(''):''}`+rounds);
@@ -166,11 +167,12 @@ actions.trace=async id=>{
   panel('事件链路',`<p>${esc(sourceBy(row?.source||j?.source)?.name)}　${esc(j?.sender||'')}　${friendly(row?.received||j?.at)}</p>
     <small>${esc(id)}</small>
     ${(d.letters||[]).map(m=>cmd('站内信 · '+m.title,'mailLink',m.id,'quiet')).join('')}
-    <div class="line">${row?.revision?stateTag(row.state)+pill('收件 v'+row.revision):pill('历史记录 · 无匹配快照')}${j?.status?pill('秘书 · '+stateNames[j.status]):''}${taskBy(j?.task)?cmd('关联事项','task',j.task):''}
-    ${row?.origin?cmd('查看关联来源','trace',row.origin):''}${row?.revision?cmd('核对交付','checkEvent',id):''}</div>
-    ${row?.state==='held'?`<p class="notice warn">多条订阅的外发范围冲突。仅内部处理将禁用本次对外回复。</p>${cmd('仅内部处理','resolve',JSON.stringify([id,'internal']))}${cmd('忽略','resolve',JSON.stringify([id,'dismiss']))}`:''}
+    <div class="line">${row?.revision?(row.roleConflict?pill('待分配','warn'):stateTag(row.state))+pill('收件 v'+row.revision):pill('历史记录 · 无匹配快照')}${j?.status?pill('秘书 · '+stateNames[j.status]):''}${taskBy(j?.task)?cmd('关联事项','task',j.task):''}
+    ${row?.origin?`<span data-event-role="${esc(row.originRoleId)}">${cmd('查看关联来源','mailTrace',row.origin)}</span>`:''}${row?.revision?cmd('核对交付','checkEvent',id):''}</div>
+    ${row?.roleConflict?cmd('分配本次事项','teamResolve',id,'primary'):
+      row?.state==='held'?`<p class="notice warn">多条订阅的外发范围冲突。仅内部处理将禁用本次对外回复。</p>${cmd('仅内部处理','resolve',JSON.stringify([id,'internal']))}${cmd('忽略','resolve',JSON.stringify([id,'dismiss']))}`:''}
     ${row?.state==='failed'?esc(row.error)+(j?.receipts?.some(r=>r.status==='unknown')?'':cmd('重试入队','resolve',JSON.stringify([id,'retry']))):''}
-    ${msg?`<details><summary>原始内容</summary>${pretty({...msg.event.data,raw:undefined})}</details>`:''}
+    ${msg||row?.data?`<details ${row?.roleConflict?'open':''}><summary>原始内容</summary>${pretty({...msg?.event.data,...row?.data,raw:undefined})}</details>`:''}
     <h3>匹配与投递</h3>${row?.revision?traceMarkup(d.trace):'<small>旧版未保存匹配快照</small>'}
     <h3>实际读取的规则</h3>${d.lookups.map(l=>`<details><summary>v${l.revision} · ${esc(l.value.type)} · ${friendly(l.at+'Z')}</summary>${pretty(l.value)}</details>`).join('')||'<small>无查询记录</small>'}
     <h3>工具调用</h3>${d.calls.map(c=>`<p>${esc(c.name)}　${stateTag(c.state)}　${esc(c.detail)}</p>`).join('')||'<small>无调用记录</small>'}
@@ -182,7 +184,12 @@ actions.retryDelivery=async id=>{
   if(!confirm('已核对原会话没有收到这条消息？将按原目标、原文和原去重标识重试。'))return;
   await ws('retryDelivery',{id});await updateActivity();await actions.trace(id);
 };
-actions.resolve=async key=>{const [id,action]=JSON.parse(key);await ws('resolve',{id,action});$('#panel').close();await updateActivity()};
+actions.resolve=async key=>{
+  const [id,action]=JSON.parse(key),receipt=await ws('resolve',{id,action});
+  $('#panel').close();
+  if(receipt.result==='paused')toast('已改为仅内部处理，等待秘书恢复接单。');
+  await updateActivity();
+};
 actions.stop=async key=>{
   const [task,id,control]=JSON.parse(key),related=activity.tasks.filter(t=>t.rounds.some(r=>r.origin===id));
   const question=control?.queueVersion!=null?'取消这条排队中的消息？':'停止指定轮次？已完成的外部操作无法撤销。';

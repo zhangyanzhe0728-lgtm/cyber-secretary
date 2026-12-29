@@ -1,11 +1,31 @@
 """各会话使用独立目录，复用相同的消息、游标与本机回执格式。"""
 from contextlib import contextmanager
 import json
+import os
+from desktop.lease import plain
 import secrets
 from pathlib import Path
 import sqlite3
 
 from . import turn_control
+
+
+def initialize_schema(db):
+    db.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute('CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, event TEXT NOT NULL, '
+               'status TEXT NOT NULL, answer TEXT NOT NULL DEFAULT "", error TEXT NOT NULL DEFAULT "", '
+               'turn_id TEXT, created_at TEXT NOT NULL)')
+    if 'steps' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
+        db.execute("ALTER TABLE jobs ADD COLUMN steps TEXT NOT NULL DEFAULT '[]'")
+    if 'timeline' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
+        db.execute("ALTER TABLE jobs ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]'")
+    if 'execution_config' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
+        db.execute("ALTER TABLE jobs ADD COLUMN execution_config TEXT")
+    if 'queue_version' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
+        db.execute('ALTER TABLE jobs ADD COLUMN queue_version INTEGER NOT NULL DEFAULT 0')
+    db.execute('CREATE TABLE IF NOT EXISTS archives (thread_id TEXT PRIMARY KEY, archived_at TEXT NOT NULL, replacement_id TEXT NOT NULL)')
+    db.execute('CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status)')
+    turn_control.initialize(db)
 
 
 class SessionLog:
@@ -22,24 +42,29 @@ class SessionLog:
         self.path = Path(directory) / 'secretary.sqlite3'
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
-            db.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-            db.execute('CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, event TEXT NOT NULL, '
-                       'status TEXT NOT NULL, answer TEXT NOT NULL DEFAULT "", error TEXT NOT NULL DEFAULT "", '
-                       'turn_id TEXT, created_at TEXT NOT NULL)')
-            if 'steps' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
-                db.execute("ALTER TABLE jobs ADD COLUMN steps TEXT NOT NULL DEFAULT '[]'")
-            if 'timeline' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
-                db.execute("ALTER TABLE jobs ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]'")
-            if 'execution_config' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
-                db.execute("ALTER TABLE jobs ADD COLUMN execution_config TEXT")
-            if 'queue_version' not in {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}:
-                db.execute('ALTER TABLE jobs ADD COLUMN queue_version INTEGER NOT NULL DEFAULT 0')
-            db.execute('CREATE TABLE IF NOT EXISTS archives (thread_id TEXT PRIMARY KEY, archived_at TEXT NOT NULL, replacement_id TEXT NOT NULL)')
-            db.execute('CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status)')
-            turn_control.initialize(db)
+            owner = getattr(self.config, 'task_owner', None)
+            if isinstance(owner, list):
+                # 受托库必须先有归属，才允许创建本地会话标识。建表失败时一起回滚。
+                db.execute('BEGIN IMMEDIATE')
+            initialize_schema(db)
+            if isinstance(owner, list):
+                db.execute("INSERT OR IGNORE INTO meta VALUES('taskOwner',?)", (json.dumps(owner),))
+                actual = db.execute("SELECT value FROM meta WHERE key='taskOwner'").fetchone()
+                if not actual or json.loads(actual[0]) != owner:
+                    raise ValueError('受托队列归属已变化，请核对原会话')
 
     @contextmanager
     def db(self):
+        if hasattr(self, 'queue_identity'):
+            for part, expected in self.queue_identity:
+                if not os.path.samestat(plain(part), expected):
+                    raise ValueError('会话目录或历史文件被替换，请重新核对工作台')
+            for suffix in ('-journal', '-wal', '-shm'):
+                side = self.path.with_name(self.path.name + suffix)
+                try:
+                    plain(side, sqlite_temporary=True)
+                except FileNotFoundError:
+                    pass  # 写事务提交时 SQLite 会立即删除自己的临时日志。
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
         try:

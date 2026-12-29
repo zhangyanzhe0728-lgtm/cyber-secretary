@@ -8,6 +8,9 @@ const labels={all:'全部',pending:'待我处理',unread:'未读'};
 const sections={mine:'待我处理',following:'跟进中',closed:'已结束'};
 const filters={all:()=>true,pending:m=>m.section==='mine',unread:m=>m.unread};
 const virtual=m=>m?.kind==='attention';
+const who=m=>m?.roleId||m?.target?.roleId||'default';
+const roleLabel=m=>team.multiple()&&m.reason!=='role-conflict'?team.name(who(m)):'';
+let roleFilter='';
 function displayOptions(m){
   if(m.kind!=='thread')return {};
   const binding=subBy(m.originSubscriptionId)?.caseBinding;
@@ -49,7 +52,7 @@ function badges(next,notify=false){
 }
 function rowHtml(m){
   const other=virtual(m),title=other?attention.title(m):m.title;
-  const summary=[other?attention.owner(m):'',state(m),m.unread?'未读':''].filter(Boolean).join(' · ');
+  const summary=[roleLabel(m),other?attention.owner(m):'',state(m),m.unread?'未读':''].filter(Boolean).join(' · ');
   return `<button class="mail-row" data-op="${other?'mailAttention':'mailOpen'}" data-key="${esc(m.id)}" aria-pressed="${selected===m.id}">
     <strong>${m.unread?'<i aria-hidden="true"></i>':''}${esc(title)}</strong>
     <span class="mail-snip">${esc(summary)}</span>
@@ -177,13 +180,17 @@ function renderDetail(){
   const body=thread?threadHtml(m):`<div class="mail-text">${bodyText(m.body)}</div>${table(m.card)}${deadline}
     ${historyHtml(m)}${m.drafts.map(draftHtml).join('')}`;
   const reply=thread?threadReply(m):replyBox(m);
+  const sub=subBy(m.originSubscriptionId);
+  const changed=team.multiple()&&sub&&sub.match.type!=='owner.message'&&team.owner(sub.id)!==who(m);
+  const owner=roleLabel(m);
   detail.innerHTML=`${back}
-    <div class="mail-meta"><div class="line">${pill(thread?'事项':m.kind==='notice'?'通知':'待办')}<small>${esc(m.source)}</small></div><time>${moment(m.created)}</time></div>
+    <div class="mail-meta"><div class="line">${pill(thread?'事项':m.kind==='notice'?'通知':'待办')}${owner?cmd(owner+' · 查看会话','teamJump',who(m),'quiet'):''}<small>${esc(m.source)}</small></div><time>${moment(m.created)}</time></div>
     <div class="mail-meta mail-title"><h2>${esc(m.title)}</h2>${tag(m)}</div>
+    ${changed?`<p class="mail-hint">订阅已改由${esc(team.name(team.owner(sub.id)))}负责。这封信仍由${esc(owner)}跟进。</p>`:''}
     ${body}
     ${m.target?`<div class="line mail-review">${attention.link(m)}</div>`:''}
     ${reply?`<div class="mail-reply">${reply}</div>`:''}
-    <footer class="line">${cmd('送达记录','checkEvent',m.latestEventId||m.originEventId,'quiet')}
+    <footer class="line" data-mail-role="${esc(who(m))}">${cmd('送达记录','checkEvent',m.latestEventId||m.originEventId,'quiet')}
       ${cmd('查看来源 ↗','mailTrace',m.originEventId,'quiet')}
       ${m.relatedEventIds.map((v,i)=>cmd('关联事件 '+(i+1)+' ↗','mailTrace',v,'quiet')).join('')}
       ${cmd('原订阅','mailSource',m.originSubscriptionId,'quiet')}
@@ -305,8 +312,21 @@ async function load(id=selected,mark=false,initial=false){
   finally{if(ticket===seq){loadingLetter=false;detail.inert=false}}
 }
 async function loadLetter(ticket,id,mark,initial){
-  const data=await request('list');
+  const [data,overall]=await Promise.all([request('list',roleFilter?{roleId:roleFilter}:{}),roleFilter?request('counts'):null]);
   if(ticket!==seq)return;
+  // 待分配项及计数以同一次站内信查询为准。分工快照只补标题，避免复活另一页已处理的事项。
+  const pending=data.items.filter(m=>m.reason==='role-conflict');
+  const conflicts=()=>new Map(team.conflicts().map(c=>[c.id,c]));
+  let byEvent=conflicts();
+  if(pending.some(m=>!byEvent.has(m.target.event))||data.items.some(m=>!team.current(who(m)))){
+    await team.refresh();
+    if(ticket!==seq)return;
+    byEvent=conflicts();
+  }
+  for(const m of pending){
+    const record=byEvent.get(m.target.event);
+    m.title=record?team.conflictTitle(record):'这次交给谁？';
+  }
   if(id&&!data.items.some(item=>item.id===id)){
     if(mark)toast('这项记录已经变化，请核对最新列表。',true);
     id='';initial=false;mark=false;
@@ -321,7 +341,7 @@ async function loadLetter(ticket,id,mark,initial){
     if(m.state===item.state)Object.assign(m,{target:item.target,section:item.section,reason:item.reason});
     if(item.unread&&!m.unread){item.unread=false;data.unread=Math.max(0,data.unread-1)}
   }
-  items=data.items;badges(data);
+  items=data.items;badges(overall||data);
   // 同一封已展开的信再次标为已读时，响应返回前可能已开始输入。保留草稿和它对应的原版本。
   if(editing){renderList();return}
   const changed=selected!==id||JSON.stringify(letter)!==JSON.stringify(m);
@@ -336,7 +356,7 @@ async function pulse(force=false){
   loading=true;lastPoll=Date.now();
   try{
     const before=loadedCounts,ticket=seq;
-    const next=await request('counts');
+    const [next]=await Promise.all([request('counts'),team.pulse(force===true)]);
     if(ticket!==seq)return;
     const reconnecting=!counts;
     badges(next,true);
@@ -349,11 +369,21 @@ async function pulse(force=false){
   finally{loading=false}
 }
 refreshAttention=pulse;
+$('#mail-role').onchange=e=>{
+  if(!leave()){e.target.value=roleFilter;return}
+  roleFilter=e.target.value;target='';
+  action(()=>load('',false,true));
+};
+document.addEventListener('team-resolved',()=>action(()=>pane.hidden?pulse(true):load('',false,true)));
+document.addEventListener('team-changed',()=>{
+  if(!pane.hidden&&letter&&!editing&&!busy){renderList();renderDetail()}
+});
 document.addEventListener('assistant-changed',()=>{
   if(!pane.hidden&&letter?.target&&!editing&&!busy)renderDetail();
 });
 actions.showAttention=()=>{
   if(!leave())return;
+  roleFilter=$('#mail-role').value='';
   filter=counts?.pending?'pending':'all';selected='';target='';
   navigate('inbox');
 };
@@ -371,6 +401,7 @@ actions.mailReview=async id=>{
       await load();
       throw Error('这项请求已经变化，请核对最新列表。');
     }
+    if((expected.roleId||'default')!==roleSession.roleId)busy=false;
     await attention.review(expected);
   }finally{busy=false}
 };
@@ -404,7 +435,11 @@ actions.mailImage=async responseId=>{
   panel('回执截图','<img class="mail-photo" alt="已提交的回执截图">');
   $('#panel-body img').src='data:'+mime+';base64,'+image;
 };
-actions.mailTrace=async id=>{await updateActivity();await actions.trace(id)};
+actions.mailTrace=async(id,b)=>{
+  const role=b&&detail.contains(b)?who(letter):b?.closest('[data-event-role]')?.dataset.eventRole;
+  if(role&&role!==roleSession.roleId)return team.switchTo(role,{trace:id});
+  await updateActivity();await actions.trace(id)
+};
 actions.mailSource=id=>{
   const sub=subBy(id);if(!sub)throw Error('原订阅已删除，仍可查看事件链路');
   filterBy('inbox',{source:sub.match.sourceId,type:sub.match.type});
@@ -460,6 +495,7 @@ actions.mailLink=(id,b)=>{
     return;
   }
   if(!leave())return;
+  roleFilter=$('#mail-role').value='';
   requestedEdition=edition;
   $('#panel').close();target=id;filter='all';navigate('inbox');
 };
@@ -477,6 +513,7 @@ const direct=()=>{
   if(!match)return;
   if(match[1]){
     if(!leave())return;
+    roleFilter=$('#mail-role').value='';
     target=match[1];filter='all';
   }
   navigate('inbox');

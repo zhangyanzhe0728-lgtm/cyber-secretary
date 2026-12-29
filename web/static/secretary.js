@@ -257,8 +257,10 @@ function updateComposer(){
   const limited=!direct&&firstUse.limited();
   ownerSend.formNoValidate=limited;
   if(limited)ownerSend.disabled=sendingOwner||checkingReceipt||firstUse.busy()||connections.busy();
-  ownerSend.querySelector('span').textContent=limited?'切换助手':checkingReceipt?'核对中…':sendingOwner?'发送中…':enable?'启用并发送':busy?'排到队尾':'发送';
-  ownerSend.title=limited?'选择可用的助手':enable?'确认启用后发送':busy?'作为新任务，排在所有等待中的消息后（Enter）':'发送（Enter）';
+  const enableTeam=enable&&team.multiple();
+  ownerSend.querySelector('span').textContent=limited?'切换助手':checkingReceipt?'核对中…':sendingOwner?'发送中…':
+    enableTeam?'启用工作台并发送':enable?'启用并发送':busy?'排到队尾':'发送';
+  ownerSend.title=limited?'选择可用的助手':enableTeam?'启用整个工作台并发送':enable?'确认启用后发送':busy?'作为新任务，排在所有等待中的消息后（Enter）':'发送（Enter）';
   const hint=$('#owner-hint');
   hint.textContent=direct?
     firstUse.limited()?(ownerText.value?'草稿尚未发送':'今日调用已暂停'):
@@ -266,6 +268,7 @@ function updateComposer(){
     !conversation.nativeThreads&&(enable||reviewConnection)?'使用 '+providerLabel(conversation.provider)+' 和已授权工具，可能消耗额度':
     enable?'发送前需确认启用 '+conversation.name:
     busy?(ownerBacklog?ownerBacklog+' 条等待 · 优先消息排在普通消息前，':'')+'Enter 排到队尾':'Enter 发送，Shift + Enter 换行';
+  if(enableTeam&&!limited)hint.prepend('将启用整个工作台的对话和自动任务。');
   if(direct?.service==='custom'&&connections.entries().some(p=>p.id!==conversation.provider&&p.shortName===connections.current().shortName)){
     const target=document.createElement('span');
     target.textContent=target.title=direct.base;
@@ -321,7 +324,7 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
     (old?.mode==='steer'&&old.payload.turnId!==ownerTurn.turnId));
   if(changed&&!confirm('原轮次已结束。要把补充说明另发给现在的任务“'+targetName(ownerTurn)+'”吗？'))return;
   // 按钮已明确标注「启用并发送」和费用。首次用 Enter 时仍需确认。
-  if(enable&&!explicit&&!receiptOnly&&!confirm('启用秘书并发送这条消息？消息将交给 '+providerLabel(conversation.provider)+' 处理，可能消耗额度。启用后可在「秘书配置」中停用。'))return;
+  if(enable&&!explicit&&!receiptOnly&&!confirm((team.multiple()?'启用整个工作台的对话和自动任务':'启用秘书')+'并发送这条消息？消息将交给 '+providerLabel(conversation.provider)+' 处理，可能消耗额度。启用后可在「秘书配置」中停用。'))return;
   if(old&&old.mode!==mode) {
     if(!confirm('上一条消息的结果尚未核实。更换发送方式可能重复执行，仍要另发一条吗？'))return;
   }
@@ -519,6 +522,7 @@ function renderOperation(box,request,task=null){
     const args=meta.tool_params||{};
     const title=tool==='send_inbox_message'?'写入本机站内信':setupLabels[tool]||tool;
     box.innerHTML=`<h3>${esc(providerLabel(task?.provider||conversation.provider))} · 本次操作确认 · ${esc(title)}</h3>
+      ${team.multiple()?'<small>负责秘书 · '+esc(team.name())+'</small>':''}
       <p>${esc(meta.tool_description||p.message)}</p>${pretty(args)}
       <span class="muted">仅对这次调用有效</span> `;
   }else{
@@ -607,7 +611,7 @@ async function refreshAgentRequests(force=false){
   const data=await api('agent-tasks?open=1&selection='+encodeURIComponent(selected));
   if(data.stale||selected!==conversation.selection)return;
   const tasks=data.filter(task=>(!task.provider||task.provider===conversation.provider)&&
-      (task.requests.length||['failed','uncertain'].includes(task.status)));
+      (task.requests.length||task.blockedReason==='delegation'||['failed','uncertain'].includes(task.status)));
   const signature=JSON.stringify(tasks);
   if(!force&&signature===agentRequestsSignature)return;
   agentRequestsSignature=signature;
@@ -625,7 +629,9 @@ async function refreshAgentRequests(force=false){
     Object.assign(box.dataset,{task:task.taskId,cycle:task.cycle,job:task.jobId,status:task.status,
       attempt:JSON.stringify([task.turnId,task.queueVersion])});
     const heading=document.createElement('div');
-    heading.innerHTML='<div class="card-head"><strong>'+esc(task.title)+'</strong><span class="badge">'+esc(({waiting:'等待确认',pending:'等待执行',running:'执行中',completed:'本轮完成',failed:'失败',uncertain:'结果待确认',skipped:'已跳过',stopped:'已停止'})[task.status]||task.status)+'</span></div><div class="card-id">'+esc(task.taskId)+'</div>'+(task.threadId&&nativeProvider(task.provider)?'<a href="codex://threads/'+encodeURIComponent(task.threadId)+'">在 Codex 中打开</a>':'')+(task.error?'<p class="form-error">'+esc(task.error)+'</p>':'')+'<details><summary>会话输出</summary><pre>'+esc(task.result||'暂无输出')+'</pre></details>';
+    const waiting=task.blockedReason==='delegation';
+    const status=waiting?'授权待核对':({waiting:'等待确认',pending:'等待执行',running:'执行中',completed:'本轮完成',failed:'失败',uncertain:'结果待确认',skipped:'已跳过',stopped:'已停止'})[task.status]||task.status;
+    heading.innerHTML='<div class="card-head"><strong>'+esc(task.title)+'</strong><span class="badge">'+esc(status)+'</span></div><div class="card-id">'+esc(task.taskId)+'</div>'+(task.threadId&&nativeProvider(task.provider)?'<a href="codex://threads/'+encodeURIComponent(task.threadId)+'">在 Codex 中打开</a>':'')+(task.error?'<p class="form-error">'+esc(task.error)+'</p>':'')+(waiting?cmd('查看事项详情','task',task.taskId):'')+'<details><summary>会话输出</summary><pre>'+esc(task.result||'暂无输出')+'</pre></details>';
     const detailsButton=document.createElement('button');detailsButton.type='button';detailsButton.className='quiet';detailsButton.dataset.runtime='';detailsButton.dataset.taskId=task.taskId;detailsButton.textContent='查看运行配置';
     const runtimeStatus=document.createElement('p');runtimeStatus.className='muted';runtimeStatus.textContent=configurationLabel(task.configuration);
     heading.append(runtimeStatus,detailsButton);
@@ -633,7 +639,12 @@ async function refreshAgentRequests(force=false){
     box.querySelector(':scope > .card-actions')?.remove();
     const scope=[conversation.provider,task.taskId,task.cycle,task.threadId,task.jobId,task.turnId,task.queueVersion];
     renderRequests(box,scope,task.requests,task);
-    if(['failed','uncertain'].includes(task.status)){
+    if(waiting){
+      const controls=document.createElement('div');controls.className='card-actions';
+      const key=JSON.stringify([task.taskId,task.jobId,{queueVersion:task.queueVersion}]);
+      controls.innerHTML=cmd('取消本轮排队','stop',key,'danger');
+      box.append(controls);
+    }else if(['failed','uncertain'].includes(task.status)){
       const actions=document.createElement('div');actions.className='card-actions';
       for(const [label,actionName] of task.status==='failed'?[['重试','retry'],['跳过','skip']]:[['已核对原会话，跳过本轮','skip']]){
         const button=document.createElement('button');button.textContent=label;button.type='button';
@@ -678,7 +689,7 @@ $('#secretary-form').onsubmit=event=>{
     const settings={...secretaryEditor.read(config.secretary),enabled:form.elements.enabled.checked,
       cwd:form.elements.cwd.disabled?config.secretary.cwd:form.elements.cwd.value,
       eventInstructions:form.elements.eventInstructions.value,mcpServers:structuredClone(config.secretary.mcpServers)};
-    const previous=next.automationProvider||conversation.automationProvider;
+    const previous=next.automationProvider||team.defaultProvider()||conversation.automationProvider;
     const enabling=settings.enabled&&!next.secretary.enabled;
     // 修改指令等字段不重写已有绑定。只有主动改选或首次启用且尚未绑定时才采用单选值。
     const choose=connections.processorEdited()||enabling&&!next.automationProvider;
@@ -695,7 +706,7 @@ $('#secretary-form').onsubmit=event=>{
     }
     next.secretary=settings;
     await save(next);
-    if(config.automationProvider)conversation.automationProvider=config.automationProvider;
+    if(roleSession.roleId==='default'&&config.automationProvider)conversation.automationProvider=config.automationProvider;
     // 保存的是提交时的值。回包前新增的编辑仍是草稿。
     if(secretaryEdits!==submitted)return;
     clearDirty('secretary');

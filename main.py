@@ -47,11 +47,20 @@ def main() -> None:
 
 
 def serve(args, server, maintenance=None, *, held=None):
+    import json
+    from desktop.storage import check_detached_roles, validate_history, validate_workspace
+    root = args.config.parent.resolve()
+    validate_workspace(root)
+    if args.config.exists() and 'team' in json.loads(args.config.read_text('utf-8')):
+        # 先以只读方式核对必需的数据库。缺件时禁止构造函数在原位置创建空库。
+        validate_history(root, live=True, config_path=args.config.resolve())
+    else:
+        check_detached_roles(root, {'default'}, live=True)
     config = ConfigStore(args.config, leased=True)
     conversations = Conversations(config, registered())
     if held:
         path, lease = held
-        session = next((s for s in conversations.sessions.values() if s.path.with_suffix('.lock') == path), None)
+        session = next((s for s in conversations.all_sessions() if s.path.with_suffix('.lock') == path), None)
         if not session or not hasattr(session, 'lease'):
             raise ValueError('无法接管原工作台的会话租约，请核对安装。')
         session.lease = lease
@@ -60,7 +69,8 @@ def serve(args, server, maintenance=None, *, held=None):
                            services=[config.mailbox.maintain])
     agents = AgentTasks(config, args.config.parent)
     if not maintenance:
-        validate_assignments(args.config.parent.resolve(), live=True)
+        validate_assignments(root, live=True, valid_role=conversations.roles.__contains__,
+                             legacy='team' not in config.read())
     agents.secretary = secretary
     token = secrets.token_urlsafe(32)
     messenger = DingTalkMessages(config, args.config.parent)
@@ -85,7 +95,7 @@ def serve(args, server, maintenance=None, *, held=None):
     paused = maintenance and maintenance.paused
     if not paused:
         if maintenance:
-            for session in conversations.sessions.values():
+            for session in conversations.all_sessions():
                 session.startup_gate = gate
         secretary.start()
         conversations.start()

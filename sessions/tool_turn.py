@@ -48,7 +48,7 @@ class ToolTurn:
         self.settings = settings
         self.deadline = time.monotonic() + settings['timeoutSeconds']
         if self.caller == 'secretary':
-            settings['mcpServers']['events']['_autoApproved'] = automatic_tools(self.agents.config, self.event)
+            settings['mcpServers']['events']['_autoApproved'] = automatic_tools(self.agents.config, self.event, session)
         self.token = secrets.token_urlsafe(32)
         self.definitions, self.server = offer(session, settings, self.event, self.token)
         self.tools = {d['name']: d for d in self.definitions}
@@ -107,7 +107,8 @@ class ToolTurn:
 
     def delegate_grant(self, name):
         config = self.agents.config
-        live = config.read()['subscriptions']
+        from .roles import role_config, role_of
+        live = role_config(config.read(), role_of(self.session))['subscriptions']
         return any(s in live and name in s.get('tools', []) for s in config.journal.matched(self.job))
 
     def confirm(self, name, args):

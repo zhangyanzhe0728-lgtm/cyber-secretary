@@ -1,0 +1,105 @@
+{
+  "sources": [
+    {
+      "id": "team-desk",
+      "name": "协作提醒演练",
+      "kind": "manual",
+      "config": {}
+    }
+  ],
+  "local": [
+    "send_inbox_message"
+  ],
+  "subscriptions": [
+    {
+      "id": "desk-review",
+      "name": "初稿需要核对",
+      "match": {
+        "sourceId": "team-desk",
+        "type": "manual.request",
+        "data.text": "初稿待审"
+      },
+      "delivery": "internal",
+      "tools": [
+        "send_inbox_message"
+      ],
+      "rules": [
+        {
+          "title": "只提醒本人",
+          "rules": [
+            "仅处理正文为“初稿待审”的手动请求。用 send_inbox_message 发一封站内信，kind 为 notice，purpose 为 review，caseKey 和 requestKey 均用本次事件顶层 id，标题为“初稿需要核对”，正文使用 data.text。",
+            "按授权要求等待本人确认。拒绝就停止。收到 messageId 和成功状态后结束。结果未知先核对原信，不换键重发，不向外发送。"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "desk-data",
+      "name": "请核对本周数据",
+      "match": {
+        "sourceId": "team-desk",
+        "type": "manual.request",
+        "data.text": "数据待核"
+      },
+      "delivery": "internal",
+      "tools": [
+        "send_inbox_message"
+      ],
+      "rules": [
+        {
+          "title": "只提醒本人",
+          "rules": [
+            "仅处理正文为“数据待核”的手动请求。用 send_inbox_message 发一封站内信，kind 为 notice，purpose 为 data，caseKey 和 requestKey 均用本次事件顶层 id，标题为“请核对本周数据”，正文使用 data.text。",
+            "按授权要求等待本人确认。拒绝就停止。收到 messageId 和成功状态后结束。结果未知先核对原信，不换键重发，不向外发送。"
+          ]
+        }
+      ]
+    }
+  ],
+  "samples": [
+    {
+      "event": {
+        "sourceId": "team-desk",
+        "type": "manual.request",
+        "data": {
+          "text": "初稿待审"
+        }
+      },
+      "hits": [
+        "desk-review"
+      ]
+    },
+    {
+      "event": {
+        "sourceId": "team-desk",
+        "type": "manual.request",
+        "data": {
+          "text": "数据待核"
+        }
+      },
+      "hits": [
+        "desk-data"
+      ]
+    },
+    {
+      "event": {
+        "sourceId": "team-desk",
+        "type": "manual.request",
+        "data": {
+          "text": "已核对"
+        }
+      },
+      "hits": []
+    },
+    {
+      "event": {
+        "sourceId": "other",
+        "type": "manual.request",
+        "data": {
+          "text": "初稿待审"
+        }
+      },
+      "hits": []
+    }
+  ]
+}

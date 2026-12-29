@@ -3,6 +3,7 @@
 from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import subprocess
 import secrets
 import socket
@@ -141,10 +142,40 @@ def make_server(config, runtime, port=8876, secretary=None, agents=None, agent_t
 
 def workspace_handler(config, runtime, secretary=None, agents=None, agent_token='', messenger=None, *, maintenance=None):
     instance_id = maintenance.instance if maintenance else secrets.token_hex(16)
+    original, managers = secretary, agents
+    hub = getattr(original, 'conversations', None)
     if runtime and hasattr(config, 'setup'):
         config.setup.applied_revision = lambda: runtime.applied_revision
 
     class Handler(BaseHTTPRequestHandler):
+        def handle_one_request(self):
+            from sessions.conversations import browser_tab
+            token = browser_tab.set(None)
+            try:
+                return super().handle_one_request()
+            finally:
+                browser_tab.reset(token)
+
+        def workspace_context(self, path):
+            if path == '/api/agent-tools/call':
+                # 助手调用只由服务签发的会话凭据绑定。浏览器选项不能控制工具身份。
+                return original, managers
+            if self.headers.get('Authorization'):
+                raise PermissionError('工具凭据不可用于工作台操作')
+            tab = self.headers.get('X-Secretary-Tab')
+            if tab is not None:
+                from sessions.conversations import browser_tab
+                if not re.fullmatch(r'[a-f0-9]{32}', tab):
+                    raise ValueError('会话页面标识无效，请刷新工作台')
+                browser_tab.set(tab)
+            role = self.headers.get('X-Secretary-Role', 'default')
+            if role == 'default':
+                return original, managers
+            if not hub:
+                raise ValueError('该秘书不可用')
+            primary = hub.for_role(role).primary
+            return primary, managers.for_secretary(primary) if managers else None
+
         def log_message(self, *_):
             pass
 
@@ -180,6 +211,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
             try:
                 self.guard()
                 path = urlparse(self.path).path
+                secretary, agents = self.workspace_context(path)
                 if path == '/api/version':
                     from desktop import VERSION
                     return self.reply(maintenance.status() if maintenance else
@@ -219,6 +251,8 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     query = parse_qs(urlparse(self.path).query)
                     task_id, job_id = query.get('taskId', [None])[0], query.get('jobId', [None])[0]
                     if task_id and agents:
+                        if hub and agents.role_for_task(agents.task(task_id)) != secretary.role_id:
+                            raise PermissionError('请回到原秘书查看任务')
                         return self.reply(agents.runtime_details(task_id, job_id))
                     chats = getattr(secretary, 'conversations', None)
                     session = secretary
@@ -321,6 +355,8 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 for name in ('workspace.js','business.js','activity.js','workspace.css','inbox.css','attention.js','inbox.js','reports.js','connectors.js','choices.js','setup.js','setup.css','setup-guide.js','setup-guide.css','first-use.js','first-use.css','model-api.js','model-api.css','schedule.js','schedule.css','workflows.js','workflows.css','examples.js','examples.css'):
                     files['/'+name]=(name, 'text/css' if name.endswith('.css') else 'text/javascript')
                 files['/version.css'] = ('version.css', 'text/css')
+                files['/team.css'] = ('team.css', 'text/css')
+                files['/team.js'] = ('team.js', 'text/javascript')
                 files['/version.js'] = ('version.js', 'text/javascript')
                 if path in files:
                     filename, mime = files[path]
@@ -355,8 +391,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     raise ValueError('配置正文需在 1 字节至 1 MB 之间')
                 body = self.rfile.read(length)
                 self.guard(write=True)
-                if self.headers.get('Authorization') and path != '/api/agent-tools/call':
-                    raise PermissionError('工具凭据不可用于工作台操作')
+                secretary, agents = self.workspace_context(path)
                 if path not in ('/api/version','/api/workspace','/api/config','/api/model-api', '/api/secretary/first-use', '/api/secretary/respond', '/api/secretary/resolve',
                                 '/api/agent-tools/call', '/api/agent-tools/definition', '/api/agent-tasks/respond', '/api/agent-tasks/resolve', '/api/secretary/rebuild', '/api/session-instructions/preview'):
                     return self.reply({'error': 'Not found'}, 404)
@@ -364,7 +399,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 if not isinstance(document, dict):
                     raise ValueError('请求正文必须为对象')
                 if (path in ('/api/version','/api/model-api','/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond','/api/agent-tasks/resolve') or (path == '/api/workspace'
-                        and document.get('op') in ('inbox', 'deliveryCheck', 'acknowledgeDelivery', 'connections', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask', 'stop'))):
+                        and document.get('op') in ('team', 'inbox', 'deliveryCheck', 'acknowledgeDelivery', 'connections', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask', 'stop'))):
                     if (self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')
                             or self.headers.get('Sec-Fetch-Site') != 'same-origin'):
                         raise PermissionError('仅允许从本机工作台提交')
@@ -428,7 +463,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     from sessions.task_lifecycle import has_open_children
                     if agents:
                         with agents.lock:
-                            if has_open_children(agents,'secretary',secretary.thread_id):
+                            if has_open_children(agents.for_secretary(secretary),'secretary',secretary.thread_id):
                                 raise ValueError('还有未确认完成的事项，请在「事项」中核对并结束后再重建秘书会话')
                             accepted = secretary.request_rebuild(document.get('threadId'))
                     else:
@@ -436,16 +471,24 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                     return self.reply(accepted)
                 if path == '/api/agent-tools/call' and agents:
                     authorization = self.headers.get('Authorization', '')
+                    token = authorization.removeprefix('Bearer ')
+                    child = next((h.primary for h in hub.roles.values() if h is not hub
+                                  and h.primary.agent_bridge.get('token') and authorization.startswith('Bearer ')
+                                  and secrets.compare_digest(token, h.primary.agent_bridge['token'])), None) if hub else None
                     if agent_token and secrets.compare_digest(authorization, 'Bearer ' + agent_token):
                         caller_id = 'secretary'
+                    elif child:
+                        secretary, agents, caller_id = child, managers.for_secretary(child), 'secretary'
                     else:
-                        token = authorization.removeprefix('Bearer ')
                         if token and authorization.startswith('Bearer ') and hasattr(agents, 'turn_bridges'):
                             with agents.bridge_lock:
                                 turn = agents.turn_bridges.get(token)
                             if turn:
                                 return self.reply(turn.invoke(document['name'], document['arguments']))
                         caller_id = agents.caller_for_token(token)
+                        if hub:
+                            agents = agents.for_task(agents.task(caller_id))
+                            secretary = agents.secretary
                     return self.reply(invoke(config, agents, secretary, messenger, caller_id,
                                              document['name'], document['arguments']))
                 if path == '/api/agent-tasks/respond' and agents:
@@ -456,16 +499,17 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                         if request['method'] == 'item/tool/requestUserInput':
                             agents.answer_question(session, document['requestId'], document.get('answers'))
                         elif request['method'] in ('mcpServer/elicitation/request', 'workspace/toolApproval'):
-                            session.respond(document['requestId'],document.get('response'))
-                        elif request['method'] in ('item/commandExecution/requestApproval', 'item/fileChange/requestApproval'):
+                            respond(config, session, {'id':document['requestId'], 'response':document.get('response')})
+                        elif request['method'] in ('item/commandExecution/requestApproval', 'item/fileChange/requestApproval',
+                                                   'item/permissions/requestApproval'):
                             if document.get('decision') not in ('accept', 'decline'):
                                 raise ValueError('审批选项无效')
-                            session.respond(document['requestId'], {'decision': document['decision']})
-                        elif request['method'] == 'item/permissions/requestApproval':
-                            if document.get('decision') not in ('accept', 'decline'):
-                                raise ValueError('审批选项无效')
-                            permissions = request['params']['permissions'] if document['decision'] == 'accept' else {}
-                            session.respond(document['requestId'], {'permissions': permissions, 'scope': 'turn'})
+                            accepting = document['decision'] == 'accept'
+                            guard = approval_guard(config, session, request) if accepting else None
+                            response = {'decision': document['decision']}
+                            if request['method'] == 'item/permissions/requestApproval':
+                                response = {'permissions': request['params']['permissions'] if accepting else {}, 'scope':'turn'}
+                            session.respond(document['requestId'], response, guard=guard)
                         else:
                             raise ValueError('此请求类型暂不支持页面处理，请查看原会话')
                     return self.reply({'ok': True})
@@ -526,12 +570,14 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                         target.resolve_job(document['id'], document['action'], guard=guard)
                     return self.reply({'ok': True})
                 if hasattr(secretary, 'conversations'):
-                    chats = secretary.conversations
+                    chats = secretary.conversations.root
                     current = config.read()
                     if current.get('automationProvider') != document.get('automationProvider'):
                         if 'automationProvider' not in document:
                             raise ConfigurationConflict('请保留已选择的自动任务助手')
-                        processor = chats.processor(document)
+                        processor = chats.session(document['automationProvider'])
+                        if chats.providers[processor.provider].text_only:
+                            raise ConfigurationConflict('请选择能执行自动任务的助手')
                         if current.get('automationProvider') or processor is not chats.primary:
                             state = processor.first_use.handle({'action': 'status'})
                             # 命令行可在从未打开页面的实例中启用已登录的工具助手。

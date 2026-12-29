@@ -197,6 +197,9 @@ function toolPresentation(){
   }
   return {tools,active,scopes};
 }
+function toolPermission(enabled,off='未授权'){
+  return team.multiple()?(enabled?'工作台已允许':off):(enabled?'已授权秘书':off);
+}
 function updateToolStatus(){
   if(!config.secretary)return;
   const {tools,active,scopes}=toolPresentation();
@@ -212,7 +215,7 @@ function updateToolStatus(){
     }
     const changed=!tool||tool.enabled!==checked||tool.name!==name;
     status.innerHTML=(changed?pill('未保存','warn'):'')+pill(checked?'已启用':'已停用')+
-      pill(allowed?'已授权秘书':'秘书未授权')+(tool?.name===name?loadBadge(name):'');
+      pill(toolPermission(allowed,team.multiple()?'工作台未允许':'秘书未授权'))+(tool?.name===name?loadBadge(name):'');
   }
   const scoped=scopes.some(({sub,index})=>Number.isInteger(index)&&sub.enabled);
   const ready=active.some(t=>t.name==='reply_dingtalk_message');
@@ -225,10 +228,10 @@ function extensionList(){
   const content=providers.map((p,i)=>`<section class="tool-group"><header class="line"><h2>${esc(p.name)} ${pill('MCP')}</h2>
     ${cmd('编辑服务','provider',i)}${cmd('移除','removeProvider',i,'danger')}</header>
     ${p.tools.map(t=>`<div class="tool-line"><details><summary>${esc(t.name)}</summary><p>${esc(t.description)}</p>${pretty(t.inputSchema)}</details>
-      <div class="tool-status">${pill('只读')}${pill(p.enabled?'已授权秘书':'未启用')}${loadBadge('ext_'+p.name+'_'+t.name)}</div></div>`).join('')||'<small>尚未选择工具</small>'}</section>`).join('');
+      <div class="tool-status">${pill('只读')}${pill(toolPermission(p.enabled,'未启用'))}${loadBadge('ext_'+p.name+'_'+t.name)}</div></div>`).join('')||'<small>尚未选择工具</small>'}</section>`).join('');
   const local=registry.tools.map(t=>`<div class="tool-line"><details><summary><strong>${esc(t.displayName||t.name)}</strong></summary>
     <small>${esc(localName(t.name))}</small><p>${esc(t.description)}</p>${pretty(t.inputSchema)}</details>
-    <div class="tool-status">${t.readOnlyHint?pill('只读'):''}${pill(locals.includes(t.name)?'已授权秘书':'未授权')}${loadBadge(localName(t.name))}${t.subscriptionOnly?pill('需订阅授权'):''}</div>
+    <div class="tool-status">${t.readOnlyHint?pill('只读'):''}${pill(toolPermission(locals.includes(t.name)))}${loadBadge(localName(t.name))}${t.subscriptionOnly?pill('需订阅授权'):''}</div>
     <div class="line">${localToolActions.get(t.name)?.(locals.includes(t.name))||''}
     ${cmd(locals.includes(t.name)?'撤销授权':'授权秘书','localTool',t.name)}</div></div>`).join('');
   const owner=(registry.ownerTools||[]).map(t=>`<div class="tool-line"><details><summary><strong>${esc(t.displayName)}</strong></summary><small>${esc(t.publicName)}</small><p>${esc(t.description)}</p></details>
@@ -238,22 +241,29 @@ function extensionList(){
 function renderToolAccess(){
   const {tools,scopes}=toolPresentation();
   const accessRow=(title,details,scope,buttons)=>`<div class="tool-line"><div><strong>${esc(title)}</strong><small>${esc(details)}</small></div><div class="tool-status">${scope}</div><div class="line">${buttons}</div></div>`;
-  const principal=(name,settings,action)=>{
+  const principal=(name,settings,action,description='会话可调用的工具')=>{
     const selected=[...tools,...agentLocalChoices()].filter(t=>(settings.availableTools||[]).includes(t.id));
-    return accessRow(name,settings.enabled===false?'已停用':'会话可调用的工具',
+    return accessRow(name,settings.enabled===false?'已停用':description,
       selected.map(t=>pill(t.displayName+(t.enabled?'':' · 总开关已关闭'))).join('')||'仅固定工具',action);
   };
-  const secretary=principal('秘书',config.secretary,cmd('秘书配置','editPrincipal',''));
+  const secretary=principal(team.multiple()?'工作台':'秘书',config.secretary,cmd('秘书配置','editPrincipal',''),
+    team.multiple()?'所有秘书的授权上限':'会话可调用的工具');
+  const actual=scopedTools||loadedTools;
+  const names=new Map([...tools,...agentLocalChoices()].map(t=>[t.name||t.id,t.displayName]));
+  const scope=team.multiple()?accessRow(team.name(),scopedTools?'自动任务按轮加载':'自动任务助手已加载',
+    checkingTools?'正在核对…':!actual?'暂未核实':([...actual].map(t=>pill(names.get(t)||t)).join('')||'暂无工具'),
+    cmd('分工设置','teamEdit')):'';
   const agents=config.agentTools.map(t=>principal(t.displayName,t,cmd('Agent 配置','editPrincipal',t.id))).join('');
   const rules=scopes.map(({sub,grant,index})=>{
+    const label=(team.multiple()?team.name(team.owner(sub.id))+' · ':'')+(sub.name||sub.id);
     if(index==='case'){
       const enabled=(config.extensions?.local||[]).some(name=>localName(name)===grant);
       const state=!sub.enabled?'订阅停用':!enabled?'工具未授权':'';
-      return accessRow(caseTools[grant],sub.name||sub.id,
+      return accessRow(caseTools[grant],label,
         pill(caseApproval(sub,grant),!state&&sub.autoTools?.includes(grant)?'ok':'')+(state?pill(state,'warn'):''),
         cmd('调整授权','caseAccess',sub.id));
     }
-    if(index==='group'||index==='self')return accessRow(index==='self'?'本人通知 · '+selfLabel(grant):'群通知 · '+noticeLabel(grant),sub.name||sub.id,
+    if(index==='group'||index==='self')return accessRow(index==='self'?'本人通知 · '+selfLabel(grant):'群通知 · '+noticeLabel(grant),label,
       pill('每个事件一条')+pill(sub.enabled?'预授权':'订阅停用',sub.enabled?'ok':''),
       cmd('查看订阅','editSub',sub.id)+cmd('撤销','revoke',JSON.stringify([sub.id,index]),'danger'));
     const source=sourceBy(sub.match.sourceId);
@@ -261,14 +271,14 @@ function renderToolAccess(){
     const account=config.dingtalk.accounts.find(a=>a.id===grant.accountId);
     const tool=tools.find(t=>t.name===grant.tool);
     return accessRow((tool?.displayName||grant.tool)+' → '+(group?.name||grant.conversationId),
-      [source?.name,accountName(account)||grant.accountId,sub.name||sub.id].filter(Boolean).join(' · '),
+      [source?.name,accountName(account)||grant.accountId,label].filter(Boolean).join(' · '),
       pill('引用回复原消息')+pill(sub.enabled?'预授权':'订阅停用',sub.enabled?'ok':''),
       cmd('查看订阅','editSub',sub.id)+cmd('撤销','revoke',JSON.stringify([sub.id,index]),'danger'));
   }).join('');
   const external=(config.extensions?.mcp||[]).map((p,i)=>accessRow(p.name+' · MCP',
     p.enabled?'秘书 · 只读':'服务已停用',p.tools.map(t=>pill(t.name)).join('')||'未选工具',cmd('编辑授权','provider',i))).join('')+
     (config.extensions?.local||[]).map(name=>accessRow(registry.tools.find(t=>t.name===name)?.displayName||name,'秘书 · 本地工具',pill('已授权'),cmd('撤销','localTool',name,'danger'))).join('');
-  $('#tool-access').innerHTML=`<section class="tool-group"><h2>会话授权</h2>${secretary}${agents}
+  $('#tool-access').innerHTML=`<section class="tool-group"><h2>会话授权</h2>${scope}${secretary}${agents}
     <small>Agent 结果查询和对话固定启用，回报发起方仅工具 Agent 可用。</small></section>
     <section class="tool-group" id="grant-scopes"><h2>订阅授权 ${pill(scopes.length+' 项')}</h2>${rules||'<small>暂无预授权，可在事件订阅的「工具与授权」中配置。</small>'}</section>
     ${external?'<section class="tool-group"><h2>扩展授权</h2>'+external+'</section>':''}`;
@@ -302,6 +312,7 @@ async function renderToolsIndex(view=toolsView){
   loadedTools=server?.tools?new Set(Array.isArray(server.tools)?server.tools.map(t=>typeof t==='string'?t:t.name):Object.keys(server.tools)):null;
   checkingTools=false;
   updateToolStatus();
+  if(team.multiple()&&toolsView==='access')renderToolAccess();
   extensionList();
 }
 $('#tools-form').addEventListener('change',e=>{

@@ -25,12 +25,12 @@ def _files(folder, builtins=()):
     return {}
 
 
-def _documents(config):
+def _documents(config, local_enabled=True):
     # 从指定资料目录枚举文件，没有从模型传入的路径。只取本机覆盖或内置的同名条目。
     local = config.path.parent / 'guides' / 'knowledge'
     builtins = _files(LIBRARY)
     # 内置主题优先，按同名本机内容覆盖。只有成功解析的笔记才占目录名额。
-    files = builtins | _files(local, builtins)
+    files = builtins | _files(local, builtins) if local_enabled else builtins
     count = 0
     for topic, path in files.items():
         try:
@@ -51,13 +51,13 @@ def _documents(config):
             continue
 
 
-def catalog(config):
-    return {key: title for key, title, _ in _documents(config)}
+def catalog(config, local_enabled=True):
+    return {key: title for key, title, _ in _documents(config, local_enabled)}
 
 
-def reference(config, topic):
+def reference(config, topic, local_enabled=True):
     if isinstance(topic, str) and TOPIC.fullmatch(topic):
-        for key, _, text in _documents(config):
+        for key, _, text in _documents(config, local_enabled):
             if key==topic:
                 return dict(topic=key, reference=text)
     raise ValueError('该场景资料不可用，请核对 knowledge 目录。')

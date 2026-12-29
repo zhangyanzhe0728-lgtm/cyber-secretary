@@ -17,6 +17,8 @@ from .setup_plan import (CONNECTORS, LOCAL, PROTECTED, compile_request, public_t
                          safe_source, safe_subscription)
 from .setup_connections import SetupConnections
 from . import setup_knowledge, setup_schedule, workflow_sources, workflows
+from . import shared_records, setup_roles
+from sessions.roles import DEFAULT, role_of
 
 EXAMPLES = ('guide','weekly','minutes','pipeline')
 INSPECT, PROPOSE = SETUP_TOOLS
@@ -33,8 +35,9 @@ def register():
                                contextual=True, scoped=True, public_name=name)
     add(INSPECT, '查看配置能力', '仅供 owner.message 配置向导。查询当前版本、接入、工具、最近方案状态和配置格式，不读取聊天记录或凭据。'
         '不传参数返回配置概况、knowledge 场景目录和 connectionGuides 接入选项。topic 取场景正文，example=guide 取能力及 CLI/MCP 资料。'
-        '其他 example 取合成样例，subscriptionId 取已有业务规则。资料只提供参考，不代表授权。', dict(
+        '其他 example 取合成样例，subscriptionId 取已有业务规则。record 仅可取 sharedRecords 中本人共享给本秘书的单条资料。资料只提供参考，不代表授权。', dict(
             example=dict(type='string',enum=list(EXAMPLES)), subscriptionId=dict(type='string'),
+            record=dict(type='string', description='sharedRecords 中的完整标识，单独传入'),
             topic=dict(type='string', description='knowledge 返回的条目标识，单独传入')))
     add(PROPOSE, '提问或展示方案', '仅供 owner.message。使用 inspect_setup 返回的版本。create 新增或 update 修改，传完整增量 plan。'
         '仅给本人发定时站内信时，优先用 mode=schedule 和 schedule，参考 topic=reminder。单次必须填 date，不能改成每周。'
@@ -81,14 +84,21 @@ def _message_time(event):
 
 
 def inspect_setup(context, args):
-    if (not isinstance(args,dict) or set(args)-{'example','subscriptionId','topic'}
+    if (not isinstance(args,dict) or set(args)-{'example','subscriptionId','topic','record'}
             or ('example' in args and args['example'] not in EXAMPLES)):
         raise ValueError('请指定有效的 example、subscriptionId 或 topic')
     doc = _check(context, INSPECT)
+    scoped = 'team' in doc
+    rid = role_of(context.owner_session)
+    doc = setup_roles.inspect_document(context, doc)
+    if 'record' in args:
+        if not scoped or len(args) != 1 or not isinstance(args['record'], str):
+            raise PermissionError('请单独查询已共享的记录')
+        return shared_records.visible(context.config, rid, args['record'])
     if 'topic' in args:
         if len(args)!=1:
             raise ValueError('场景正文请单独查询')
-        return setup_knowledge.reference(context.config, args['topic'])
+        return setup_knowledge.reference(context.config, args['topic'], rid == DEFAULT)
     subscriptions = [s for s in doc['subscriptions'] if s['id']!=PROTECTED]
     state = doctor()
     if args.get('example')=='guide':
@@ -101,7 +111,7 @@ def inspect_setup(context, args):
                     dingtalkInstalled=state['dingtalkFound'], dingtalkAccountConfigured=bool(doc['dingtalk']['accounts']),
                     mcpToolCount=sum(len(p['tools']) for p in doc.get('extensions',{}).get('mcp',[]) if p['enabled']),
                     enabledSubscriptionCount=sum(1 for s in subscriptions if s['enabled']),
-                    knowledge=setup_knowledge.catalog(context.config),
+                    knowledge=setup_knowledge.catalog(context.config, rid == DEFAULT),
                     note='仅代表已配置，未验证登录、授权和连通性。')
     chats = getattr(context.owner_session, 'conversations', None)
     clock = dict(_message_time(context.event), localNow=datetime.now().astimezone().isoformat(timespec='seconds'))
@@ -123,7 +133,7 @@ def inspect_setup(context, args):
         recent=context.config.setup.recent(context.thread_id, context.owner_session),
         connectionGuides=context.config.setup.connections.library.catalog(),
         workflows=workflows.catalog(context.config),
-        knowledge=setup_knowledge.catalog(context.config),
+        knowledge=setup_knowledge.catalog(context.config, rid == DEFAULT),
         format={
             'workflow': 'mode=workflow 展示可用流程。指定 workflow=标识，answers 可预填已明确的普通文本和选项值。接入和授权留给本人。',
             'examples': list(EXAMPLES),
@@ -135,6 +145,8 @@ def inspect_setup(context, args):
             'delivery': 'internal 为内部处理。本人站内信工具 send_inbox_message 可用 autoTools 指定是否自动写入。self 绑定 selfTarget.accountId 和 ext_local_self_notice，group 绑定 groupTarget 和 ext_local_group_notice。不可提供 profile 或修改已授权目标。',
             'connect': 'guide 使用 connectionGuides 内可用的标识，prefill 按字段名传 choices 的标识或所示类型。目录值仅作显示名提示。connector 单独使用时展示手动接入入口。',
         })
+    if scoped:
+        result['sharedRecords'] = shared_records.visible(context.config, rid)
     if 'example' in args:
         path = Path(__file__).resolve().parents[1]/'examples'/(args['example']+'.json')
         result['example'] = json.loads(path.read_text('utf-8'))
@@ -148,6 +160,7 @@ def inspect_setup(context, args):
 
 def propose_setup(context, args):
     doc = _check(context, PROPOSE)
+    setup_roles.check_request(context, doc, args)
     return context.config.setup.preview(context.owner_session, context.thread_id, context.event['id'], doc, args)
 
 
@@ -270,6 +283,9 @@ class SetupReviews:
             item = self._load(thread)
             if not item:
                 return None
+            if ('team' in self.config.published_snapshot()
+                    and self.config.journal.target_for(item['event']) != getattr(secretary, 'target', None)):
+                return None
             status = item['state']
             if status=='ready' and self.config.read()['revision']!=item['revision']:
                 status='stale'
@@ -344,6 +360,7 @@ class SetupReviews:
             candidate, review = self.connections.open(doc, request)
         else:
             candidate, review = compile_request(doc, request, config=self.config)
+        setup_roles.bind(self.config, doc, candidate, review, event)
         duplicate = bool(review.get('schedule', {}).get('duplicate') or review.get('reused'))
         if candidate==doc and not duplicate:
             return dict(status='unchanged', revision=doc['revision'], note='配置已相同，无需再次保存')
@@ -483,6 +500,7 @@ class SetupReviews:
 
     def replace(self, item, base, request, candidate, review, *, reused=False):
         """切换接入、试配、修改与暂停时轮换凭据，旧选项卡无法确认新方案。"""
+        setup_roles.bind(self.config, base, candidate, review, item['event'])
         expected = digest(dict(candidate, revision=base['revision']+1)) if candidate else ''
         ident = secrets.token_hex(32)
         with self.config.journal.db() as db:
@@ -521,6 +539,7 @@ class SetupReviews:
                 raise ValueError('尚未保存的计划请直接放弃')
             pause = dict(mode='pause', baseRevision=base['revision'], ids=[sid])
             updated, _ = compile_request(base, pause)
+            setup_roles.bind(self.config, base, updated, before, item['event'])
             revision = self.config.save(updated)['revision']
             self._state(item, 'saved', revision)
             return dict(state='saved', savedRevision=revision)
@@ -550,6 +569,7 @@ class SetupReviews:
                 return dict(state='saved', stopped=True, savedRevision=item['saved'])
             ids = [s['id'] for s in before['subscriptions']]
             candidate, _ = compile_request(base, dict(baseRevision=base['revision'], mode='pause', ids=ids))
+            setup_roles.bind(self.config, base, candidate, before, item['event'])
             expected = digest(dict(candidate, revision=base['revision']+1))
             with self.config.journal.db() as db:
                 db.execute("UPDATE setup_reviews SET state='stopping', expected=? WHERE id=?", (expected, item['id']))
@@ -602,12 +622,14 @@ class SetupReviews:
                           (canonical(ids),)).fetchone():
                 raise busy
         chats = getattr(secretary, 'conversations', None)
-        sessions = chats.sessions.values() if chats else (secretary,)
+        # 移交只改变新事项。旧秘书的未结任务仍依赖原规则，只核对队列标识和状态。
+        sessions = chats.all_sessions() if chats else (secretary,)
         with self.config.journal.db() as journal:
-            # 各自命中 pending_delivery 和 review_delivery 两个已有的部分索引。
+            # 分开查询以复用各个状态的部分索引。暂停接单的事件还没有会话任务。
             if journal.execute("""SELECT 1 FROM (
                                    SELECT matches FROM inbox WHERE state IN ('pending','failed')
                                    UNION ALL SELECT matches FROM inbox WHERE state IN ('held','failed')
+                                   UNION ALL SELECT matches FROM inbox WHERE state='paused'
                                ) i, json_each(i.matches) m
                                WHERE m.value IN (SELECT value FROM json_each(?)) LIMIT 1""", (canonical(ids),)).fetchone():
                 raise busy
@@ -705,12 +727,14 @@ class SetupReviews:
             before = json.loads(item['preview'])
             if not candidate or review.get('blockers') or before.get('blockers'):
                 raise ValueError('请先完成所需接入或本机检查，再让秘书重新试配')
+            setup_roles.bind(self.config, base, candidate, review, item['event'])
             if (digest(dict(candidate,revision=base['revision']+1))!=item['expected']
                     or verified is not None and before['scope'] != review['scope']):
                 raise ConfigurationConflict('试配内容已变化，需重新确认')
             self._check_workflow_queue(secretary, review, base, candidate)
             self._state(item,'saving')
-            saved = self.config.save(candidate)
+            saved = (self.config.save(candidate, team_change=True) if 'team' in base
+                     else self.config.save(candidate))
             self._state(item,'saved',saved['revision'])
             self.connections.cancel(item['id'])
             return dict(state='saved', savedRevision=saved['revision'])

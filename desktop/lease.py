@@ -13,11 +13,14 @@ class InUse(RuntimeError):
 LOCK = '.secretary.lock'
 
 
-def plain(path):
+def plain(path, *, sqlite_temporary=False):
     info = path.lstat()
+    # Windows 上 SQLite 删除日志时，文件名可能仍可查而链接数已归零。仅允许临时普通文件。
+    deleting = sqlite_temporary and os.name == 'nt' and info.st_nlink == 0 and stat.S_ISREG(info.st_mode)
     if (stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or sqlite_temporary and not stat.S_ISREG(info.st_mode)
             or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
-            or stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+            or stat.S_ISREG(info.st_mode) and info.st_nlink != 1 and not deleting):
         raise ValueError('数据目录含链接或特殊文件，请先核对原件。')
     return info
 

@@ -15,11 +15,28 @@ async function refreshAccountNames(){
 let conversationRequest=0, conversationOptions=[], selectedConversations=new Map();
 let conversationPage=1, conversationPages=1, conversationTotal=0, conversationQuery='', conversationsLoading=false;
 let sourceKind='';
+// 同一个实例中，标签页各自选择秘书。整页生命周期固定请求身份，旧请求不能跟随切换。
+const roleSession=(()=>{
+  const instance=document.querySelector('meta[name="workspace-instance"]')?.content||'';
+  const key='secretary.tab.'+instance;
+  let roleId,tabId;
+  try{
+    roleId=sessionStorage.getItem(key);
+    // 多秘书工作台重载时续用本页的助手选择。新开和复制的页面分配独立标识。
+    const resume=sessionStorage.getItem(key+'.resume');
+    sessionStorage.removeItem(key+'.resume');
+    if(performance.getEntriesByType('navigation')[0]?.type==='reload'&&/^[a-f0-9]{32}$/.test(resume))tabId=resume;
+  }catch{}
+  if(!roleId)roleId='default';
+  return Object.freeze({key,roleId,tabId:tabId||crypto.randomUUID().replaceAll('-','')});
+})();
 async function api(path,body){
   const instance=document.querySelector('meta[name="workspace-instance"]')?.content;
   // 旧版不认识实例标识。新版页面也使用独立的写入协议标记，旧服务会拒绝它。
   const headers={'Content-Type':'application/json','X-Event-Config':instance?'2':'1'};
   if(instance)headers['X-Workspace-Instance']=instance;
+  headers['X-Secretary-Tab']=roleSession.tabId;
+  if(roleSession.roleId!=='default')headers['X-Secretary-Role']=roleSession.roleId;
   const response=await fetch('/api/'+path,body===undefined?{headers}:{method:'POST',headers,body:JSON.stringify(body)});
   if(instance&&(path!=='version'||body!==undefined)&&response.headers.get('X-Workspace-Instance')!==instance)
     throw new Error('工作台已重启，请刷新页面再继续。');
@@ -30,7 +47,7 @@ async function api(path,body){
 function toast(message,error=false){clearTimeout(toastTimer);$('#toast').textContent=message;$('#toast').className=error?'toast-error':'';$('#toast').hidden=false;toastTimer=setTimeout(()=>$('#toast').hidden=true,5000);}
 async function action(fn){try{await fn();}catch(error){toast(error.message,true);}}
 function showError(selector,error){$(selector).textContent=error?error.message:'';$(selector).hidden=!error;}
-function navigate(view){document.querySelectorAll('main>section').forEach(section=>section.hidden=section.id!=='view-'+view);document.querySelectorAll('nav button').forEach(button=>button.classList.toggle('active',button.dataset.view===view));$('#breadcrumb').textContent=({sources:'事件源','event-types':'事件类型',subscriptions:'事件订阅','secretary-chat':'秘书会话',secretary:'秘书配置',tools:'工具与授权',records:'知识记录',inbox:'站内信',version:'版本与更新'})[view];workspaceEnter(view);}
+function navigate(view){document.querySelectorAll('main>section').forEach(section=>section.hidden=section.id!=='view-'+view);document.querySelectorAll('nav button[data-view]').forEach(button=>button.classList.toggle('active',button.dataset.view===view));$('#breadcrumb').textContent=({sources:'事件源','event-types':'事件类型',subscriptions:'事件订阅','secretary-chat':'秘书会话',secretary:'秘书配置',tools:'工具与授权',records:'知识记录',inbox:'站内信',version:'版本与更新'})[view];workspaceEnter(view);}
 function formatTime(value){return value?new Date(value).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'尚未检查';}
 function renderConnection(){
   if(status.paused){
@@ -255,12 +272,13 @@ function editAccount(id){
   $('#account-title').textContent=account?'编辑账号':'添加账号';
   $('#account-dialog').showModal();
 }
-function currentEventRules(item){
-  return config.eventHandlingRules?.[item.type]??item.handlingRules;
+function currentEventRules(item,role=roleSession.roleId){
+  return role==='default'?(config.eventHandlingRules?.[item.type]??item.handlingRules):item.handlingRules;
 }
 function renderEventHandling(item){
   const sections=currentEventRules(item).map(({title,rules})=>'<h3>'+esc(title)+'</h3><ul>'+rules.map(rule=>'<li>'+esc(rule)+'</li>').join('')+'</ul>').join('');
-  return '<details class="event-schema event-handling"><summary>处理规则</summary>'+(sections||'<p class="muted">暂无处理规则</p>')+'</details>';
+  const scope=team.multiple()?' · '+esc(team.name()):'';
+  return '<details class="event-schema event-handling"><summary>处理规则'+scope+'</summary>'+(sections||'<p class="muted">暂无处理规则</p>')+'</details>';
 }
 let eventRulesDraft=null;
 function addEventRuleSection(section={title:'',rules:[]}){
@@ -275,9 +293,9 @@ function addEventRuleSection(section={title:'',rules:[]}){
 function editEventRules(type){
   const item=eventType(type);
   eventRulesDraft={type,revision:config.revision};
-  $('#event-rules-title').textContent='编辑处理规则 · '+item.name;
+  $('#event-rules-title').textContent='编辑处理规则 · '+item.name+(team.multiple()?' · 仅对'+team.name('default')+'生效':'');
   $('#event-rule-sections').replaceChildren();
-  currentEventRules(item).forEach(addEventRuleSection);
+  currentEventRules(item,'default').forEach(addEventRuleSection);
   showError('#event-rules-error',null);
   $('#event-rules-dialog').showModal();
 }
@@ -306,7 +324,8 @@ function renderEventTypes(scope=typeScope){
   const kinds={string:'文本',number:'数字',boolean:'布尔',object:'对象',array:'数组'};
   $('#event-type-list').innerHTML=eventTypes.filter(item=>connected.includes(item)===active).map(item=>{
     const count=config.subscriptions.filter(s=>s.match.type===item.type).length;
-    const actions=active?`<button type="button" data-edit-event-rules="${esc(item.type)}">编辑处理规则</button>${cmd(count+' 条订阅','byType',item.type)}`:cmd('接入事件源','connectType',item.type,'primary');
+    const edit=team.multiple()?'编辑'+team.name('default')+'的处理规则':'编辑处理规则';
+    const actions=active?`<button type="button" data-edit-event-rules="${esc(item.type)}">${esc(edit)}</button>${cmd(count+' 条订阅','byType',item.type)}`:cmd('接入事件源','connectType',item.type,'primary');
     return `<article class="sheet type-item" data-type="${esc(item.type)}">
       <header><div><h2>${esc(item.name)} ${pill(item.sourceName)}</h2><small>${esc(item.type)}</small></div>
       <div class="line">${cmd('示例','example',item.type,'quiet')}${actions}</div></header>

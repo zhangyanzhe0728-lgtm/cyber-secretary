@@ -22,8 +22,15 @@ def stored_receipt(ack, ident, target):
 def valid_receipt(manager, ack, event):
     """只有已投递且正文摘要一致的回执能用于授权。"""
     receipt = stored_receipt(ack, event.get('id'), event.get('data', {}).get('targetThreadId'))
-    return bool(receipt and receipt['status'] == 'queued'
-                and ack['message_hash'] == manager.report_digest(event['data']))
+    if not receipt or receipt['status'] != 'queued' or ack['message_hash'] != manager.report_digest(event['data']):
+        return False
+    if 'team' in manager.config.read():
+        try:
+            task = manager.bound_task(event['data']['taskId'])
+            return manager.report_belongs(task, event['id'])
+        except (KeyError, ValueError):
+            return False
+    return True
 
 
 def _origin(context):
@@ -86,13 +93,19 @@ class Trace:
             return {k: context[k] for k in ('callerJobId', 'ownerReplyTo', 'taskCycle') if k in context}
         return context
 
-    def path(self, task_id, ident, *, delivery):
+    def path(self, task_id, ident, *, delivery, granted_by=None):
         allow_transition = False
         parent = self.manager.secretary
         while ident:
             event = _read(parent, ident)
             if event['type'] != 'agent.report':
                 return (ident, *reversed(self.reports))
+            if ident == granted_by:
+                # A 的回报直接授权新事项 B。续办 B 仍要核实 A 的来路，
+                # 但不能越过这份派单，借用 A 更早的工具权限。
+                authorized = (ident, *reversed(self.reports))
+                self.path(event['data'].get('taskId'), ident, delivery=True)
+                return authorized
             if event['data'].get('taskId') != task_id and not allow_transition:
                 break
             task, context = self.hop('secretary', parent, event)

@@ -24,7 +24,7 @@ class ToolSession(WorkspaceSession, LocalSession):
         self.state = 'idle'
         self.lease = None
         # v0.5 已收的本人消息只允许按原文字权限运行，包含待恢复的收件和手动重试。
-        if hasattr(config, 'journal') and not self.meta('toolQueue'):
+        if hasattr(config, 'journal') and not self.meta('toolQueue') and '~' not in self.path.parent.name:
             with config.journal.db() as journal, self.db() as db:
                 historical = journal.execute("""SELECT id FROM inbox WHERE target=? AND type='owner.message'
                                                 AND state IN ('pending','failed')""", ('chat/' + engine.key,))
@@ -79,7 +79,8 @@ class ToolSession(WorkspaceSession, LocalSession):
 
     def _next_job(self, db):
         if self._workspace_enabled():
-            return super()._next_job(db)
+            job = super()._next_job(db)
+            return job if job and self.delegation_current(job) else None
         # v0.5 已入队的纯文字消息不依赖秘书开关，仍按原队列顺序处理。
         if self.identity_task_id == 'secretary' and db.execute(
                 """SELECT 1 FROM meta WHERE key GLOB 'text:*' AND value='1'
@@ -93,7 +94,7 @@ class ToolSession(WorkspaceSession, LocalSession):
     def check_send(self, job):
         if not self.owns_lock:
             raise ConnectionIssue('restricted')
-        if not self._workspace_enabled() and not (
+        if (not self._workspace_enabled() or not self.delegation_current(job)) and not (
                 self.identity_task_id == 'secretary' and self.meta('text:' + job['id']) == '1'):
             raise ConnectionIssue('disabled')
         if self.identity_task_id == 'secretary':
@@ -156,17 +157,18 @@ class ToolSession(WorkspaceSession, LocalSession):
                            (encoded(request), job['id']))
 
             def submitted(reserve=None):
-                if reserve is None:
+                if reserve is None and self.identity_task_id == 'secretary':
                     before_send()
                 else:
                     def check_and_reserve():
                         # 领取后可能等待队列写锁，取得锁后复查工作台的当前开关。
-                        if not self._workspace_enabled():
+                        if not self._workspace_enabled() or not self.delegation_current(job):
                             raise ConnectionIssue('disabled')
-                        reserve()
+                        if reserve is not None:
+                            reserve()
 
                     before_send(check_and_reserve)
-                    if not self._workspace_enabled():
+                    if not self._workspace_enabled() or not self.delegation_current(job):
                         raise RejectedRequest('disabled')
                 self.active_settings = settings
                 turn.started = True

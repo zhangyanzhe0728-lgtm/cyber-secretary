@@ -50,6 +50,8 @@ def allowed_while_paused(path, data):
     if path != '/api/workspace':
         return False
     op = data.get('op')
+    if op == 'team':
+        return data.get('action', 'list') == 'list'
     if op == 'inbox':
         if data.get('action') == 'open':
             data['action'] = 'view'
@@ -111,7 +113,8 @@ class Maintenance:
     def ready(self, server, config, chats, agents):
         self.server, self.config, self.chats, self.agents = server, config, chats, agents
         self.root = config.path.parent
-        chats.processor()
+        for hub in chats.roles.values():
+            hub.processor()
         info = summary(self.root, live=True)
         if 'expected' in self.state and info != self.state['expected']:
             raise ValueError('新程序读取的数据与原记录不一致。')
@@ -151,7 +154,8 @@ class Maintenance:
                     previous=previous, empty=empty, summary=info, backup=bool(state.get('backup')),
                     connections=self.connections() if self.paused else [],
                     directory=str(self.home), workspace=str(self.root),
-                    provider=self.chats.providers[self.chats.processor().provider].label)
+                    provider='、'.join(dict.fromkeys(h.providers[h.processor().provider].label
+                                                    for h in self.chats.roles.values())))
 
     def admit(self, path, data, instance):
         with self.gate:
@@ -185,11 +189,11 @@ class Maintenance:
     def idle(self):
         if self.paused and any(a.worker and a.worker.is_alive() for a, _ in self.requirements().values()):
             raise ValueError('正在核对接入账号，请稍后重试。')
-        if (self.chats.models.pending or any(
+        if (any(h.models.pending for h in self.chats.roles.values()) or any(
                 getattr(s, 'requests', None) or getattr(s, 'active', None) or getattr(s, 'turn_id', None)
                 or getattr(s, 'rebuild_state', {}).get('state') in ('pending', 'running')
                 or getattr(s.first_use, 'worker', None)
-                for s in self.chats.sessions.values())):
+                for s in self.chats.all_sessions())):
             raise ValueError('正在连接、处理或等待确认，请先回到原助手处理。')
         check_idle(self.root, live=True)
 
@@ -209,8 +213,8 @@ class Maintenance:
     def review_connection(self):
         check_origin(self.state)
         doc = self.config.read()
-        session = self.chats.processor(doc)
-        status = {}
+        sessions = {h.processor(doc).provider: h.processor(doc) for h in self.chats.roles.values()}
+        reviewed = []
         for key, (adapter, accounts) in self.requirements().items():
             if key not in self.verified:
                 raise ValueError('请先核对原有' + adapter.presentation['name'] + '账号。')
@@ -219,15 +223,16 @@ class Maintenance:
             except ValueError:
                 self.verified.discard(key)
                 raise
-        if doc['secretary']['enabled']:
+        for session in sessions.values() if doc['secretary']['enabled'] else ():
             access = session.first_use
             verify = getattr(access, 'check_for_resume', access.check_now)
             status = verify()
             if (status.get('phase') not in ('ready', 'chatgpt', 'apiKey', 'provider')
                     or status.get('quota') == 'limited' or status.get('disconnected')):
                 raise ValueError('原自动任务助手未就绪，请先核对连接或额度。')
-        return (doc['revision'], session.provider, status.get('phase'), status.get('attempt'),
-                status.get('plan'), status.get('identity'))
+            reviewed.append((session.provider, status.get('phase'), status.get('attempt'),
+                             status.get('plan'), status.get('identity')))
+        return (doc['revision'], tuple(reviewed), bool(reviewed) and all(item[-1] for item in reviewed))
 
     def handle(self, data, instance):
         if instance != self.instance:
@@ -318,6 +323,8 @@ class Maintenance:
         if action == 'previous' and self.state['previous']:
             self.idle()
             version = releases.bundle_info(version_path(self.home, self.state['previous']))['version']
+            if 'team' in self.config.read() and releases.version_tuple(version) < (0, 15, 0):
+                raise ValueError('该版本不支持秘书分工，已保留当前版本和所有数据。')
             return dict(version=version, ticket=self.offer('rollback'))
         if action == 'rollback':
             self.consume(action, data['ticket'])

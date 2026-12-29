@@ -111,17 +111,88 @@ def validate_workspace(root):
                         plain(item)
 
 
-def validate_history(root, *, live=False):
+def _early_history(db):
+    """早期单会话只有这七列，没有 meta、分工或独立助手目录。"""
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    return (tables == {'jobs'} and [r[1] for r in db.execute('PRAGMA table_info(jobs)')] ==
+            ['id', 'event', 'status', 'answer', 'error', 'turn_id', 'created_at'])
+
+
+def check_new_config(path):
+    """缺失配置和版本库，或改用错误文件名时，不能接管已有目录。"""
+    root = path.parent
+    if not root.exists():
+        return
+    used = any(p.name in ('conversations', 'agents', 'dingtalk-messages.sqlite3', 'records-index.sqlite3')
+               or p.name.endswith(('.mail.sqlite3', '.models.sqlite3', '.journal.sqlite3')) for p in root.iterdir())
+    if not used and os.path.lexists(root / 'secretary.sqlite3'):
+        with database(root / 'secretary.sqlite3', live=True) as db:
+            used = not _early_history(db)
+            if not used:
+                verify_queue_owner(db, 'secretary', legacy=True)
+    if used:
+        raise ValueError('工作台已有历史，不能新建配置或事件库。请核对配置文件名并恢复完整备份')
+
+
+def verify_queue_owner(db, target, *, legacy=False, initializing=False):
+    """认领前只接受原版默认队列，或从未发布且没有任何用户记录的新连接。"""
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    metadata = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('secretaryTarget','taskOwner')")) if 'meta' in tables else {}
+    if 'taskOwner' in metadata or ('jobs' in tables and db.execute(
+            'SELECT 1 FROM jobs WHERE id=? LIMIT 1', (hashlib.sha256(b'initial').hexdigest(),)).fetchone()):
+        raise ValueError('秘书会话目录中出现受托事项库，请恢复完整工作台')
+    if 'secretaryTarget' in metadata:
+        if metadata['secretaryTarget'] != target:
+            raise ValueError('历史队列与原秘书或执行助手不一致，请核对备份')
+    elif not initializing and (not legacy or ('meta' not in tables and (target != 'secretary' or not _early_history(db)))):
+        raise ValueError('历史会话缺少归属标识，请核对工作台备份')
+    if initializing:
+        # 归属正确也不能重启未发布连接中的旧任务。只允许空表和新会话的初始化元数据。
+        old_model = legacy and re.fullmatch(r'chat/(?:api|text)_[a-f0-9]{24}', target)
+        for table in tables:
+            if table == 'meta' and 'secretaryTarget' in metadata:
+                if db.execute("""SELECT 1 FROM meta WHERE key NOT IN
+                              ('secretaryTarget','threadId','ownerSelection','toolQueue') LIMIT 1""").fetchone():
+                    raise ValueError('未完成初始化的会话已含记录，不能自动认领')
+            elif table == 'meta' and old_model and 'jobs' in tables:
+                # v0.14 的本地会话可在 queue_ready 前留下随机标识，但不能有历史或原生线程。
+                values = dict(db.execute('SELECT key,value FROM meta'))
+                if values and (set(values) - {'threadId', 'toolQueue'} or values.get('toolQueue', '1') != '1'
+                               or not re.fullmatch('chat-[a-f0-9]{32}', str(values.get('threadId')))):
+                    raise ValueError('未完成初始化的会话已含记录，不能自动认领')
+            elif not table.startswith('sqlite_') and db.execute(
+                    'SELECT 1 FROM "' + table.replace('"', '""') + '" LIMIT 1').fetchone():
+                raise ValueError('未完成初始化的会话已含记录，不能自动认领')
+    if 'jobs' not in tables and not initializing:
+        raise ValueError('历史会话记录缺失，请核对工作台备份')
+
+
+def check_detached_roles(root, roles, *, live):
+    """创建中断可留下空目录。旧配置不能使其他秘书的真实历史从工作台中消失。"""
+    for queue in (root / 'conversations').glob('*~*/secretary.sqlite3'):
+        key = queue.parent.name
+        if key.partition('~')[0] not in roles:
+            with database(queue, live=live) as db:
+                verify_queue_owner(db, 'chat/' + key, initializing=True)
+
+
+def validate_history(root, *, live=False, config_path=None):
     """缺少历史库时不能让构造函数创建空表，特别是会重新补发首次请求的受托会话。"""
     validate_workspace(root)
-    plain(root / 'config.json')
-    cfg = json.loads((root / 'config.json').read_text('utf-8'))
-    for rel, table in (('config.journal.sqlite3', 'versions'), ('config.mail.sqlite3', 'letters'),
-                       ('dingtalk-messages.sqlite3', 'replies'), ('secretary.sqlite3', 'jobs'),
-                       ('conversations/codebuddy/secretary.sqlite3', 'jobs')):
+    path = config_path or root / 'config.json'
+    plain(path)
+    cfg = json.loads(path.read_text('utf-8'))
+    ledger = path.with_suffix('.journal.sqlite3')
+    for location, table in ((ledger, 'versions'), (path.with_suffix('.mail.sqlite3'), 'letters'),
+                            (root / 'dingtalk-messages.sqlite3', 'replies')):
+        with database(location, live=live) as db:
+            if not db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone() and table == 'versions' and 'team' in cfg:
+                raise ValueError('工作台分工缺少原版本记录，请核对完整备份')
+    for rel, target in (('secretary.sqlite3', 'secretary'),
+                        ('conversations/codebuddy/secretary.sqlite3', 'chat/codebuddy')):
         with database(root / rel, live=live) as db:
-            db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
-    models = root / 'config.models.sqlite3'
+            verify_queue_owner(db, target, legacy='team' not in cfg)
+    models = path.with_suffix('.models.sqlite3')
     profiles, creating = set(), set()
     if models.exists():
         with database(models, live=live) as db:
@@ -132,33 +203,134 @@ def validate_history(root, *, live=False):
         return isinstance(key, str) and re.fullmatch(r'(api|text)_[a-f0-9]{24}', key)
 
     queues = {p.name for p in (root / 'conversations').iterdir() if model(p.name)}
+    children = {p.name.partition('~')[2] for p in (root / 'conversations').glob('*~*')
+                if model(p.name.partition('~')[2])}
     provider = cfg.get('automationProvider')
-    if (queues - profiles or profiles - queues - creating or (model(provider) and provider not in profiles - creating)
+    if ((queues | children) - profiles or profiles - queues - creating or (model(provider) and provider not in profiles - creating)
             or any(not model(key) for key in profiles)):
         raise ValueError('模型连接与历史会话不一致，请核对原工作台。')
     for key in profiles - creating:
         with database(root / 'conversations' / key / 'secretary.sqlite3', live=live) as db:
-            db.execute('SELECT 1 FROM jobs LIMIT 1').fetchone()
-    validate_assignments(root, live=live, valid_provider=lambda key: not model(key) or key in profiles - creating)
+            verify_queue_owner(db, 'chat/' + key, legacy='team' not in cfg)
+    roles = {'default'}
+    if 'team' in cfg:
+        from sessions.roles import validate_team, target_for
+        from sessions.agent_cli import registered
+        validate_team(cfg)
+        roles = {item['id'] for item in cfg['team']['roles']}
+        assistants = {cli.key for cli in registered()} | (profiles - creating)
+        if any(item['automationProvider'] not in assistants for item in cfg['team']['roles']):
+            raise ValueError('缺少原秘书的自动任务连接，请核对备份')
+        for rid in roles - {'default'}:
+            for key in assistants:
+                target = target_for(rid, key)
+                with database(root / 'conversations' / target[5:] / 'secretary.sqlite3', live=live) as db:
+                    verify_queue_owner(db, target)
+        with database(ledger, live=live) as db:
+            for rid, in db.execute('SELECT DISTINCT role FROM event_roles WHERE role IS NOT NULL'):
+                if rid not in roles:
+                    raise ValueError('分工记录引用了缺失的秘书，请核对工作台')
+    check_detached_roles(root, roles, live=live)
+    validate_assignments(root, live=live, valid_provider=lambda key: not model(key) or key in profiles - creating,
+                         valid_role=roles.__contains__, legacy='team' not in cfg)
 
 
-def validate_assignments(root, *, live=False, valid_provider=None):
+def _legacy_initial(db, tables, occupied, settings, initial):
+    """v0.14 先写本地线程及首条消息，再清除创建标记，最后才启用工作线程。"""
+    if ('_role' in settings or not initial or not all(isinstance(value, str) and value for value in initial)
+            or tables != {'meta', 'jobs', 'archives', 'turn_guidance'} or occupied - {'meta', 'jobs'}):
+        return False
+    provider = settings.get('_provider')
+    if provider is None:
+        if 'meta' in occupied:  # 原生 Codex 在启动前不会有线程。
+            return False
+    else:
+        meta = dict(db.execute('SELECT key,value FROM meta'))
+        if (not isinstance(provider, str) or not re.fullmatch('codebuddy|api_[a-f0-9]{24}', provider)
+                or set(meta) != {'threadId'} or not re.fullmatch('chat-[a-f0-9]{32}', str(meta['threadId']))):
+            return False
+    if 'jobs' not in occupied:
+        return True
+    jobs = db.execute('''SELECT id,status,turn_id,queue_version,answer,error,steps,timeline,execution_config,event
+                         FROM jobs LIMIT 2''').fetchall()
+    key = hashlib.sha256(b'initial').hexdigest()
+    if len(jobs) != 1 or jobs[0][:-1] != (key, 'pending', None, 0, '', '', '[]', '[]', None):
+        return False
+    event = json.loads(jobs[0][-1])
+    stamp = event.get('occurredAt') if isinstance(event, dict) else None
+    data = dict(message=initial[0], callerJobId=initial[1], taskCycle=1)
+    if settings.get('_subscriptionOnly'):
+        data['subscriptionRequest'] = True
+    # 不从不完整的工作台推断其他授权信息。正文、来源、派单和轮次均须与事项索引一致。
+    expected = dict(id=key, type='agent.message', sourceId='secretary', occurredAt=stamp, receivedAt=stamp, data=data)
+    return (isinstance(stamp, str) and bool(stamp)
+            and json.dumps(event, sort_keys=True) == json.dumps(expected, sort_keys=True))
+
+
+def verify_task_owner(db, ident, settings, *, creating=False, initial=None):
+    """持久队列必须与事项及其原秘书、原助手一起恢复。旧版只存在默认秘书。"""
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    metadata = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('secretaryTarget','taskOwner')")) if 'meta' in tables else {}
+    if 'secretaryTarget' in metadata:
+        raise ValueError('受托事项不能使用秘书会话目录')
+    expected = [ident, settings.get('_role', 'default'), settings.get('_provider')]
+    if 'taskOwner' in metadata:
+        if json.loads(metadata['taskOwner']) != expected:
+            raise ValueError('受托队列与原事项、秘书或助手不匹配，请核对工作台备份')
+    elif creating:
+        # 首次建库中断时可能只留下空文件或部分空表，不能把已有线程认领为新事项。
+        occupied = {table for table in tables if not table.startswith('sqlite_') and db.execute(
+            'SELECT 1 FROM "' + table.replace('"', '""') + '" LIMIT 1').fetchone()}
+        if not occupied:
+            return None
+        if not _legacy_initial(db, tables, occupied, settings, initial):
+            raise ValueError('未完成初始化的受托会话已含记录，不能自动认领')
+    elif '_role' in settings:
+        raise ValueError('受托队列缺少原秘书的归属记录，请核对工作台备份')
+    if not {'meta', 'jobs'} <= tables:
+        raise ValueError('受托事项缺少原始请求，已阻止自动重发。')
+    if creating and db.execute("SELECT 1 FROM jobs WHERE id<>? OR status<>'pending' LIMIT 1",
+                               (hashlib.sha256(b'initial').hexdigest(),)).fetchone():
+        raise ValueError('未完成初始化的受托队列已有其他轮次或执行记录，请核对工作台备份')
+    return expected
+
+
+def validate_assignments(root, *, live=False, valid_provider=None, valid_role=None, legacy=True):
     """启动任何会话前先核对受托队列。源码用户的配置文件名可以自定。"""
     with database(root / 'agents' / 'tasks.sqlite3', live=live) as db:
         new_tasks = set()
-        if 'creating_queue' in {r[1] for r in db.execute('PRAGMA table_info(tasks)')}:
+        columns = {r[1] for r in db.execute('PRAGMA table_info(tasks)')}
+        if 'creating_queue' in columns:
             new_tasks = {row[0] for row in db.execute('SELECT id FROM tasks WHERE creating_queue=1')}
-        tasks = list(db.execute('''SELECT t.id,t.message,t.settings,t.cycle,c.receipt FROM tasks t
+        caller = 't.caller_id' if 'caller_id' in columns else "'secretary'"
+        origin = 't.caller_job_id' if 'caller_job_id' in columns else 'NULL'
+        tasks = list(db.execute(f'''SELECT t.id,t.message,t.settings,t.cycle,c.receipt,{caller},{origin} FROM tasks t
                       LEFT JOIN task_completions c ON c.task_id=t.id AND c.cycle=t.cycle'''))
-    for ident, message, settings, cycle, receipt in tasks:
-        provider = json.loads(settings).get('_provider')
-        if not re.fullmatch('[a-f0-9]{32}', ident) or (valid_provider and not valid_provider(provider)):
+    settings_by_id = {row[0]:json.loads(row[2]) for row in tasks}
+    for ident, message, _, cycle, receipt, caller, origin in tasks:
+        settings = settings_by_id[ident]
+        role, provider = settings.get('_role', 'default'), settings.get('_provider')
+        if (not re.fullmatch('[a-f0-9]{32}', ident) or (valid_provider and not valid_provider(provider))
+                or not isinstance(role, str) or not re.fullmatch('default|r[a-f0-9]{16}', role)
+                or (valid_role and not valid_role(role))):
             raise ValueError('受托事项的会话标识或连接不完整，请先核对原工作台。')
-        if ident in new_tasks and cycle == 1 and receipt is None:
-            continue  # 尚未第一次启动工作线程，恢复首次入队不会重放已执行的请求。
-        with database(root / 'agents' / ident / 'secretary.sqlite3', live=live) as db:
+        if caller != 'secretary':
+            parent = settings_by_id.get(caller)
+            if (parent is None or caller == ident or parent.get('_role', 'default') != role
+                    or parent.get('_provider') != provider):
+                raise ValueError('下级事项与原秘书或助手不一致，请核对工作台备份')
+        creating = ident in new_tasks and cycle == 1 and receipt is None
+        path = root / 'agents' / ident / 'secretary.sqlite3'
+        if creating and not os.path.lexists(path):
+            continue
+        with database(path, live=live) as db:
+            initial = (message, origin) if creating and legacy else None
+            if verify_task_owner(db, ident, settings, creating=creating, initial=initial) is None:
+                continue
             job = db.execute('SELECT event FROM jobs WHERE id=?',
                              (hashlib.sha256(b'initial').hexdigest(),)).fetchone()
+            if creating and not job:
+                continue  # 原事项已绑定，尚未入队，也未启动工作线程。
             if not job or json.loads(job[0])['data']['message'] != message:
                 raise ValueError('受托事项缺少原始请求，已阻止自动重发。')
             if receipt is not None:

@@ -3,7 +3,7 @@ import json
 import secrets
 
 from events import adapters
-from events.impl.dingtalk import MESSAGE_RECEIVED
+from events.impl.dingtalk import MESSAGE_RECEIVED, MESSAGE_REACTION
 from events.impl.inbox import RESPONDED
 from events.registry import ToolRefused
 from events.routing import evaluate
@@ -151,7 +151,7 @@ def _unique_target(doc, event, project, matched):
             raise ToolRefused('同一消息可以指向多个项目，请在正文提供唯一的合并请求完整链接')
 
 
-def _authority(context, args):
+def _authority(context, args, tool):
     config, event = context.config, context.event
     matches = [s for s in context.subscriptions if args.get('subscriptionId', s['id']) == s['id']]
     if not matches or not event or context.task or context.report:
@@ -161,19 +161,20 @@ def _authority(context, args):
     sub = matches[0]
     doc = config.read()
     binding = sub.get('caseBinding')
+    from sessions.dispatch import approved
     if (not binding or not doc['secretary']['enabled'] or not sub['enabled'] or sub not in doc['subscriptions']
             or not set(LOCAL).issubset(doc.get('extensions', {}).get('local', ()))
+            or sub not in approved(config, event, tool, document=doc, role_id=context.role_id)
             or event['sourceId'] != sub['match']['sourceId'] or event['type'] != sub['match']['type']):
         raise PermissionError('事项范围、权限或规则已变更，请核对原订阅')
     with config.journal.db() as db:
-        row = db.execute("""SELECT i.revision,i.matches FROM inbox i WHERE i.id=? AND i.source=? AND i.type=?
+        row = db.execute("""SELECT i.revision,i.matches,i.trace FROM inbox i WHERE i.id=? AND i.source=? AND i.type=?
                             AND EXISTS (SELECT 1 FROM lookups WHERE id=i.id)""",
                          (event['id'],event['sourceId'],event['type'])).fetchone()
     if not row:
         raise PermissionError('请先查询本轮事件规则')
     original = config.journal.revision(row['revision'])
-    matched = set(json.loads(row['matches']))
-    if sub['id'] not in matched or sub not in original['subscriptions']:
+    if sub['id'] not in json.loads(row['matches']) or sub not in original['subscriptions']:
         raise PermissionError('找不到原订阅授权')
     validate(doc, sub)
     parent = sub
@@ -183,14 +184,15 @@ def _authority(context, args):
             raise PermissionError('原事项订阅已暂停或调整')
     project = _source(doc, binding['sourceId']) if binding['kind'] == 'gitlab' else None
     if project:
-        # 只核对这次事件实际命中的订阅。编辑筛选条件或手工启用旧订阅时也不能重复处理。
+        # 分配后 matches 只含所选规则。资源消歧仍须核对收件时的全部命中，不能据此增加授权。
+        matched = {item['id'] for item in json.loads(row['trace']) if item['hit']}
         for other in original['subscriptions']:
             target = other.get('caseBinding', {})
             if (other['id'] != sub['id'] and other['id'] in matched and target.get('kind') == 'gitlab'
                     and target['purpose'] == binding['purpose'] and target['sourceId'] == project['id']):
                 raise ToolRefused('同一资源命中了多条相同用途的订阅，请先核对筛选条件和读取授权')
-    if project and event['type'] == MESSAGE_RECEIVED:
-        _unique_target(original, event, project, matched)
+        if event['type'] == MESSAGE_RECEIVED:
+            _unique_target(original, event, project, matched)
     revision = doc['revision']
 
     def guard():
@@ -208,6 +210,41 @@ def _locate(event, binding, project):
     if binding['kind'] == 'response':
         return event['data']['caseKey']
     return event['id']
+
+
+def needs_binding(event, matches):
+    return bool(matches) and (event['type'] == RESPONDED
+        or event['type'] == MESSAGE_REACTION and bool(event['data'].get('originEventId'))
+        or any(s.get('caseBinding', {}).get('kind') == 'gitlab' for s in matches))
+
+
+def verified_origin(journal, event, doc):
+    if event['type'] == MESSAGE_REACTION and event['data'].get('originEventId'):
+        from .dingtalk_reactions import verified_reply_origin
+        return verified_reply_origin(journal, event, doc)
+
+
+def bound_resources(event, doc, matches):
+    """只对跨事件且由接入核定的资源复用原事项。按独立事件建信的流程通过回执续接。"""
+    checked_message = False
+    for sub in matches:
+        binding = sub.get('caseBinding', {})
+        if binding.get('kind') != 'gitlab':
+            continue
+        try:
+            project = _source(doc, binding['sourceId'])
+            key = _locate(event, binding, project)
+        except (ValueError, KeyError, TypeError):
+            # 尚不能定位时不推测归属。工具再次核对时会给出原有的拒绝原因。
+            continue
+        if event['type'] == MESSAGE_RECEIVED and not checked_message:
+            # 同一条消息要先在全部命中项目和重叠接收范围内消歧。选人不能建立项目关联。
+            try:
+                _unique_target(doc, event, project, {s['id'] for s in matches})
+            except (ValueError, KeyError, TypeError):
+                return
+            checked_message = True
+        yield sub['id'], binding['purpose'], key
 
 
 def _issue(config, event, sub, facts):
@@ -242,11 +279,11 @@ def read_case(context, args):
     if not isinstance(args,dict) or set(args) - {'subscriptionId'}:
         raise ValueError('只能核对当前事件对应的事项')
     config, event = context.config, context.event
-    sub, parent, project, guard = _authority(context, args)
+    sub, parent, project, guard = _authority(context, args, NAMES[0])
     binding = sub['caseBinding']
     key = _locate(event, binding, project)
     reply = event if binding['kind'] == 'response' else None
-    current = threads.read(config.mailbox, parent['id'], binding['purpose'], key, event=reply)
+    current = threads.read(config.mailbox, parent['id'], binding['purpose'], key, event=reply, origin=event['id'])
     result = dict(subscriptionId=sub['id'], case=current, canComplete=False, duplicate=False)
     if reply:
         if not current:
@@ -271,12 +308,12 @@ def read_case(context, args):
         # working 也可能只是缺少业务背景。同版本只在技术证据由缺失变为完整时允许更新。
         previous = current and current['resourceVersion']
         if previous == resource['version'] or (not resource['complete'] and previous == _INCOMPLETE + resource['version']):
-            _authority(context, args)
+            _authority(context, args, NAMES[0])
             return dict(result, duplicate=True, status='existing')
         result['resource'] = resource
     with config.lock:
         guard()
-        _authority(context, args)
+        _authority(context, args, NAMES[0])
         result['receipt'] = _issue(config, event, sub, dict(
             expected=current['version'] if current else '', key=key, revision=guard(),
             confirmLabel=current['confirmLabel'] if reply else binding.get('confirmLabel', ''),
@@ -292,7 +329,7 @@ def update_case(context, args):
             or args['state'] not in ('attention','working','done')):
         raise ValueError('请提供本轮核对凭据、标题、正文和处理状态')
     config, event = context.config, context.event
-    sub, parent, project, guard = _authority(context, args)
+    sub, parent, project, guard = _authority(context, args, NAMES[1])
     binding = sub['caseBinding']
     key = _locate(event, binding, project)
     facts = _facts(config, event, sub, args['receipt'])
@@ -307,7 +344,7 @@ def update_case(context, args):
     stable = event['data']['responseId'] if reply else event['id']
     with config.lock:
         guard()
-        _authority(context, args)
+        _authority(context, args, NAMES[1])
         if _facts(config, event, sub, args['receipt']) != facts:
             raise PermissionError('核对凭据已变化')
         return threads.write(config.mailbox, parent['id'], event['id'], parent.get('name') or parent['id'],

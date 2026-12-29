@@ -259,6 +259,10 @@ class Workspace(unittest.TestCase):
         queue = self.data / 'agents' / task / 'secretary.sqlite3'
         queue.parent.mkdir()
         shutil.copyfile(self.data / 'secretary.sqlite3', queue)
+        with self.assertRaisesRegex(ValueError, '秘书会话目录'):
+            storage.check_idle(self.data)
+        with closing(sqlite3.connect(queue)) as db, db:
+            db.execute("DELETE FROM meta WHERE key='secretaryTarget'")  # 兼容缺少身份字段的旧版受托队列
         with self.assertRaisesRegex(ValueError, '原始请求'):
             storage.check_idle(self.data)
         with closing(sqlite3.connect(queue)) as db, db:
@@ -292,10 +296,14 @@ class Workspace(unittest.TestCase):
         other.primary.close()
         storage.validate_history(self.data)
         queue = self.data / 'conversations' / key / 'secretary.sqlite3'
+        original = queue.read_bytes()
         queue.unlink()
         with self.assertRaises(FileNotFoundError):
             storage.validate_history(self.data)
         shutil.copyfile(self.data / 'secretary.sqlite3', queue)
+        with self.assertRaisesRegex(ValueError, '历史队列'):
+            storage.validate_history(self.data)
+        queue.write_bytes(original)
         with self.tasks.db() as db:
             db.execute("""INSERT INTO tasks(id,tool_id,request_key,project,message,settings,tool_name,title,created_at,creating_queue)
                           VALUES(?,'tool','key','','original','{}','','','now',1)""", ('b'*32,))
@@ -306,6 +314,46 @@ class Workspace(unittest.TestCase):
             db.execute('UPDATE tasks SET creating_queue=0')
         with self.assertRaises(FileNotFoundError):
             storage.validate_history(self.data)
+
+    def test_team_transition_defers_unfinished_sensitive_work_and_protects_rollback(self):
+        from web.workspace import workspace
+        from configuration import ConfigurationConflict
+        self.tasks.secretary = self.chats.primary
+        before = self.cfg.read()
+        request = dict(op='team', action='save', roleId='', name='新秘书', instructions='',
+                       automationProvider='codex', paused=False, revision=before['revision'])
+        def create():
+            with patch.object(self.chats.primary.first_use, 'handle', return_value={'phase':'ready'}):
+                return workspace(request, self.cfg, self.chats.primary, self.tasks, None)
+        with self.tasks.db() as db:
+            db.execute("""INSERT INTO tasks(id,tool_id,request_key,project,message,settings,tool_name,title,created_at)
+                          VALUES(?,'tool','key','root','sample',?,'','','now')""",
+                       ('a'*32, json.dumps({'cwd': str(self.data.parent)})))
+        with self.assertRaisesRegex(PermissionError, '重叠'):
+            create()
+        self.assertEqual(self.cfg.read(), before)
+        with self.tasks.db() as db:
+            db.execute('DELETE FROM tasks')
+        with self.chats.primary.db() as db:
+            db.execute("INSERT INTO jobs(id,event,status,created_at) VALUES('original','{}','running','now')")
+        with self.assertRaises(ConfigurationConflict):
+            create()
+        self.assertEqual(self.cfg.read(), before)
+        with self.chats.primary.db() as db:
+            db.execute("UPDATE jobs SET status='completed'")
+        rid = create()['savedId']
+        self.assertIn(rid, self.chats.roles)
+        with self.chats.primary.db() as db:
+            self.assertEqual(db.execute('SELECT id FROM jobs').fetchall()[0][0], 'original')
+        self.initialize()
+        self.current['previous'] = 'build-aaaaaaaa'
+        with patch.object(launcher, 'version_path', return_value=self.folder), \
+                patch.object(launcher, 'bundle_info', return_value={'version':'0.14.0'}), \
+                patch.object(launcher, 'snapshot') as snapshot:
+            with self.assertRaisesRegex(ValueError, '分工'):
+                launcher.plan(self.home, self.current, {'action':'rollback'})
+            snapshot.assert_not_called()
+        storage.validate_history(self.active)
 
     def test_reopening_legacy_workspace_before_activation_cannot_start_imported_tasks(self):
         self.initialize()
@@ -391,6 +439,8 @@ class Workspace(unittest.TestCase):
         queue = self.active / 'conversations' / key / 'secretary.sqlite3'
         queue.parent.mkdir()
         shutil.copyfile(self.data / 'secretary.sqlite3', queue)
+        with closing(sqlite3.connect(queue)) as db, db:
+            db.execute("UPDATE meta SET value=? WHERE key='secretaryTarget'", ('chat/' + key,))
         launcher.checked_data(self.home, self.current)
         (self.active / 'dingtalk-messages.sqlite3').unlink()
         with self.assertRaises(FileNotFoundError):

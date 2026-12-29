@@ -16,7 +16,12 @@ def handle(config, secretary, args):
     chats = getattr(secretary, 'conversations', None)
 
     def status(ident):
-        session = chats.for_job(ident) if chats else secretary
+        if chats:
+            # 本机已保存但尚未成功路由的回执没有会话。保留详情和原信重试入口。
+            with config.journal.db() as db:
+                if not db.execute('SELECT 1 FROM inbox WHERE id=?', (ident,)).fetchone():
+                    return None
+        session = chats.for_job(ident, any_role=True) if chats else secretary
         with session.db() as db:
             return db.execute('SELECT status,turn_id,queue_version FROM jobs WHERE id=?', (ident,)).fetchone()
 

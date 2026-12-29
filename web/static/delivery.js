@@ -12,8 +12,11 @@
     absent:['收到时没有这条对应订阅','当时没有记录到这条订阅匹配此来源和事件类型。请核对订阅生效时间。'],
     disabled:['收到时订阅已停用','这条订阅没有触发处理。当前的启用状态不会改变过去的记录。'],
     miss:['已收到，但没有匹配这条订阅','可以查看当时的条件，和当前配置对照。'],
+    notSelected:['命中这条订阅，本次未选用','本次处理没有使用这条订阅。请在原事件中核对实际处理和交付回执。'],
     unmatched:['没有匹配到已启用的订阅','事件已保存，没有投递给助手。可在处理记录里核对当时的匹配结果。'],
     held:['多条订阅的交付范围有冲突','尚未入队。请在事件链路中确认仅内部处理或忽略。'],
+    roleConflict:['等待分配负责秘书','同一事件涉及不同秘书或助手，目前尚未派单。'],
+    rolePaused:['负责秘书已暂停接单','这件事尚未入队。恢复接单后仍交给原秘书。'],
     linked:['事件已关联','请查看原始记录，关联本身不能证明交付。'],
     dismissed:['本次投递已取消','已忽略或投递前提已失效，请查看事件链路。'],
     routing:['已接收，正在等待投递','暂时没有入队凭据。稍后刷新，避免重复提交。'],
@@ -60,15 +63,15 @@
     const {event:e,result:r,job:j,letters=[],receipts=[]}=info;
     if(!e||r==='historical'||e.state==='expired'||!e.revision)return '';
     const step=(label,cls='')=>'<li class="'+cls+'"><b aria-hidden="true">'+(cls==='passed'?'✓':cls?'!':'–')+'</b>'+esc(label)+'</li>';
-    const matched=e.matches.length>0&&!['miss','unmatched','absent','disabled'].includes(r);
-    const waiting={queued:'排队中',authorize:'等你确认',answer:'等你回答',revoked:'授权变更',running:'处理中',held:'有冲突',
-      routeFailed:'投递异常',routing:'待投递',unverified:'待核对',failed:'处理失败',uncertain:'结果未知',stopped:'已停止',skipped:'已跳过',dismissed:'已取消',linked:'已关联'};
+    const matched=r==='notSelected'||e.matches.length>0&&!['miss','unmatched','absent','disabled'].includes(r);
+    const waiting={queued:'排队中',authorize:'等你确认',answer:'等你回答',revoked:'授权变更',running:'处理中',held:'有冲突',roleConflict:'待分配',rolePaused:'已暂停',
+      notSelected:'未选用',routeFailed:'投递异常',routing:'待投递',unverified:'待核对',failed:'处理失败',uncertain:'结果未知',stopped:'已停止',skipped:'已跳过',dismissed:'已取消',linked:'已关联'};
     const phase=waiting[r]||({running:'处理中',completed:'本轮结束',pending:'排队中',failed:'处理失败',uncertain:'结果未知'})[j?.status]||'待核对';
     const delivered=letters.length||receipts.some(m=>['success','delivered','sent'].includes(m.status));
     const trouble=receipts.some(m=>!['success','delivered','sent'].includes(m.status));
     const last=r==='unknown'?'送达未知':trouble?'交付异常':r==='shared'?'待核对':
       r==='partial'?'部分有回执':r==='declined'?'未获批准':delivered?(letters.length?'已写信':'有回执'):
-      !matched?'未触发':['queued','running','routing','authorize','answer'].includes(r)?'待交付':'无凭据';
+      !matched||r==='notSelected'?'未触发':['queued','running','routing','authorize','answer'].includes(r)?'待交付':'无凭据';
     return '<ol class="check-path" aria-label="处理进度">'+step('已接收','passed')+
       step(matched?'已匹配':r==='disabled'?'已停用':'未匹配',matched?'passed':'current')+
       (matched?step(phase,waiting[r]?'current':j?.status==='completed'?'passed':''):step('未处理'))+
@@ -81,7 +84,7 @@
     const {event:e,job:j,attempt,lookup,receipts=[],letters=[],reports=[]}=info;
     if(!e)return '';
     const row=(at,text)=>'<li>'+(at?'<time>'+esc(friendly(at))+'</time>':'')+'<span>'+esc(text)+'</span></li>';
-    const lines=[row(e.received,'收件 · '+(e.state==='expired'?'明细已过期':stateNames[e.state]||e.state))];
+    const lines=[row(e.received,'收件 · '+(info.result==='notSelected'?'本次未选用这条订阅':e.roleConflict?'待分配':e.state==='expired'?'明细已过期':stateNames[e.state]||e.state))];
     if(j)lines.push(row(j.at,providerLabel(j.provider)+' 入队 · '+(stateNames[j.status]||j.status)+(j.archived?' · 已归档':'')));
     if(lookup)lines.push(row(lookup+'Z','已读取本轮规则'));
     if(attempt)lines.push(row(attempt.at+'Z','最近一次实际调用 · '+(stateNames[attempt.state]||attempt.state)));
@@ -100,6 +103,8 @@
       actions.push(version?'<span data-mail-version="'+esc(version)+'">'+button+'</span>':button);
     };
     if(['offline','empty','paused','missing'].includes(r)&&sub)add('查看事件源','checkSource',sub.match.sourceId);
+    if(r==='roleConflict')add('分配本次事项','teamResolve',e.id);
+    if(r==='rolePaused')add('查看分工设置','teamSettings',e.roleId);
     if(['held','routeFailed','unmatched','unknown','partial','deliveryFailed','historical','linked','unverified'].includes(r))add('核对事件链路','mailTrace',e.id);
     const fromLetter=!$('#view-inbox').hidden&&!sub;
     const showLetters=()=>letters.forEach((l,i)=>add('打开站内信'+(letters.length>1?' '+(i+1):'')+
@@ -108,9 +113,10 @@
     if(j?.link?.provider){
       const change=j.provider!==conversation.provider&&(j.request||j.status!=='running');
       const label=({authorize:'去确认',revoked:'核对授权',answer:'去回答'})[r]||'查看原任务';
-      add(change?'切到 '+providerLabel(j.provider)+' 核对':label,'checkJob',e.id);
+      add(e.roleId&&e.roleId!==roleSession.roleId?'切到'+team.name(e.roleId)+'核对':
+        change?'切到 '+providerLabel(j.provider)+' 核对':label,'checkJob',e.id);
     }
-    if(j?.task)add('查看上级事项','task',j.task);
+    if(j?.task)add('查看上级事项',e.roleId&&e.roleId!==roleSession.roleId?'checkTask':'task',j.task);
     if(r!=='inbox'||fromLetter)showLetters();
     if(!sub&&e){
       for(const key of e.matches){
@@ -134,6 +140,8 @@
   }
   function render(state,info,live){
     const {event:e,job:j}=info,sub=state.sub,preview=j?.preview;
+    if(e?.roleConflict&&info.result==='held')info.result='roleConflict';
+    if(e?.state==='paused'&&(!sub||e.matches.includes(sub.id)))info.result='rolePaused';
     const source=sourceBy(sub?.match.sourceId||e?.source);
     const conn=source&&live?.appliedRevision===state.revision?live.sources?.[source.id]:null;
     if(info.result==='empty'&&!state.before){
@@ -143,11 +151,11 @@
     const [title,hint]=resultText[info.result],hit=e?.subscription;
     const fail=hit?.enabled&&!hit.hit&&hit.groups.find(g=>!g.hit)?.checks.find(c=>!c.hit);
     const note=fail?'未通过的条件：'+condition(fail,e.type)+'。':hint;
-    const first=e?[source?.name||e.source, eventType(e.type)?.name||e.type,preview?.conversation,preview?.sender,
+    const first=e?[source?.name||e.source, eventType(e.type)?.name||e.type,e.roleId&&team.multiple()?team.name(e.roleId):'',preview?.conversation,preview?.sender,
       friendly(e.received)].filter(Boolean).join(' · '):conn?.lastEventAt?'该来源最近一次接收 '+friendly(conn.lastEventAt):'';
     const quoted=preview?.text?'<div class="check-quote">'+esc(preview.text)+'</div>':'';
     const summaries=[];
-    if(e?.matches.length>1&&info.result!=='shared')summaries.push('同一事件命中 '+e.matches.length+' 条订阅。处理进度和外发回执属于整次事件。');
+    if(e?.matches.length>1&&!['shared','notSelected'].includes(info.result))summaries.push('同一事件命中 '+e.matches.length+' 条订阅。处理进度和外发回执属于整次事件。');
     if(info.letters?.length&&info.result!=='inbox')summaries.push('已有站内信写入记录，请先查看原信。');
     if(info.reports?.length)summaries.push('另有关联回报，交付结果请在对应回报中核对。');
     if(info.result==='empty'&&state.before)return controls(state,info)+'<p>所选时段没有更早的记录。</p>';
@@ -171,6 +179,7 @@
       const live=info.result==='empty'?await api('status'):null;
       if(checks.get(box)!==state||!visible(box))return;
       state.info=info;
+      box.dataset.eventRole=info.event?.roleId||'';
       box.innerHTML=render(state,info,live);
       if(expanded&&expanded===info.event?.id&&box.querySelector('.check-records'))box.querySelector('.check-records').open=true;
       if(options.focus)box.querySelector(options.focus)?.focus({preventScroll:true});
@@ -190,10 +199,13 @@
     if(box.hidden){checks.delete(box);box.replaceChildren();return}
     return start(box,subBy(id));
   };
-  actions.checkEvent=id=>{
+  actions.checkEvent=(id,b)=>{
+    const role=b?.closest('[data-mail-role]')?.dataset.mailRole;
+    if(role&&role!==roleSession.roleId)return team.switchTo(role,{check:id});
     panel('核对交付','<section class="delivery-check" aria-label="处理和交付记录"></section>');
     return start($('#panel-body .delivery-check'),null,id);
   };
+  actions.checkTask=(id,b)=>team.switchTo(host(b).dataset.eventRole,{task:id});
   actions.checkOrigin=async(key,b)=>{
     const e=checks.get(host(b)).info.event;
     const rule=subBy(key);

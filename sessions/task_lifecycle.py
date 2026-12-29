@@ -1,12 +1,17 @@
 """事项显式完成与重新接管。完成凭据绑定原生会话、最新任务轮次和本次接管。"""
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 
 from .report_chain import valid_receipt
+from .roles import DEFAULT, role_of
 
 
 TASKS = """SELECT t.*, c.receipt AS completion FROM tasks t
            LEFT JOIN task_completions c ON c.task_id=t.id AND c.cycle=t.cycle"""
+OPEN_PROJECTS = """SELECT json_extract(t.settings,'$.cwd') AS cwd
+                   FROM tasks t LEFT JOIN task_completions c ON c.task_id=t.id AND c.cycle=t.cycle
+                   WHERE t.project!='' AND c.receipt IS NULL"""
 KEYS = {'taskId','threadId','jobId','cycle'}
 
 
@@ -20,9 +25,45 @@ def initialize(db):
 
 
 def has_open_children(manager, caller, thread=None):
+    chats = getattr(manager.secretary, 'conversations', None)
+    provider = getattr(manager.secretary, 'provider', None)
+    if provider == getattr(chats, 'primary_key', None):
+        provider = None
     with manager.db() as db:
         return db.execute(TASKS+""" WHERE t.caller_id=? AND c.receipt IS NULL
-            AND (? IS NULL OR t.caller_thread_id=?) LIMIT 1""", (caller,thread,thread)).fetchone() is not None
+            AND (? IS NULL OR t.caller_thread_id=?)
+            AND (t.caller_id != 'secretary' OR (COALESCE(json_extract(t.settings,'$._role'),?)=?
+            AND json_extract(t.settings,'$._provider') IS ?)) LIMIT 1""",
+            (caller,thread,thread,DEFAULT,role_of(manager.secretary),provider)).fetchone() is not None
+
+
+def _overlaps_data(manager, project):
+    workspace = manager.directory.parent.resolve()
+    return project.is_relative_to(workspace) or workspace.is_relative_to(project)
+
+
+def check_team_transition(manager):
+    """首次开通分工前核对所有助手的未结项目。调用方持有事项锁直到分工写入。"""
+    with manager.db() as db:
+        for row in db.execute(OPEN_PROJECTS):
+            if _overlaps_data(manager, Path(row['cwd']).resolve()):
+                raise PermissionError('未结束的受托项目与工作台数据目录重叠，请先在原事项确认完成再启用秘书分工')
+
+
+class ProjectOverlap(PermissionError):
+    """迁移后旧项目与数据目录发生重叠，只可查看历史。"""
+
+
+def check_project(manager, db, role, cwd):
+    """同一工作台内的显式项目目录跨秘书独占，直到整项确认。调用方持有事项锁。"""
+    project = Path(cwd).resolve()
+    if 'team' in manager.config.read() and _overlaps_data(manager, project):
+        raise ProjectOverlap('受托项目与工作台数据目录必须相互独立，请将工作台迁至独立目录后再试')
+    for row in db.execute(OPEN_PROJECTS+" AND COALESCE(json_extract(t.settings,'$._role'),?)!=?", (DEFAULT,role)):
+        other = Path(row['cwd']).resolve()
+        if (project.is_relative_to(other) or other.is_relative_to(project)
+                or (project.exists() and other.exists() and project.samefile(other))):
+            raise PermissionError('项目目录由另一位秘书的未完成事项占用，请在原事项确认完成后再试')
 
 
 def _check_key(request, task):
@@ -96,7 +137,7 @@ def confirm(manager, request, *, caller=None):
         if manager.stopping.is_set():
             raise ValueError('服务正在停止')
         ident=manager.text(request,'taskId')
-        task=manager.owned_task(ident,caller) if caller else manager.task(ident)
+        task=manager.owned_task(ident,caller) if caller else manager.bound_task(ident)
         _check_key(request,task)
         if task['completion']:
             saved=json.loads(task['completion'])
@@ -107,6 +148,8 @@ def confirm(manager, request, *, caller=None):
             raise ValueError('仍有未确认完成的下级事项，请先核对下级事项')
         session=manager.sessions.get(ident)
         if not session:
+            if ident in manager.blocked_projects:
+                raise ProjectOverlap(manager.blocked_projects[ident])
             raise ValueError('事项尚未加载，请刷新后再确认')
         with session.lock, session.db() as jobs:
             latest=jobs.execute('SELECT id,status,event FROM jobs ORDER BY rowid DESC LIMIT 1').fetchone()
@@ -140,7 +183,7 @@ def reopen(manager, request):
     with manager.lock:
         if manager.stopping.is_set():
             raise ValueError('服务正在停止')
-        task=manager.task(manager.text(request,'taskId'))
+        task=manager.bound_task(manager.text(request,'taskId'))
         _check_key(request,task)
         receipt=json.loads(task['completion'] or '{}')
         if not receipt or not receipt['threadId'] or any(receipt[k]!=request[k] for k in KEYS):
@@ -149,7 +192,14 @@ def reopen(manager, request):
         if (not parent or parent.thread_id!=task['caller_thread_id']
                 or parent.rebuild_state['state'] in ('pending','running')):
             raise ValueError('请先核对原发起会话，不能将后续回报转给其他会话')
+        # 先核实归属和原始队列。目录缺失或被替换时不得消耗本次接管序号。
+        history = manager.cold(task, True)
+        if (not history or not history['jobs'] or history['threadId'] != request['threadId']
+                or history['jobs'][0]['id'] != request['jobId']):
+            raise ValueError('受托事项历史与完成凭据不匹配，请先核对工作台备份')
         with manager.db() as db:
+            if task['project']:
+                check_project(manager, db, manager.role_for_task(task), json.loads(task['settings'])['cwd'])
             db.execute('UPDATE tasks SET cycle=cycle+1 WHERE id=?',(task['id'],))
         manager.session(manager.task(task['id']))
         return dict(taskId=task['id'],cycle=task['cycle']+1)

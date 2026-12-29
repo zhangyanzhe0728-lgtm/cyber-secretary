@@ -95,7 +95,7 @@
   function readyToLeave(){
     if(dirty.size||$('dialog[open] form'))throw Error('还有配置未保存，请先保存或放弃修改。')
     if(hasMailDraft())throw Error('站内信还有未提交的回复或截图，请先处理。')
-    if(connections.hasDraft()||workflowExamples.hasDraft())throw Error('会话中还有草稿，请检查各助手的输入框和暂存的示例。')
+    if(connections.hasDraft()||workflowExamples.hasDraft()||team.hasDrafts())throw Error('会话中还有草稿，请检查各秘书、助手的输入框和暂存的示例。')
   }
   function protect(on){
     for(const node of document.querySelectorAll('#sidebar,.topline,main>section:not(#view-version)'))node.inert=on

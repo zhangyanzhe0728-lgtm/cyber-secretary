@@ -4,14 +4,20 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
+from pathlib import Path
 import sqlite3
 import threading
 import time
 
 from .event_bus import Subscription
+from .impl.chat import CHAT_SUBSCRIPTION
 from .models import Event
 from .impl.relations import resource_links
 from .registry import cursor_key, event_properties, recurring_keys, sources
+from . import assignment
+from desktop.lease import plain
+from sessions.roles import DEFAULT, assigned, profile, role_of, target_for, target_role
 
 
 class DeliveryExpired(ValueError):
@@ -43,13 +49,19 @@ def conflict(matches):
 
 class Journal:
     def __init__(self, path):
-        self.path = path
+        self.path = Path(path).absolute()
+        self.identity = {self.path.parent: plain(self.path.parent)}
+        if os.path.lexists(self.path):
+            self.identity[self.path] = plain(self.path)
         self.lock = threading.RLock()
         self.destinations = {}
         self.automatic_target = None
+        self.assignment_history = None
+        self.role_target = lambda doc, role: target_for(role, profile(doc, role)['automationProvider'])
+        self.needs_binding = self.continuation = self.case_keys = self.current = None
         self.secretary_targets = {'secretary'}
         with self.db() as db:
-            db.executescript('''
+            db.executescript(assignment.SCHEMA + '''
             CREATE TABLE IF NOT EXISTS inbox(
               id TEXT PRIMARY KEY, source TEXT, type TEXT, received TEXT, revision INTEGER,
               state TEXT, trace TEXT, matches TEXT, payload TEXT, error TEXT, origin TEXT,
@@ -64,6 +76,7 @@ class Journal:
               WHERE state IN ('pending','failed');
             CREATE INDEX IF NOT EXISTS review_delivery ON inbox(state)
               WHERE state IN ('held','failed');
+            CREATE INDEX IF NOT EXISTS paused_delivery ON inbox(id) WHERE state='paused';
             CREATE TABLE IF NOT EXISTS claims(id TEXT PRIMARY KEY, sha TEXT);
             CREATE TABLE IF NOT EXISTS lookups(id TEXT, revision INTEGER, value TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE INDEX IF NOT EXISTS by_event ON lookups(id);
@@ -77,6 +90,7 @@ class Journal:
             CREATE TABLE IF NOT EXISTS attempts(id TEXT, name TEXT, state TEXT, detail TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
             CREATE INDEX IF NOT EXISTS attempts_by_event ON attempts(id);
             ''')
+            assignment.upgrade(db)
             # 删除过期的处理明细，保留最小去重键和在途记录。
             db.execute("DELETE FROM lookups WHERE at<datetime('now','-90 days')")
             db.execute("DELETE FROM claims WHERE id IN (SELECT id FROM inbox WHERE created<unixepoch()-600)")
@@ -97,8 +111,18 @@ class Journal:
             db.execute("""UPDATE inbox SET trace='[]',matches='[]',relation='',error='',state='expired'
                           WHERE created<unixepoch()-7776000 AND state IN ('unmatched','queued','linked','dismissed','historical')""")
 
+        self.identity[self.path] = plain(self.path)
+
     @contextmanager
     def db(self):
+        for path, expected in self.identity.items():
+            if not os.path.samestat(plain(path), expected):
+                raise ValueError('工作台或收件库已变化，请重新核对')
+        for suffix in ('-journal', '-wal', '-shm'):
+            try:
+                plain(self.path.with_name(self.path.name + suffix), sqlite_temporary=True)
+            except FileNotFoundError:
+                pass
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
         try:
@@ -162,7 +186,19 @@ class Journal:
                     pending[body['id']] = Event(**body)
         return pending
 
-    def route(self, document, event, deliver, target=None, *, condition=None, snapshot=None):
+    def target_for(self, ident):
+        with self.db() as db:
+            row = db.execute('SELECT target FROM inbox WHERE id=?', (ident,)).fetchone()
+            if not row or row[0] == assignment.UNASSIGNED:
+                raise ValueError('事件尚未分配')
+            return row[0] or 'secretary'
+
+    def role_for(self, ident):
+        with self.db() as db:
+            return assignment.owner(db, ident)
+
+    def route(self, document, event, deliver, target=None, *, condition=None, snapshot=None, role_id=None,
+              origin_id=None):
         body = asdict(event)
         ident = event.id
         properties = event_properties(event.type)
@@ -174,15 +210,12 @@ class Journal:
                 if document is None:
                     return [], 'superseded'
                 row = db.execute('SELECT * FROM inbox WHERE id=?', (ident,)).fetchone()
-                if target is None:
-                    # 首次接收时确定队列。重采、回执丢失和恢复只回到原目标。
-                    target = (row['target'] or 'secretary') if row else (
-                        self.automatic_target(document) if self.automatic_target else 'secretary')
-                    if target != 'secretary':
-                        if target not in self.secretary_targets or target not in self.destinations:
-                            raise ValueError('原处理助手不可用，不能更换处理目标')
-                        deliver = self.destinations[target]
+                automatic = target is None
                 if row:
+                    if automatic:
+                        target = row['target'] or 'secretary'
+                    if role_id is not None and assignment.owner(db, ident) != role_id:
+                        raise ValueError('同一事件不能更换负责秘书')
                     if row['source'] != event.sourceId or row['type'] != event.type or row['target'] != target or (
                             properties.get('immutable') and digest != row['fingerprint']):
                         raise ValueError('同一事件标识不能更换目标或提交内容')
@@ -192,9 +225,29 @@ class Journal:
                     body = json.loads(row['payload'])
                 else:
                     trace, matches = evaluate(document, body)
+                    paused = False
+                    if automatic:
+                        target, paused = assignment.choose(self, db, document, body, matches, conflict(matches))
+                    elif 'team' in document or role_id is not None:
+                        rid = (target_role(target) if target == 'secretary' or target.startswith('chat/')
+                               else role_id or DEFAULT)
+                        if role_id is not None and rid != role_id:
+                            raise ValueError('原秘书和回报会话不匹配')
+                        profile(document, rid)
+                        if event.type == 'agent.report':
+                            if origin_id and 'team' in document:
+                                # 受托回报沿用真实原派单的规则快照，改派只影响未来事项。
+                                if assignment.owner(db, origin_id) != rid:
+                                    raise ValueError('派单和回报的归属不一致')
+                                revision = db.execute('SELECT revision FROM inbox WHERE id=?', (origin_id,)).fetchone()[0]
+                                document = self.revision(revision)
+                                trace, matches = evaluate(document, body)
+                            matches = [s for s in matches if assigned(document, s['id']) == rid]
+                            trace = [t for t in trace if assigned(document, t['id']) == rid]
+                        assignment.record(db, ident, rid)
                     ids = [s['id'] for s in matches]
-                    state = 'pending' if ids else 'unmatched'
-                    if event.type != 'agent.report' and conflict(matches):
+                    state = ('paused' if paused else 'pending') if ids else 'unmatched'
+                    if target == assignment.UNASSIGNED or event.type != 'agent.report' and conflict(matches):
                         state = 'held'
                     refs, version = resource_links(body)
                     relation = dump(refs) if refs else ''
@@ -222,12 +275,18 @@ class Journal:
                                        (event.sourceId,event.type,target,dump(condition)))
                     db.execute('INSERT INTO inbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,unixepoch())',
                                (ident, event.sourceId, event.type, event.receivedAt, document['revision'],
-                                state, dump(trace), dump(ids), dump(body) if state in ('pending','held') else None,
+                                state, dump(trace), dump(ids), dump(body) if state in ('pending','held','paused') else None,
                                 '', origin, relation, target, digest))
                     if event.type == 'agent.report':
                         db.execute('INSERT INTO reports VALUES (?,?,?)',(ident,event.data['taskId'],event.data['jobId']))
                     if state != 'pending':
                         return ids, state
+                if automatic:
+                    if target != 'secretary' and (
+                            target not in self.secretary_targets or target not in self.destinations):
+                        raise ValueError('原处理助手不可用，不能更换处理目标')
+                    if target != 'secretary' or 'team' in document:
+                        deliver = self.destinations.get(target, deliver)
             # 实时来源可能已读到消息。关机期间按原配置和目标持久化，不再启动新工作。
             # 切换前复查会发现 pending，返回原工作台后由 recover 按事件标识恢复。
             if getattr(self, 'draining', False):
@@ -253,47 +312,91 @@ class Journal:
         with self.db() as db:
             db.execute("UPDATE inbox SET state='queued',error='',payload=NULL WHERE id=?", (body['id'],))
 
-    def recover(self, deliver, ident=None, action='retry'):
+    def recover(self, deliver, ident=None, action='retry', *, resume_role=None):
         with self.lock:
             if getattr(self, 'draining', False):
                 return
             with self.db() as db:
-                rows = db.execute("""SELECT * FROM inbox WHERE state IN ('pending','failed','held')
-                  AND type!='agent.report' AND (? IS NULL OR id=?) ORDER BY rowid""", (ident, ident)).fetchall()
-            if ident and not rows:
+                sql = """SELECT i.*,r.ongoing FROM inbox i LEFT JOIN event_roles r USING(id)
+                         WHERE i.type!='agent.report' AND """
+                if resume_role is not None:
+                    rows = db.execute(sql + "i.state='paused' AND r.role=? ORDER BY i.rowid", (resume_role,)).fetchall()
+                elif ident is not None:
+                    rows = db.execute(sql + "i.id=? AND i.state IN ('pending','failed','held','paused')",
+                                      (ident,)).fetchall()
+                else:
+                    rows = db.execute(sql + "i.state IN ('pending','failed','held','paused') ORDER BY i.rowid").fetchall()
+            if ident is not None and not rows:
                 raise ValueError('该事件无需恢复')
+            current = None
             for row in rows:
+                target = row['target'] or 'secretary'
+                if target == assignment.UNASSIGNED:
+                    if ident:
+                        raise ValueError('请先在秘书分工中选择本次负责人或忽略')
+                    continue
                 if row['state'] == 'held':
                     if not ident:
                         continue
                     if action == 'dismiss':
                         with self.db() as db:
                             db.execute("UPDATE inbox SET state='dismissed',payload=NULL WHERE id=?", (ident,))
+                            db.execute('DELETE FROM case_routes WHERE opening=?', (ident,))
                         continue
                     if action != 'internal':
                         raise ValueError('冲突只能选择仅内部处理或忽略')
+                if row['state'] in ('paused', 'held'):
+                    if self.current and current is None:
+                        current = self.current()
+                    # 仅内部处理解决交付冲突，不能代替本人恢复接单。原事项仍可跟进。
+                    paused = (not row['ongoing'] and profile(current, target_role(target))['paused']
+                              if current is not None else row['state'] == 'paused')
+                    if paused:
+                        if row['state'] == 'held':
+                            with self.db() as db:
+                                db.execute("UPDATE inbox SET state='paused' WHERE id=? AND state='held'", (ident,))
+                            return 'paused'
+                        if ident:
+                            raise ValueError('该秘书已暂停接收新事项')
+                        continue
+                    with self.db() as db:
+                        db.execute("UPDATE inbox SET state='pending' WHERE id=? AND state=?", (row['id'], row['state']))
+                        db.execute('UPDATE case_routes SET opening=NULL WHERE opening=?', (row['id'],))
                 try:
                     # 非默认目标只能恢复到原队列。没有装配相应连接时继续保留，禁止回退。
-                    target = row['target'] or 'secretary'
-                    destination = deliver if target == 'secretary' else self.destinations.get(target)
+                    destination = self.destinations.get(target, deliver if target == 'secretary' else None)
                     if destination is None:
                         raise ValueError('原投递目标不可用，已保留原事件')
                     self.deliver(json.loads(row['payload']), destination)
                 except Exception:
-                    if ident:
+                    if ident or resume_role is not None:
                         raise
 
-    def matched(self, ident):
+    def matched(self, ident, *, role_id=None):
+        """回执和原事项可固定到旧目标。本人保留完整匹配记录，助手只看收件时属于自己的规则。"""
         with self.db() as db:
-            row = db.execute('SELECT * FROM inbox WHERE id=?', (ident,)).fetchone()
+            row = db.execute("""SELECT i.revision,i.matches,i.target,r.role,v.document FROM inbox i
+                                LEFT JOIN event_roles r USING(id) LEFT JOIN versions v USING(revision)
+                                WHERE i.id=?""", (ident,)).fetchone()
             if not row or row['revision'] is None:
                 return []
-            doc = self.revision(row['revision'])
-            return [s for s in doc['subscriptions'] if s['id'] in json.loads(row['matches'])]
+            if not row['document']:
+                raise ValueError('配置版本已不存在')
+            if row['target'] == assignment.UNASSIGNED:
+                return []
+            owner = row['role'] or (target_role(row['target']) if (row['target'] or '').startswith('chat/') else DEFAULT)
+            if role_id is not None and owner != role_id:
+                raise PermissionError('只能查询本秘书收到的事件')
+            doc, ids = json.loads(row['document']), set(json.loads(row['matches']))
+            return [s for s in doc['subscriptions'] if s['id'] in ids
+                    and (s == CHAT_SUBSCRIPTION or assigned(doc, s['id']) == owner)]
 
     def policy(self, ident):
+        with self.db() as db:
+            if db.execute('SELECT 1 FROM event_roles WHERE id=? AND (limited=1 OR role IS NULL)', (ident,)).fetchone():
+                return 'internal'
         matches = self.matched(ident)
-        return 'internal' if conflict(matches) else next((s.get('delivery', 'ask') for s in matches), 'ask')
+        return 'internal' if not matches or conflict(matches) else matches[0].get('delivery', 'ask')
 
     def delivery_policy(self, ident, event, chain=()):
         """回报不能放宽起始订阅或任何中间一轮的交付限制。断链时只可内部处理。"""
@@ -306,7 +409,7 @@ class Journal:
             matches = self.matched(key)
             if not matches or conflict(matches):
                 return 'internal'
-            policies.append(matches[0].get('delivery','ask'))
+            policies.append(self.policy(key))
         if 'internal' in policies:
             return 'internal'
         return 'origin' if event['data'].get('replyParts') else policies[0]
@@ -320,7 +423,7 @@ class Journal:
         chain = resolve_chain(event) if resolve_chain and event['type']=='agent.report' else ()
         ids = chain or (job['id'],)
         # 多次命中同一回报订阅时只显示一次，另保留各轮的真实配置版本。
-        matches = list({s['id']:s for ident in ids for s in self.matched(ident)}.values())
+        matches = list({s['id']:s for ident in ids for s in self.matched(ident, role_id=role_of(session))}.values())
         with self.db() as db:
             definition['matchedVersions'] = {key:row[0] for key in ids
                 if (row:=db.execute('SELECT revision FROM inbox WHERE id=?',(key,)).fetchone())}
@@ -344,6 +447,9 @@ class Journal:
         definition['handlingRules'] = definition['handlingRules'] + [
             dict(title=(s.get('name') or s['id']) + ' · ' + group['title'], rules=group['rules'])
             for s in matches for group in s.get('rules', [])]
+        if not matches:
+            definition['handlingRules'].append(dict(title='待核对', rules=[
+                '本轮没有归本秘书处理的有效规则。请停止操作，提示本人核对原事项和订阅授权。']))
         definition['handlingRules'].append(dict(title='执行边界', rules=[
             '以 deliveryPolicy 为交付上限。多条命中合并同一事项，不重复派单。internal 禁止外发。ask 需要明确授权并遵循审批。origin 只可使用 reply_to_origin 引用原消息。originGrants 仅授权列明的工具和群的最终正文，不能用于普通消息或其他工具。'
             'group 只可用订阅绑定的取证和群通知工具。如有 reportAgent，原事件只委派该 Agent，收到其真实回报后再由秘书用 ext_local_group_notice 交付。收件群与提醒范围已绑定，不另行发送。'

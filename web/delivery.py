@@ -4,8 +4,11 @@ import json
 import sqlite3
 
 from configuration import ConfigurationConflict
+from events.assignment import UNASSIGNED, owner
+from events.impl.chat import OWNER_MESSAGE
 from inbox.storage import digest
 from sessions.dispatch import approval_current, mask
+from sessions.roles import assigned
 from .attention import _job_link, _question
 
 
@@ -71,7 +74,11 @@ def _read_route(db, ident, sub):
     if sub and (row['source'], row['type']) != (sub['match']['sourceId'], sub['match']['type']):
         raise ValueError('事件不属于当前来源和类型')
     event = {key: row[key] for key in ('id', 'source', 'type', 'received', 'state', 'revision')}
-    event['matches'] = json.loads(row['matches'])
+    matches = event['matches'] = json.loads(row['matches'])
+    if row['target'] == UNASSIGNED:
+        event['roleConflict'] = row['state'] == 'held'
+    else:
+        event['roleId'] = owner(db, ident)
     if sub:
         event['subscription'] = _conditions(db, row, sub['id'])
     if row['state'] in ('historical', 'expired') or not row['revision']:
@@ -79,6 +86,14 @@ def _read_route(db, ident, sub):
                        json_extract(detail,'$.status')='unknown' LIMIT 1""", (ident,)).fetchone():
             return dict(event=event, result='unknown')
         return dict(event=event, result='historical')
+    if matches and 'roleId' in event and row['type'] != OWNER_MESSAGE:
+        # 回执可固定到原会话。和 journal.matched 一样，仅关联收件时属于该秘书的订阅。
+        snapshot = db.execute("SELECT json_extract(document,'$.team.assignments') FROM versions WHERE revision=?",
+                              (row['revision'],)).fetchone()
+        if not snapshot:
+            raise ValueError('收件时的配置版本已不存在，无法核对实际采用的订阅')
+        doc = {'team': {'assignments': json.loads(snapshot[0] or '{}')}}
+        event['matches'] = [sid for sid in matches if assigned(doc, sid) == event['roleId']]
     if sub:
         item = event['subscription']
         if not item:
@@ -87,6 +102,9 @@ def _read_route(db, ident, sub):
             return dict(event=event, result='disabled')
         if not item['hit']:
             return dict(event=event, result='miss')
+        # 原始匹配保留全部命中项，分配后只有最终选中的订阅能关联处理结果。
+        if matches and sub['id'] not in event['matches']:
+            return dict(event=event, result='notSelected')
     if row['state'] in ('unmatched', 'dismissed', 'held', 'linked'):
         return dict(event=event, result=row['state'])
     # 不展开业务指令、工具参数、错误原文、外发目标或密钥。
@@ -160,6 +178,18 @@ def task_origin(agents, parent, job_id):
     return job_id
 
 
+def _waiting_request(config, session, row, pending):
+    """主会话和受托事项均在释放会话锁后按当前权限核对本轮请求。"""
+    for key, request in pending:
+        params = request.get('params') or {}
+        if params.get('turnId') and params['turnId'] != row['turn_id']:
+            continue
+        if params.get('threadId') and params['threadId'] != session.thread_id:
+            continue
+        reason = _question(request.get('method')) if approval_current(config, session, request) else 'revoked'
+        return reason, digest(str(key))
+
+
 def _task_report(agents, target, event):
     item = _task_job(agents, target, event['id'])
     if not item:
@@ -178,25 +208,24 @@ def _task_report(agents, target, event):
             job['status'] = 'uncertain'
         else:
             with session.lock:
-                for key, request in session.requests.items():
-                    params = request.get('params') or {}
-                    if params.get('turnId') and params['turnId'] != row['turn_id']:
-                        continue
-                    if params.get('threadId') and params['threadId'] != session.thread_id:
-                        continue
-                    job.update(request=_question(request.get('method')),
-                               link=dict(kind='request', provider=job['provider'], task=target,
-                                         cycle=task['cycle'], token=digest(str(key))))
-                    break
+                pending = list(session.requests.items())
+            if waiting := _waiting_request(agents.config, session, row, pending):
+                reason, token = waiting
+                job.update(request=reason,
+                           link=dict(kind='request', provider=job['provider'], task=target,
+                                     cycle=task['cycle'], token=token))
     return job
 
 
 def _processing(config, secretary, target, event, agents):
     chats = getattr(secretary, 'conversations', None)
-    if target == 'secretary':
-        session = chats.primary if chats else secretary
-    elif chats and target.startswith('chat/'):
-        session = chats.sessions.get(target[5:])
+    if chats and (target == 'secretary' or target.startswith('chat/')):
+        try:
+            session = chats.for_target(target, any_role=True)
+        except ValueError:
+            return None
+    elif target == 'secretary':
+        session = secretary
     else:
         return _task_report(agents, target, event)
     if not session or getattr(session, 'target', 'secretary') != target:
@@ -222,16 +251,10 @@ def _processing(config, secretary, target, event, agents):
         if row['status'] != 'running':
             return job
         pending = list(getattr(session, 'requests', {}).items())
-    for key, request in pending:
-        params = request.get('params') or {}
-        if params.get('turnId') and params['turnId'] != row['turn_id']:
-            continue
-        if params.get('threadId') and params['threadId'] != session.thread_id:
-            continue
-        reason = _question(request.get('method')) if approval_current(config, session, request) else 'revoked'
+    if waiting := _waiting_request(config, session, row, pending):
+        reason, token = waiting
         job['request'] = reason
-        job['link'].update(kind='request', token=digest(str(key)))
-        break
+        job['link'].update(kind='request', token=token)
     return job
 
 
@@ -304,7 +327,10 @@ def delivery_check(config, secretary, data, agents=None):
     if not info:
         return dict(page, result='missing')
     if 'result' not in info:
-        info['job'] = _processing(config, secretary, info.pop('target'), info['event'], agents)
+        target = info.pop('target')
+        info['job'] = _processing(config, secretary, target, info['event'], agents)
+        if info['job'] and info['job'].get('link') and 'roleId' in info['event']:
+            info['job']['link']['roleId'] = info['event']['roleId']
         letters = config.mailbox.deliveries(ident, info['event']['matches'])
         if sub and len(info['event']['matches']) > 1:
             # 多条规则共用一次处理，不能用别的订阅的发信来证明当前订阅成功。

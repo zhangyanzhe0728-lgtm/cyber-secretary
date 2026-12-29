@@ -120,7 +120,8 @@ class LocalSession(SessionLog):
         self.notify_work()
 
     def text_prompt(self, job):
-        doc = self.config.read()
+        from .roles import role_config, role_of
+        doc = role_config(self.config.read(), role_of(self))
         require_lookup(doc)
         event = json.loads(job['event'])
         definition = event_definition(event['type'], doc.get('eventHandlingRules'))

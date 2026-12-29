@@ -1,4 +1,5 @@
 """从信件的当前版本推导本人可用的操作。已读状态只描述阅读进度。"""
+from sessions.roles import DEFAULT, valid_role
 from .storage import stamp, summary
 
 
@@ -28,28 +29,39 @@ def classify(item, delivery=None, processing=None):
     return 'mine', {'attention': 'supplement', 'draft': 'draft'}.get(state, 'reply')
 
 
-def read(box, counts):
+def read(box, counts, role_id=None):
     """列表与角标共享同一份查询。轮询不加载正文、附件、历史版本或表单值。"""
     now = stamp()
+    # 旧信没有分配行，按原秘书计算。先筛选再合并待办和分页，不能只过滤当前页。
+    if role_id is not None and not valid_role(role_id):
+        raise ValueError('请选择有效的秘书')
+    scope, params = '', ()
+    if role_id == DEFAULT:
+        scope, params = ' WHERE l.id NOT IN (SELECT letter FROM letter_targets WHERE role_id!=?)', (role_id,)
+    elif role_id is not None:
+        scope, params = ' WHERE l.id IN (SELECT letter FROM letter_targets WHERE role_id=?)', (role_id,)
     with box.db() as db:
         db.execute('BEGIN')
         totals = dict(db.execute("""SELECT count(*) AS total, coalesce(sum(unread),0) AS unread,
-                                    max(updated) AS changed FROM letters""").fetchone())
+                                    max(updated) AS changed FROM letters l""" + scope, params).fetchone())
         columns = 'l.id,l.kind,l.state,l.expires,l.updated,l.origin' if counts else 'l.*'
-        active = "WHERE l.state!='done' AND l.kind!='notice'" if counts else ''
-        rows = db.execute(f"""SELECT {columns}, v.label,v.seq,v.version,v.origin AS current_origin,
+        if counts:
+            scope += (' AND ' if scope else ' WHERE ') + "l.state!='done' AND l.kind!='notice'"
+        rows = db.execute(f"""SELECT {columns}, coalesce(t.role_id,'default') AS role_id,
+                           v.label,v.seq,v.version,v.origin AS current_origin,
                            o.id AS event_id,o.state AS delivery
             FROM letters l
+            LEFT JOIN letter_targets t ON t.letter=l.id
             LEFT JOIN thread_versions v ON v.rowid=(
                 SELECT rowid FROM thread_versions WHERE letter=l.id AND l.kind='thread' ORDER BY seq DESC LIMIT 1)
             LEFT JOIN responses r ON r.rowid=(
                 SELECT rowid FROM responses WHERE letter=l.id AND l.state='submitted' ORDER BY rowid DESC LIMIT 1)
             LEFT JOIN outbox o ON o.rowid=(
                 SELECT rowid FROM outbox WHERE response=r.id ORDER BY rowid DESC LIMIT 1)
-            {active}""")
+            {scope}""", params)
         items = []
         for row in rows:
-            item = (dict(id=row['id'], kind=row['kind'], state=row['state'], updated=row['updated'],
+            item = (dict(id=row['id'], roleId=row['role_id'], kind=row['kind'], state=row['state'], updated=row['updated'],
                          originEventId=row['origin']) if counts else summary(row))
             item['expired'] = bool(row['expires'] and row['expires'] <= now)
             if item['kind'] == 'thread':

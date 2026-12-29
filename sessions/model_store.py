@@ -183,6 +183,10 @@ class ModelStore:
                 db.execute('UPDATE profiles SET credential_id=NULL')
                 db.execute('DELETE FROM retired')
 
+    def preparing(self, key):
+        with self.db() as db:
+            return bool(db.execute('SELECT 1 FROM profiles WHERE id=? AND creating_queue=1', (key,)).fetchone())
+
     def queue_ready(self, key):
         # 首次建库成功、尚未对外发布会话时持久化。只允许恢复从未接过任务的空队列。
         with self.db(write=True) as db:

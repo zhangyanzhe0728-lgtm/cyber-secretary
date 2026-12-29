@@ -18,7 +18,7 @@ import webbrowser
 
 from . import VERSION
 from .lease import exclusive, InUse, plain
-from .releases import bundle_info, interpreter
+from .releases import bundle_info, interpreter, version_tuple
 from .storage import atomic_json, legacy, snapshot, ensure_empty, check_idle, check_origin, validate_history, origin_lease
 
 
@@ -149,6 +149,9 @@ def plan(home, current, request):
         else:
             build = current['previous'] if action == 'rollback' else request['build']
             target = bundle_info(version_path(home, build))
+            if (version_tuple(target['version']) < (0, 15, 0)
+                    and 'team' in json.loads((active / 'config.json').read_text('utf-8'))):
+                raise ValueError('目标版本无法识别秘书分工，不能使用当前数据回退。')
             info = snapshot(active, dest)
             next_state.update(build=build, version=target['version'], result='rolledBack' if action == 'rollback'
                               else 'updated', previous=None if action == 'rollback' else current['build'])

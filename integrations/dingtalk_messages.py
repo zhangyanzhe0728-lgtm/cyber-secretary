@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from events.impl.dingtalk import DingTalkAccount
 from . import dingtalk_digest
 from vendor.dingtalk import EXECUTABLE
+from sessions.roles import assigned, role_of
 from sessions.transparency import DINGTALK_RATE_LIMIT_SECONDS, DINGTALK_SECONDS
 
 TOOL_NAME = 'reply_dingtalk_message'
@@ -150,6 +151,8 @@ class DingTalkMessages:
             agents.verified_origin(ident, retry)
             with self.config.lock:
                 doc = self.config.read()
+                if 'team' in doc and assigned(doc, origin['subscription']) != role_of(agents.secretary):
+                    raise PermissionError('原消息的负责秘书已变化，不能继续回复')
                 result = self._send(doc, dict(sourceId=origin['sourceId'],conversationId=origin['conversationId'],
                     messageId=message_id,content=part,requestKey=f"origin:{origin['eventId']}:{index}"),
                     'secretary', doc['secretary']['availableTools'], origin['accountId'], retry=retry)

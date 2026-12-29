@@ -5,8 +5,12 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import os
 import sqlite3
 from uuid import uuid4
+
+from desktop.lease import plain
+from . import ownership
 
 
 def stamp():
@@ -57,6 +61,9 @@ CREATE TABLE IF NOT EXISTS letters(
  id TEXT PRIMARY KEY, origin TEXT NOT NULL, subscription TEXT NOT NULL, source TEXT NOT NULL, related TEXT,
  kind TEXT, title TEXT, body TEXT, purpose TEXT, case_key TEXT, choices TEXT, expires TEXT,
  created TEXT, updated TEXT, unread INTEGER, state TEXT, UNIQUE(subscription, purpose, case_key));
+CREATE TABLE IF NOT EXISTS letter_targets(
+ letter TEXT PRIMARY KEY NOT NULL, role_id TEXT NOT NULL, target TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS letters_by_role ON letter_targets(role_id,letter);
 CREATE TABLE IF NOT EXISTS cards(letter TEXT PRIMARY KEY, content TEXT);
 CREATE TABLE IF NOT EXISTS sends(
  subscription TEXT, request TEXT, signature TEXT, letter TEXT, PRIMARY KEY(subscription, request));
@@ -102,7 +109,8 @@ def one(db, sql, *params):
 
 
 def letter(db, ident):
-    return one(db, 'SELECT * FROM letters WHERE id=?', field(ident))
+    return one(db, """SELECT l.*,coalesce(t.role_id,'default') AS role_id FROM letters l
+               LEFT JOIN letter_targets t ON t.letter=l.id WHERE l.id=?""", field(ident))
 
 
 def latest(db, message):
@@ -118,7 +126,7 @@ def post(db, message, response, body, state, *, event_id, subscription=None):
 
 
 def summary(row):
-    item = dict(id=row['id'], originEventId=row['origin'], originSubscriptionId=row['subscription'],
+    item = dict(id=row['id'], roleId=row['role_id'], originEventId=row['origin'], originSubscriptionId=row['subscription'],
                 source=row['source'], relatedEventIds=json.loads(row['related']), kind=row['kind'],
                 preview=row['body'].splitlines()[0][:100],
                 title=row['title'], purpose=row['purpose'], caseKey=row['case_key'], expiresAt=row['expires'],
@@ -133,9 +141,13 @@ class Storage:
     def __init__(self, config):
         self.config = config
         self.notifications = None
-        self.path = config.path.with_suffix('.mail.sqlite3')
+        self.path = config.path.with_suffix('.mail.sqlite3').absolute()
+        self._identity = {self.path.parent: plain(self.path.parent)}
+        if os.path.lexists(self.path):
+            self._identity[self.path] = plain(self.path)
         with self.db() as db:
             db.executescript(SCHEMA)
+        self._identity[self.path] = plain(self.path)
         self.purge()
 
     def notify(self, ident, updated):
@@ -145,7 +157,16 @@ class Storage:
 
     @contextmanager
     def db(self, write=False):
-        with closing(sqlite3.connect(self.path, timeout=15)) as db, db:
+        for part, expected in self._identity.items():
+            if not os.path.samestat(plain(part), expected):
+                raise ValueError('站内信目录或信箱文件已变化，请核对原工作台')
+        for suffix in ('-journal', '-wal', '-shm'):
+            try:
+                plain(self.path.with_name(self.path.name + suffix), sqlite_temporary=True)
+            except FileNotFoundError:
+                pass  # SQLite 提交时会立即移除临时日志。
+        mode = 'rw' if self.path in self._identity else 'rwc'
+        with closing(sqlite3.connect(self.path.as_uri() + '?mode=' + mode, uri=True, timeout=15)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA secure_delete=ON')
             if write:
@@ -229,10 +250,12 @@ class Storage:
             raise ValueError('附件已清理或过期，请重新上传')
         return dict(mime=row['mime'], image=base64.b64encode(row['bytes']).decode('ascii'))
 
-    def previous(self, subscription, key, signature):
+    def previous(self, subscription, key, signature, *, origin):
+        target = ownership.sender(self.config, origin)
         with self.db() as db:
             r = db.execute('SELECT * FROM sends WHERE subscription=? AND request=?', (subscription,key)).fetchone()
             if r:
+                ownership.check_request(self, db, r, target)
                 if r['signature'] != signature:
                     raise ValueError('同一 requestKey 不可更换内容')
                 return dict(messageId=r['letter'], status='existing')
@@ -256,10 +279,15 @@ class Storage:
         title, body = field(args.get('title'), 120), field(args.get('body'), 16000)
         purpose, case = field(args.get('purpose'), 80), field(args.get('caseKey'), 500)
         key, signature = field(args.get('requestKey'), 500), signature or digest(args)
+        target = ownership.sender(self.config, origin)
+        for related in args.get('relatedEventIds', []):
+            if not target or self.config.journal.target_for(related) != target:
+                raise PermissionError('只能关联原秘书和原助手收到的事件')
         with self.db(True) as db:
             existing = db.execute('SELECT * FROM sends WHERE subscription=? AND request=?',
                                   (subscription, key)).fetchone()
             if existing:
+                ownership.check_request(self, db, existing, target)
                 if existing['signature'] != signature:
                     raise ValueError('同一 requestKey 不可更换内容')
                 return dict(messageId=existing['letter'], status='existing')
@@ -268,6 +296,7 @@ class Storage:
             now, ident = stamp(), uid()
             status = 'existing' if old else 'sent'
             if old:
+                ownership.check(self, db, old, target)
                 if old['kind'] == 'thread':
                     raise PermissionError('请使用原事项的版本更新工具')
                 ident = old['id']
@@ -289,6 +318,7 @@ class Storage:
                            (ident, origin, subscription, source, encode(args.get('relatedEventIds', [])),
                             kind, title, body, purpose, case, encode(choices), deadline or '',
                             now, now, 1, 'pending'))
+                ownership.record(db, ident, target)
                 if args.get('card'):
                     db.execute('INSERT INTO cards VALUES (?,?)', (ident, encode(args['card'])))
             db.execute('INSERT INTO sends VALUES (?,?,?,?)', (subscription, key, signature, ident))
@@ -296,10 +326,10 @@ class Storage:
             self.notify(ident, now)
         return dict(messageId=ident, status=status)
 
-    def listing(self, counts=False):
+    def listing(self, counts=False, role_id=None):
         """仅本机信件。工作台还会按原投递目标核对处理状态和独立的会话请求。"""
         from .listing import read, finish
-        return finish(*read(self, counts), counts)
+        return finish(*read(self, counts, role_id), counts)
 
     def detail(self, ident, mark=False, acknowledge=False):
         with self.db(mark or acknowledge) as db:

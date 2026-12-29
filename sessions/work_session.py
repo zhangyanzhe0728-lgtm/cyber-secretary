@@ -7,9 +7,16 @@ import json
 
 from .instructions import instruction_bundle
 from .log import SessionLog
+from .roles import role_config, role_of
 
 
 class WorkspaceSession(SessionLog):
+    def delegation_current(self, job):
+        if self.identity_task_id == 'secretary':
+            return True
+        manager = getattr(self, 'agent_manager', None)
+        return manager is not None and manager.can_submit(self, job)
+
     def enqueue(self, event, *, condition=None):
         value = asdict(event)
         with self.lock, self.config.lock if condition is not None else nullcontext(), self.db() as db:
@@ -49,6 +56,8 @@ class WorkspaceSession(SessionLog):
 
     def settings(self):
         document = self.config.read()
+        if self.identity_task_id == 'secretary':
+            document = role_config(document, role_of(self))
         settings = deepcopy(document['secretary'])
         if self.agent_bridge:
             settings['_agentTools'] = [tool for tool in document.get('agentTools', [])

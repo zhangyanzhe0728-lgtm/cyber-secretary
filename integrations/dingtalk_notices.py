@@ -6,6 +6,7 @@ import regex
 
 from events.impl.dingtalk import DingTalkAccount
 from events.routing import dump, evaluate
+from sessions.roles import DEFAULT, assigned
 from .dingtalk_messages import DingTalkMessages
 from . import dingtalk_digest
 
@@ -143,6 +144,10 @@ def authorize(config, event, subscriptions, *, task=None, report=None, sending=F
             or journal.policy(event['id']) != policy):
         raise PermissionError('需要唯一、有效的对应通知授权')
     sub = subscriptions[0]
+    role = journal.role_for(event['id']) if 'team' in doc else DEFAULT
+    if 'team' in doc and (assigned(doc, sub['id']) != role
+                          or task and json.loads(task['settings']).get('_role', DEFAULT) != role):
+        raise PermissionError('通知授权与原秘书不匹配')
     target = sub.get(policy + 'Target')
     tool = SELF_PUBLIC if policy == 'self' else PUBLIC
     # 旧事件不沿用新群、新账号、不同的 @ 范围或不同的证据要求。
@@ -181,7 +186,7 @@ def authorize(config, event, subscriptions, *, task=None, report=None, sending=F
         # 即使授权曾短暂撤回再恢复，旧的排队事件也不能自动外发。
         for row in changes:
             old = json.loads(row[0])
-            if (sub not in old['subscriptions'] or not _enabled(old, target, policy)
+            if (assigned(old, sub['id']) != role or sub not in old['subscriptions'] or not _enabled(old, target, policy)
                     or not any(s['id'] == event['sourceId'] and s in doc['sources'] for s in old['sources'])):
                 raise PermissionError('事件入队后来源或通知授权有过变更，已停止外发')
     account = next((a for a in doc['dingtalk']['accounts'] if a['id'] == target['accountId']
@@ -216,6 +221,8 @@ def _send(context, args, policy):
         raise ValueError('请提供非空脱敏正文，去掉凭据和 @ 标记')
     config = context.config
     with config.lock:
+        if 'team' in config.read() and config.journal.role_for(context.event['id']) != context.role_id:
+            raise PermissionError('通知与负责秘书不匹配')
         account, target = authorize(config, context.event, context.subscriptions, task=context.task,
                                     report=context.report, sending=True, policy=policy)
         fmt = target.get('format', 'text')
