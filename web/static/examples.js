@@ -8,6 +8,10 @@ const workflowExamples=(()=>{
   let waiting=null; // 未选择助手，仅含公开模板，不存放本人文字。
   const pair=()=>pairs.get(conversation.provider);
   const active=()=>!!pair()?.active;
+  // 一次性转入的草稿无法从公开模板重新取得，也不应另存到浏览器。
+  window.addEventListener('beforeunload',event=>{
+    if([...pairs.values()].some(d=>d.imported)){event.preventDefault();event.returnValue=''}
+  });
   const step=()=>path[path.length-1];
   const intent=()=>path.slice().reverse().find(s=>s.intent)?.intent||example.intent;
 
@@ -20,12 +24,15 @@ const workflowExamples=(()=>{
     if(!event.detail&&!event.pointerType)return;
     const {timeStamp:time,clientX:x,clientY:y}=event;
     const target=event.target.closest('button');
-    if(prior&&prior.target!==target&&time-prior.time<650&&Math.hypot(x-prior.x,y-prior.y)<16){
+    // 口述面板内部控制下一步按钮的启用时机。面板收起仍要防止误按下面的发送按钮。
+    const speech=prior?.target?.dataset.speech&&target?.dataset.speech;
+    if(!speech&&prior&&prior.target!==target&&time-prior.time<650&&Math.hypot(x-prior.x,y-prior.y)<16){
       event.preventDefault();event.stopImmediatePropagation();
       lastPress={time,x,y,target:prior.target};
       return;
     }
-    if(event.target.closest('#example-use,#example-exit,#intent-switch,#intent-dismiss')||
+    if(event.target.closest('#example-use,#example-exit,#intent-switch,#intent-dismiss,[data-device-op=take]')||
+       event.target.closest('[data-speech=cancel],[data-speech=undo],[data-speech=stop]')||
        active()&&event.target.closest('#owner-send,#owner-priority,#owner-receipt'))lastPress={time,x,y,target};
   },true);
   function draw(){
@@ -134,12 +141,12 @@ const workflowExamples=(()=>{
       $('#example-reason').textContent=message;
       $('#example-use').disabled=!!message;
     }
-    const d=pair(),item=d?.example||waiting?.example;
+    const d=pair(),item=d?.example||d?.imported||waiting?.example;
     panel.hidden=!item;
     if(!item)return;
     const editing=active(),ready=usable();
     const blocked=busy();
-    $('#intent-return').hidden=!!d?.saved;
+    $('#intent-return').hidden=!!d?.saved||!!d?.imported;
     const uncertain=receipt()?.unrecorded||d?.pending;
     dismiss.disabled=!!d&&!!(pendingOwner&&!receipt()?.unrecorded||sendingOwner||checkingReceipt||connections.busy());
     dismiss.textContent=d?.saved?'丢弃原草稿':uncertain?'放弃重试':'取消新需求';
@@ -152,7 +159,7 @@ const workflowExamples=(()=>{
       swap.hidden=false;swap.disabled=!!blocked||!!ownerText.value;
       return;
     }
-    const title=editing?item.name+' · 新需求草稿':
+    const title=editing?(d.imported?item.name:item.name+' · 新需求草稿'):
       ownerText.value?'新需求 · 原草稿保留在下方':'准备发送的需求';
     $('#intent-title').textContent=title;
     $('#intent-text').hidden=editing;
@@ -161,7 +168,7 @@ const workflowExamples=(()=>{
       (editing?'未查到入队记录。重试前请先核对会话。':'新需求的发送结果待核对，切回后可再查。'):
       blocked||(!ready?
       (conversation.textOnly?'当前助手仅支持文字。':firstUse.limited()?'当前助手额度受限。':'')+'请选择支持工具的助手。':
-      editing?'发送后，秘书会先核对已有配置。':'');
+      editing?(d.imported?'请核对接收方和内容，点击发送后才会提交。':'发送后，秘书会先核对已有配置。'):'');
     swap.hidden=editing?!d.other.text&&!uncertain:!d?.pending&&!ready&&!$('#assistant-start').hidden;
     swap.disabled=editing?dismiss.disabled:!!blocked;
     swap.textContent=editing?(d.other.text?'返回原草稿':'暂存新需求'):
@@ -232,6 +239,8 @@ const workflowExamples=(()=>{
         showError('#owner-error',null);
       }else if(d.saved){
         if(!confirm('丢弃这份保留的原草稿？'))return;
+      }else if(d.imported){
+        if(!confirm('这份转入的草稿尚未发送。丢弃后无法恢复，继续吗？'))return;
       }else if(text&&text!==d.intent&&!confirm('取消后会丢弃你对新需求的修改。继续吗？'))return;
       if(d.active)connections.restoreDraft(d.other);
       pairs.delete(conversation.provider);
@@ -245,6 +254,18 @@ const workflowExamples=(()=>{
     if(d.other.text){d.saved=true;d.active=false}
     else pairs.delete(conversation.provider);
   }
+  // 其他入口转来的文字同样暂存原稿、绑定助手，复用待答保护和原请求回执。
+  function importedDraft(name,text){
+    if(waiting||pair())throw Error('请先处理当前保留的草稿。');
+    const reason=busy();
+    if(reason)throw Error(reason);
+    if(!usable())throw Error('请先在目标会话连接可用的助手。');
+    if(text===undefined)return true;
+    pairs.set(conversation.provider,{imported:{name},intent:text,active:true,other:connections.takeDraft()});
+    connections.restoreDraft({text});
+    growComposer();
+    return true;
+  }
   window.addEventListener('DOMContentLoaded',async()=>{
     let data;
     try{data=await api('workflow-examples')}catch{return}
@@ -255,5 +276,5 @@ const workflowExamples=(()=>{
     $('#scope-examples').hidden=$('#more-examples').hidden=false;
     if(secretaryHistoryLoaded)updateComposer();
   });
-  return {intro,sync,connected,active,blocked,receipt,accepted,bound:id=>pairs.has(id),hasDraft:()=>!!waiting||pairs.size>0};
+  return {intro,sync,connected,active,blocked,receipt,accepted,importedDraft,bound:id=>pairs.has(id),hasDraft:()=>!!waiting||pairs.size>0};
 })();

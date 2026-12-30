@@ -197,15 +197,17 @@ const connections=(()=>{
     }
   }
   function takeDraft(){
-    return {text:ownerText.value,draftTurn,questionDraft,questionAtEdit,externalDraft};
+    return {text:ownerText.value,draftTurn,questionDraft,questionAtEdit,externalDraft,spoken:window.ownerSpeech?.draft()};
   }
   function restoreDraft(d){
     ownerText.value=d?.text||'';draftTurn=d?.draftTurn||null;
     questionDraft=d?.questionDraft||null;questionAtEdit=d?.questionAtEdit||null;
     externalDraft=!!d?.externalDraft;
+    window.ownerSpeech?.resume(d?.spoken);
   }
   // 切换秘书时仅保留各助手的普通输入。审批、问题、示例和待核实的回执不写进浏览器存储。
   function roleDrafts({refresh=false}={}){
+    if(window.ownerSpeech?.busy())window.ownerSpeech.cancel();
     if(!loaded&&ownerText.value)throw Error('正在加载会话，草稿已保留，请稍后再切换。');
     const drafts=new Map(stored);
     if(loaded)drafts.set(conversation.provider,{...takeDraft(),pendingOwner});
@@ -218,7 +220,8 @@ const connections=(()=>{
     if(!loaded)return null;
     // 刷新不能像主动切换一样拦截。每位助手独立筛选，保留其他助手的普通草稿。
     return [...drafts].filter(([id,d])=>d.text&&!sensitive(d)&&!workflowExamples.bound(id))
-      .map(([id,d])=>[id,{text:d.text,draftTurn:d.draftTurn,externalDraft:d.externalDraft}]);
+      .map(([id,d])=>[id,{text:d.text,draftTurn:d.draftTurn,externalDraft:d.externalDraft,
+        ...(d.spoken?{spoken:d.spoken}:{})}]);
   }
   function adopt(next,runs=[]){
     if(!next)return;
@@ -232,7 +235,8 @@ const connections=(()=>{
       if(different){
         // 普通草稿留在输入框。与审批、旧轮次或丢失回执绑定的草稿仅在原助手恢复。
         const own=stored.get(next.provider);
-        const bound=team.multiple()||questionDraft||pendingSubmission(ownerText.value.trim())||workflowExamples.bound(conversation.provider);
+        const bound=team.multiple()||questionDraft||pendingSubmission(ownerText.value.trim())||
+          window.ownerSpeech?.draft()!=null||workflowExamples.bound(conversation.provider);
         // 已改写的普通草稿可以随用户切换。旧回执单独保存，不用空白覆盖新稿。
         const resume=own?.text||workflowExamples.bound(next.provider);
         const keep=bound||resume&&ownerText.value;

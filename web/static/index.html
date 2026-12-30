@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"><link rel="stylesheet" href="/first-use.css"><link rel="stylesheet" href="/setup-guide.css"><link rel="stylesheet" href="/schedule.css"><link rel="stylesheet" href="/workflows.css"><link rel="stylesheet" href="/model-api.css"><link rel="stylesheet" href="/examples.css"><link rel="stylesheet" href="/version.css"><link rel="stylesheet" href="/team.css"></head>
+<head><link rel="icon" href="data:,"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>赛博秘书 · 工作空间</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/inbox.css"><link rel="stylesheet" href="/setup.css"><link rel="stylesheet" href="/first-use.css"><link rel="stylesheet" href="/setup-guide.css"><link rel="stylesheet" href="/schedule.css"><link rel="stylesheet" href="/workflows.css"><link rel="stylesheet" href="/model-api.css"><link rel="stylesheet" href="/examples.css"><link rel="stylesheet" href="/version.css"><link rel="stylesheet" href="/team.css"><link rel="stylesheet" href="/dictation.css"><link rel="stylesheet" href="/phone.css"></head>
 <body>
 <aside id="sidebar">
 <div class="brand"><span class="brand-mark">S</span><div>赛博秘书</div></div>
@@ -32,7 +32,7 @@
 <div class="heading"><h1>站内信</h1>
 <div class="line mail-controls"><select id="mail-role" aria-label="按秘书查看" hidden></select><div id="mail-tabs" role="group" aria-label="筛选站内信"></div>
 <button class="mail-refresh" data-op="mailRefresh" aria-label="刷新站内信" title="刷新站内信"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-1 5M20 4v7h-7"/></svg></button>
-<details id="mail-options"><summary aria-label="站内信设置" title="站内信设置">···</summary><div><button data-op="mailNotifications">系统通知</button><button data-op="mailRules">回执订阅</button></div></details>
+<details id="mail-options"><summary aria-label="站内信设置" title="站内信设置">···</summary><div><button data-op="mailNotifications">系统通知</button><button data-op="mailVoice">语音播报</button><button data-op="mailRules">回执订阅</button></div></details>
 </div></div>
 <p id="mail-error" role="status" hidden>暂时无法核对待办。已显示的是上次读取的内容，请刷新后再操作。</p>
 <div class="mail-grid"><div id="mail-list" aria-label="信件列表"></div>
@@ -107,6 +107,7 @@
 <p id="quota-note" role="status" hidden><span id="quota-reason"></span><button id="model-adjust" type="button" class="quiet" hidden>调整上限</button></p>
 <form id="owner-form" aria-label="给秘书发消息">
 <div id="owner-runs" aria-live="polite" hidden></div>
+<div id="owner-voice-panel" hidden></div>
 <label for="owner-text" id="first-label" hidden>第一条消息</label>
 <textarea id="owner-text" aria-label="给秘书的消息" rows="2" maxlength="8000" autocomplete="off" placeholder="给秘书发消息…" required></textarea>
 <div class="compose-controls">
@@ -124,6 +125,7 @@
 </div>
 <span id="owner-hint">Enter 发送，Shift + Enter 换行</span>
 <button type="button" class="quiet" id="chat-capabilities" aria-expanded="false" aria-controls="chat-scope" hidden>能做什么？</button>
+<button type="button" class="quiet" id="owner-mic" aria-controls="owner-voice-panel" hidden>口述</button>
 <div id="first-actions" hidden>
 <button type="button" class="primary" id="first-action"></button>
 <button type="button" class="quiet" id="first-alt" hidden></button>
@@ -171,6 +173,10 @@
 </div>
 <small id="usage-help">所有模型 API 共用。每次模型请求都计数，包括连接检测和回传工具结果。达到上限后暂停，本机次日零点恢复。</small>
 <p id="usage-error" class="form-error" role="alert" hidden></p>
+</section>
+<section class="line" aria-labelledby="voice-heading">
+<div><strong id="voice-heading">语音与设备</strong><p class="muted">口述在会话输入框开启。手机按当前秘书单独授权。</p></div>
+<div class="conversation-actions"><button type="button" id="voice-announcements">主动播报</button><button type="button" id="phone-settings">配对手机</button></div>
 </section>
 <h2>自动任务</h2>
 <form id="secretary-form" class="source-card">
@@ -383,4 +389,4 @@
 <dialog id="wizard" aria-labelledby="wizard-title"></dialog>
 <div id="toast" role="status" hidden></div><script src="/connectors.js"></script><script src="/app.js"></script><script src="/runtime.js"></script><script src="/session-settings.js"></script><script src="/reports.js"></script><script src="/secretary.js"></script><script src="/tools.js"></script>
 <script src="/workspace.js"></script><script src="/business.js"></script><script src="/activity.js"></script><script src="/delivery.js"></script>
-<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/schedule.js"></script><script src="/workflows.js"></script><script src="/examples.js"></script><script src="/attention.js"></script><script src="/team.js"></script><script src="/inbox.js"></script><script src="/version.js"></script></body></html>
+<script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/schedule.js"></script><script src="/workflows.js"></script><script src="/examples.js"></script><script src="/attention.js"></script><script src="/team.js"></script><script src="/inbox.js"></script><script src="/speech.js"></script><script src="/dictation.js"></script><script src="/phone.js"></script><script src="/version.js"></script></body></html>

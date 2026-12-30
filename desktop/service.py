@@ -1,4 +1,5 @@
 """本机维护协议。浏览器只能确认先前看过的选择，不能指定路径、命令、包地址或更新公钥。"""
+from contextlib import nullcontext
 from pathlib import Path
 import json
 import os
@@ -10,7 +11,7 @@ import threading
 import time
 
 from . import VERSION, work
-from .launcher import version_path, await_activation
+from .launcher import version_path, await_activation, require_compatible
 from . import releases
 from .storage import check_idle, ensure_empty, inspect_old, check_origin, summary
 
@@ -197,6 +198,11 @@ class Maintenance:
             raise ValueError('正在连接、处理或等待确认，请先回到原助手处理。')
         check_idle(self.root, live=True)
 
+    def previous_version(self):
+        version = releases.bundle_info(version_path(self.home, self.state['previous']))['version']
+        require_compatible(self.root, version)
+        return version
+
     def switch(self, action, **fields):
         # 先挡住页面提交和新投递。已收到的消息仍按原目标落盘，服务退出后再次核对。
         with self.gate, self.config.journal.lock:
@@ -205,8 +211,12 @@ class Maintenance:
             if action == 'import':
                 ensure_empty(self.root, live=True)
             self.idle()
-            self.config.journal.draining = True
-            self.command = dict(action=action, **fields)
+            # 预览后配置仍可能变化，且本次监督进程可能来自旧版本。关闭接收前由当前服务再核对。
+            with self.config.lock if action == 'rollback' else nullcontext():
+                if action == 'rollback':
+                    self.previous_version()
+                self.config.journal.draining = True
+                self.command = dict(action=action, **fields)
         threading.Thread(target=self.server.shutdown, daemon=True).start()
         return {'switching': True}
 
@@ -322,9 +332,7 @@ class Maintenance:
             return self.switch('install', **self.consume('activate', data['ticket']))
         if action == 'previous' and self.state['previous']:
             self.idle()
-            version = releases.bundle_info(version_path(self.home, self.state['previous']))['version']
-            if 'team' in self.config.read() and releases.version_tuple(version) < (0, 15, 0):
-                raise ValueError('该版本不支持秘书分工，已保留当前版本和所有数据。')
+            version = self.previous_version()
             return dict(version=version, ticket=self.offer('rollback'))
         if action == 'rollback':
             self.consume(action, data['ticket'])

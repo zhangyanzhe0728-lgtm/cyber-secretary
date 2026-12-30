@@ -22,6 +22,31 @@ from .releases import bundle_info, interpreter, version_tuple
 from .storage import atomic_json, legacy, snapshot, ensure_empty, check_idle, check_origin, validate_history, origin_lease
 
 
+# 启动器独立于工作台运行，仅按持久化配置中的能力标识判断最低可读版本。
+CONFIG_FEATURES = (
+    ((0, 15, 0), 'fields', 'team', '秘书分工'),
+    ((0, 16, 0), 'sources', 'voice', '配对设备事件源'),
+    ((0, 16, 0), 'local', 'voice_status', '语音状态查询工具'),
+    ((0, 16, 0), 'events', 'voice.requested', '语音查询事件规则'),
+)
+
+
+def require_compatible(root, version):
+    target = version_tuple(version)
+    pending = [(section, key, label) for minimum, section, key, label in CONFIG_FEATURES if target < minimum]
+    if not pending:
+        return
+    path = root / 'config.json'
+    plain(path)
+    doc = json.loads(path.read_text('utf-8'))
+    # 旧版启动时校验完整配置，停用订阅不会移除来源、工具或自定义规则。
+    selected = dict(fields=doc, sources={source['kind'] for source in doc['sources']},
+                    local=doc.get('extensions', {}).get('local', ()), events=doc.get('eventHandlingRules', {}))
+    missing = [label for section, key, label in pending if key in selected[section]]
+    if missing:
+        raise ValueError(f"目标版本 {version} 不支持当前配置中的{'、'.join(missing)}。已保留当前版本和全部数据。")
+
+
 def user_home():
     if sys.platform == 'win32':
         directory = Path(os.environ['LOCALAPPDATA'])
@@ -149,9 +174,7 @@ def plan(home, current, request):
         else:
             build = current['previous'] if action == 'rollback' else request['build']
             target = bundle_info(version_path(home, build))
-            if (version_tuple(target['version']) < (0, 15, 0)
-                    and 'team' in json.loads((active / 'config.json').read_text('utf-8'))):
-                raise ValueError('目标版本无法识别秘书分工，不能使用当前数据回退。')
+            require_compatible(active, target['version'])
             info = snapshot(active, dest)
             next_state.update(build=build, version=target['version'], result='rolledBack' if action == 'rollback'
                               else 'updated', previous=None if action == 'rollback' else current['build'])

@@ -246,7 +246,9 @@ function updateComposer(){
   const busy=ownerTurn||ownerBacklog||connections.running();
   const connecting=firstUse.sync();
   composerRevision=config.revision;
-  const blocked=connecting||sendingOwner||checkingReceipt||setupBusy||questionNeedsSync(setupReview)||workflowExamples.blocked()||
+  window.ownerSpeech?.sync();
+  const dictating=window.ownerSpeech?.busy();
+  const blocked=connecting||sendingOwner||checkingReceipt||dictating||setupBusy||questionNeedsSync(setupReview)||workflowExamples.blocked()||
     !secretaryHistoryLoaded||!ownerText.value.trim()||['pending','running'].includes(secretaryRebuildState);
   ownerSteer.hidden=!conversation.nativeThreads||enable||!ownerTurn||waitingApproval||!!questionDraft||workflowExamples.active();
   ownerPriority.hidden=enable||!ownerBacklog||workflowExamples.active();
@@ -256,7 +258,7 @@ function updateComposer(){
   const direct=connections.current()?.modelApi;
   const limited=!direct&&firstUse.limited();
   ownerSend.formNoValidate=limited;
-  if(limited)ownerSend.disabled=sendingOwner||checkingReceipt||firstUse.busy()||connections.busy();
+  if(limited)ownerSend.disabled=sendingOwner||checkingReceipt||dictating||firstUse.busy()||connections.busy();
   const enableTeam=enable&&team.multiple();
   ownerSend.querySelector('span').textContent=limited?'切换助手':checkingReceipt?'核对中…':sendingOwner?'发送中…':
     enableTeam?'启用工作台并发送':enable?'启用并发送':busy?'排到队尾':'发送';
@@ -304,7 +306,7 @@ function acceptActivation(sent,payload){
   }
 }
 async function sendOwner(mode,explicit=false,receiptOnly=false){
-  if(sendingOwner||checkingReceipt)return;
+  if(sendingOwner||checkingReceipt||window.ownerSpeech?.busy())return;
   if(!receiptOnly&&firstUse.limited()){connections.openMenu(true);return}
   // 切页和保存配置可能早于轮询。过期的「发送」按钮不能替用户确认「启用并发送」。
   const revision=composerRevision,connection=firstUse.mode();
@@ -449,6 +451,7 @@ async function refreshSecretary(showLoading=false){
     if(beforeDecision!==setupMutation)return;
     if(state.conversation?.selection!==conversation.selection&&(sendingOwner||checkingReceipt||setupBusy))return;
     connections.adopt(state.conversation,state.runs);
+    window.updatePhoneDraftCount?.(state.phoneDrafts);
     for(const provider of state.disconnected||[])firstUse.update(provider);
     const waiting=state.waitingProviders?.[0];
     $('#primary-waiting').hidden=!waiting;

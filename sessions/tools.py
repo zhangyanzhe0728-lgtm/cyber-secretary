@@ -149,7 +149,8 @@ def mcp_config(servers, agent_tools=(), bridge=None, *, secretary=False):
     definitions.extend(agent_definition(item) for item in agent_tools if item['enabled'])
     env = {'CYBER_SECRETARY_TOOLS': json.dumps(definitions, ensure_ascii=False)}
     if bridge:
-        definitions.extend(deepcopy(AGENT_CONTROL_DEFINITIONS))
+        if not events.get('_subscriptionOnly'):
+            definitions.extend(deepcopy(AGENT_CONTROL_DEFINITIONS))
         if bridge.get('canReport'):
             definitions.append(deepcopy(REPORT_TOOL_DEFINITION))
         env['CYBER_SECRETARY_TOOLS'] = json.dumps(definitions, ensure_ascii=False)

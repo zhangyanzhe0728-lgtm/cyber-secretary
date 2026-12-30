@@ -1,0 +1,64 @@
+section[aria-labelledby="voice-heading"]{margin-bottom:18px}
+#phone-incoming{
+  border-color:var(--edge);background:var(--soft);color:var(--leaf);font-weight:550;
+  width:100%;max-width:920px;display:block;margin:0 auto 10px;text-align:left;white-space:normal
+}
+#phone-panel{
+  width:min(550px,94vw);max-height:90dvh;padding:0 22px 21px;overflow-wrap:anywhere;overscroll-behavior:contain;
+  background:white;color:var(--ink);border:1px solid var(--edge);border-radius:16px
+}
+#phone-panel .dialog-heading{
+  position:sticky;top:0;z-index:1;background:inherit;margin:0 0 10px;padding:15px 0 10px;border-bottom:1px solid var(--edge)
+}
+#phone-title{font-size:18px;flex:1;min-width:0}
+#phone-error,#phone-message{margin:10px 0;font-size:13px;scroll-margin-top:85px}
+#phone-message{color:var(--leaf)}
+#phone-message:empty,#phone-panel small:empty{display:none}
+#phone-content{display:grid;gap:10px}
+#phone-content>div{min-width:0;scroll-margin-top:80px}
+#phone-panel .phone-card,#phone-invitation{
+  padding:13px 15px;margin:8px 0;border:1px solid var(--edge);border-radius:12px;background:var(--paper)
+}
+#phone-panel .phone-device{display:flex;gap:10px;align-items:center;justify-content:space-between}
+#phone-panel .phone-device button{flex:none}
+#phone-panel .phone-code{
+  padding:8px;color:var(--leaf);text-align:center;font-size:23px;letter-spacing:.09em;font-weight:600
+}
+#phone-panel label{margin:10px 0;font-size:13px}
+#phone-panel label.check{cursor:pointer}
+#phone-panel input[type="checkbox"]{flex:none;accent-color:var(--leaf);width:17px;height:17px;margin:0}
+#phone-panel .line,#phone-save-query{margin-top:10px}
+#phone-panel p,#phone-panel small{margin:6px 0;color:#50695d;font-size:13px;line-height:1.6}
+#phone-panel .phone-text{white-space:pre-wrap;font-size:15px;color:var(--ink)}
+#phone-panel .phone-invalid{color:#a13e2b}
+#phone-panel [data-scope],#phone-panel [data-phrases]{display:block;white-space:pre-wrap}
+#phone-panel input,#phone-panel select{font-size:14px;background:#fff;color:var(--ink);margin-top:4px}
+#phone-panel details{padding:0 0 8px;border-bottom:1px solid var(--edge)}
+#phone-panel summary{cursor:pointer;font-size:14px;font-weight:600;padding:9px 0;color:var(--leaf)}
+#phone-panel summary:focus-visible{outline:3px solid #6bab92;outline-offset:2px}
+#phone-panel button{white-space:normal}
+#phone-panel .quiet{color:var(--leaf);font-size:13px}
+#phone-invitation img{display:block;margin:10px auto;image-rendering:pixelated}
+@media(max-width:560px){
+  #phone-panel{padding:0 14px 14px}
+  #phone-panel .dialog-heading{gap:4px}
+  #phone-panel input,#phone-panel select{font-size:16px}
+  #phone-panel button,#phone-panel summary,#phone-incoming{min-height:42px}
+  #phone-panel button{padding:8px}
+  #phone-panel .phone-card,#phone-invitation{padding:10px}
+  #phone-panel .phone-device{flex-wrap:wrap}
+}
+@media(prefers-color-scheme:dark){
+  #phone-panel{
+    --paper:#182a24;--leaf:#85dbb6;--ink:#e6f5ef;--edge:#3d5a4f;
+    color-scheme:dark;background:#101b18;border-color:var(--edge)
+  }
+  #phone-panel p,#phone-panel small,#phone-panel label,#phone-panel .close{color:#b1cbc1}
+  #phone-panel .quiet,#phone-panel summary{color:var(--leaf)}
+  #phone-panel #phone-error,#phone-panel .phone-invalid{color:#ffb69d}
+  #phone-panel input,#phone-panel select,#phone-panel button{background:#1d332b;border-color:var(--edge);color:var(--ink)}
+  #phone-panel button.danger{color:#ffb69d}
+  #phone-panel button.primary{background:var(--leaf);color:#0c2821}
+  #phone-panel button:not(:disabled):hover{filter:brightness(1.1)}
+  #phone-panel button.primary:not(:disabled):hover{filter:brightness(.93)}
+}

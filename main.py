@@ -48,6 +48,8 @@ def main() -> None:
 
 def serve(args, server, maintenance=None, *, held=None):
     import json
+    from web import transcribe
+    transcribe.load_environment()
     from desktop.storage import check_detached_roles, validate_history, validate_workspace
     root = args.config.parent.resolve()
     validate_workspace(root)
@@ -106,6 +108,7 @@ def serve(args, server, maintenance=None, *, held=None):
             try:
                 server.serve_forever(poll_interval=0.2)
             finally:
+                config.voice.close()
                 config.setup.connections.close()
                 conversations.close()
                 secretary.close()
@@ -124,6 +127,7 @@ def serve(args, server, maintenance=None, *, held=None):
         pass
     finally:
         stopping.set()
+        config.voice.close()
         config.setup.connections.close()
         # 安装版须等实时通道排空并落盘，才能通知启动器重新检查工作台。
         worker.join(timeout=None if maintenance else 40)

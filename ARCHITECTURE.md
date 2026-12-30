@@ -190,6 +190,14 @@
 - 仅允许本人在本机事项详情明确确认，或有权的直接发起方在原委派或已核实的回报中显式调用完成工具。先验证身份、当前轮次、结束依据、未结束的下级事项、在途任务、审批及未知结果。子任务不能自己关闭，旧确认不能结束更新后的轮次。
 - 按任务与接管序号持久化完成凭据，再停止会话进程。配置与结果查询不唤醒已完成会话。手动重新接管增加序号，原确认留作历史。服务只在未确认时恢复子会话。旧版任务没有此类凭据时按未确认处理。
 
+## 语音入口与原事项
+
+1. 电脑口述只改当前草稿，本人发送沿用 `owner.message`。配对设备的输入先留在授权进程内。只有本人确认的只读查询才由[受限来源](events/impl/voice.py)产生 `voice.requested`，事件只含请求号和本机核实的原事件引用。Qwen 前台工具只能交草稿。
+2. [配对服务](web/phone.py)绑定设备、来源、秘书、订阅、原事项、自动任务助手和配置版本。[查询工具](integrations/voice_queries.py)根据本轮真实路由检查授权，按原队列和原信返回有限状态。它没有指定其他对象的参数。模型答复、出队或轮次结束都不能代替工具凭据。
+3. 短语、目标订阅、返回范围和业务规则来自[配置模板](integrations/voice_query.json)与[示例](examples/voice.json)。工作台正常路由负责分工。播报消费已提交的来信标识，临播放前复查归属、版本、未读、录音和静音。文案来自[通用提示配置](inbox/announcements.json)。手机查询提示只取本设备的确认回执。
+
+验收运行 `test_voice`、`test_voice_submission`、`test_announcements`、`test_dictation`。分别执行 `python -B -X utf8 tests/probe_team.py api`、`codex` 和 `codebuddy` 三种参数，核对双秘书、试配、原信、手机查询和撤权。分别追加 `--single` 再跑一遍，检查单秘书的查询权限与本人会话恢复。浏览器运行 `node tests/test_start.cjs --dictation`，另加 `--codebuddy` 或 `--model-api`。再运行 `node tests/test_phone_ui.cjs`、`node tests/test_phone_ui_pair.cjs` 和 `node tests/test_announcements.cjs`。这些用例使用隔离目录、合成样本和本机服务，真实麦克风与第三方服务需另外验证。
+
 ## 验收
 
 首次体验回归见[模板隔离测试](tests/test_examples.py)和[浏览器测试](tests/test_examples.cjs)。分别运行 `node tests/test_start.cjs --examples --first=empty`、`--examples --first=login`、`--examples --first=both`、`--examples --first=both --guidance` 与 `--examples --model-api`。核对所有示例路径、移动端与键盘操作、取消连接、回执不明、待答保护和原草稿恢复。浏览器流程测试从示例进入本人发送，独立验证试配、授权、实际提交与同一封信的更新。

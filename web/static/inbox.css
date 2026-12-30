@@ -22,6 +22,41 @@
 .mail-notifications p{font-size:14px;line-height:1.8;color:#536e61;margin:0}
 .mail-notifications .line{border-top:1px solid var(--edge);padding-top:14px;gap:12px}
 .mail-notifications .muted{flex:1 1 200px}
+.mail-voice{display:grid;gap:16px;min-width:0}
+.mail-voice .voice-row,.mail-voice .voice-example{display:flex;gap:12px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.mail-voice :is(label,p){margin:0;line-height:1.7}
+.mail-voice p,.mail-voice [role=status]{color:#526d62;font-size:13px}
+.mail-voice .check{font-size:14px;cursor:pointer}
+.mail-voice input[type=checkbox]{width:17px;height:17px;accent-color:var(--leaf);flex:none}
+.mail-voice .voice-example{border-radius:12px;background:var(--soft);padding:14px 17px;font-size:16px}
+.mail-voice .voice-example span{flex:1 1 135px}
+.mail-voice .voice-fields label{flex:1 1 175px;min-width:0}
+.mail-voice #announce-hours label{flex-basis:120px}
+.mail-voice .voice-fields :is(input,select){width:100%;max-width:100%;min-width:0}
+.mail-voice fieldset{margin:0;padding:0;border:none;min-width:0}
+.mail-voice fieldset .voice-row{justify-content:flex-start}
+.mail-voice legend{padding:0;margin-bottom:6px;font-size:13px}
+.mail-voice .voice-footer{border-top:1px solid var(--edge);padding-top:14px}
+.mail-voice button:disabled{cursor:default}
+@media(max-width:480px){
+  .mail-voice{gap:12px}
+  .mail-voice .voice-example{padding:12px}
+  .mail-voice .voice-footer{position:sticky;bottom:0;background:white;padding-block:11px}
+}
+@media(prefers-color-scheme:dark){
+  #panel:has(.mail-voice){
+    --paper:#182a24;--leaf:#85dbb6;--ink:#e6f5ef;--edge:#3d5a4f;
+    background:#101b18;color:var(--ink);color-scheme:dark;border-color:var(--edge)
+  }
+  #panel:has(.mail-voice) :is(.dialog-heading,.voice-footer){background:#101b18}
+  #panel:has(.mail-voice) :is(label,legend,h2,button.close){color:var(--ink)}
+  #panel:has(.mail-voice) #panel-error{color:#ffb69d}
+  .mail-voice :is(input,select,button){background:#1d332b;color:var(--ink);border-color:var(--edge)}
+  .mail-voice button.primary{background:var(--leaf);color:#0c2821;border-color:var(--leaf)}
+  .mail-voice button:not(:disabled):hover{filter:brightness(1.1)}
+  .mail-voice p,.mail-voice [role=status]{color:#bed6cc}
+  .mail-voice .voice-example{background:#213d32;color:#e5f3ed}
+}
 .mail-grid{display:grid;grid-template-columns:minmax(262px,33%) minmax(0,1fr);gap:22px;align-items:start}
 #mail-list{display:grid;gap:22px;min-width:0;max-height:calc(100vh - 175px);overflow:auto;padding:3px;position:sticky;top:78px}
 .mail-section{display:grid;gap:8px;min-width:0;grid-template-columns:minmax(0,1fr)}

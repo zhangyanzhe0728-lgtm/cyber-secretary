@@ -11,6 +11,20 @@ from .roles import role_config, role_of
 
 
 class WorkspaceSession(SessionLog):
+    def check_input(self, job):
+        """配对设备只在本次授权存续期间可查询，重启、撤权或改派后不再提交。"""
+        from events.impl.voice import REQUEST
+        if self.identity_task_id == 'secretary' and REQUEST in job['event']:
+            self.check_event(json.loads(job['event']))
+
+    def check_event(self, event):
+        from events.impl.voice import REQUEST
+        if self.identity_task_id == 'secretary' and event.get('type') == REQUEST:
+            portal = getattr(self.config, 'voice', None)
+            if not portal:
+                raise PermissionError('本次设备授权已结束，请重新配对')
+            portal.check_job(role_of(self), self.target, event)
+
     def delegation_current(self, job):
         if self.identity_task_id == 'secretary':
             return True

@@ -92,6 +92,7 @@ class ToolSession(WorkspaceSession, LocalSession):
         return None
 
     def check_send(self, job):
+        self.check_input(job)
         if not self.owns_lock:
             raise ConnectionIssue('restricted')
         if (not self._workspace_enabled() or not self.delegation_current(job)) and not (
@@ -136,6 +137,7 @@ class ToolSession(WorkspaceSession, LocalSession):
                                         note='仅用于核对原请求和完成条件，不能据此新增授权。')}
 
     def execute(self, job, before_send, cancel):
+        self.check_input(job)
         if self.meta('text:' + job['id']):
             return self.execute_text(job, before_send, cancel)
         if not self.agent_bridge.get('url'):
@@ -161,8 +163,8 @@ class ToolSession(WorkspaceSession, LocalSession):
                     before_send()
                 else:
                     def check_and_reserve():
-                        # 领取后可能等待队列写锁，取得锁后复查工作台的当前开关。
-                        if not self._workspace_enabled() or not self.delegation_current(job):
+                        # 持有队列写锁时，只从已发布快照读开关。事件授权在事务外复核。
+                        if not turn.workspace_enabled or not self.delegation_current(job):
                             raise ConnectionIssue('disabled')
                         if reserve is not None:
                             reserve()
@@ -170,6 +172,8 @@ class ToolSession(WorkspaceSession, LocalSession):
                     before_send(check_and_reserve)
                     if not self._workspace_enabled() or not self.delegation_current(job):
                         raise RejectedRequest('disabled')
+                # 排队或预占额度期间，发起本轮请求的授权可能已失效。
+                turn.check_submission()
                 self.active_settings = settings
                 turn.started = True
 

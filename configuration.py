@@ -18,6 +18,7 @@ from events import EventBus, adapters
 from events.routing import Journal, evaluate
 from events.registry import ToolRefused, validate_hit_sample
 from events.impl.chat import CHAT_SOURCE, CHAT_SUBSCRIPTION, OWNER_MESSAGE, SETUP_TOOLS
+from events.impl.voice import validate_subscription as validate_voice_subscription
 from events.impl.inbox import INBOX_SOURCE
 from events.impl.agent import AGENT_SOURCE
 from events.catalog import event_types, validate_conditions, validate_event_handling
@@ -149,6 +150,7 @@ def validate_config(document: dict) -> dict:
             raise ValueError('该事件仅限内部处理，不能绑定外发授权')
         if item.get('restricted') and set(tools) - local_tools:
             raise ValueError('该事件只能选择已注册的本机工具')
+        validate_voice_subscription(subscription)
         dingtalk_notices.validate(subscription, known_groups, accounts, local_readers, document['agentTools'])
         if grants or 'replyMode' in subscription:
             dingtalk_config.validate_grants(subscription, source, known_groups, accounts, agent_names)

@@ -58,6 +58,13 @@ def exercise(folder, bundle):
             assert info['empty'] and info['desktop'] and info['version'] == VERSION
             assert request(ready, '/api/workflow-examples')
             assert request(ready, '/team.js') and request(ready, '/team.css')
+            for entry in ('phone.js','speech.js','dictation.js','phone.css','dictation.css'):
+                assert request(ready, '/' + entry)
+            devices = request(ready, '/api/phone', dict(action='status'))
+            assert not devices['active'] and not devices['devices'] and not devices['drafts']
+            assert not devices['queries'] and not devices['pending']
+            assert 'available' in request(ready, '/api/transcribe', dict(action='status'))
+            request(ready, '/api/phone', dict(action='status'), status=403, instance='old')
             team = request(ready, '/api/workspace', dict(op='team'))
             assert team['current'] == 'default' and len(team['roles']) == 1
             assert team['assignments'] == {} and team['conflicts'] == []
@@ -82,6 +89,8 @@ def exercise(folder, bundle):
         with running(home, migrated) as (ready, info):
             assert info['paused']
             request(ready, '/api/workspace', dict(op='ownerMessage'), status=403)
+            request(ready, '/api/phone', dict(action='invite',origin='qwen'), status=403)
+            request(ready, '/api/transcribe', dict(action='status'), status=403)
             request(ready, '/api/workspace', dict(op='inbox', action='list'))
             assert request(ready, '/api/version', dict(action='review'))['ticket']
         migrated.pop('source')
@@ -158,7 +167,7 @@ def verify(archive):
             assert not (bindings.parents[2] / 'maturin').exists()
         subprocess.run([str(python), '-I', '-B', '-X', 'utf8', str(bundle / 'app/desktop_host.py'),
                         '--check'], cwd=folder, check=True)
-        subprocess.run([str(python), '-I', '-B', '-c', 'import mcp, httpx, regex, tzdata, PIL; import ' +
+        subprocess.run([str(python), '-I', '-B', '-c', 'import mcp, httpx, regex, tzdata, PIL, segno; import ' +
                         ('win32cred' if sys.platform == 'win32' else 'keyring.backends.macOS')],
                        check=True, cwd=folder)
         tests = Path(__file__).resolve().parents[1] / 'tests'
@@ -166,8 +175,9 @@ def verify(archive):
         subprocess.run([str(python), '-I', '-B', '-X', 'utf8', '-c',
                         'import sys, unittest; sys.path[:0] = sys.argv[1:3]; '
                         'unittest.main(module=None, argv=["packaged-team", "test_team", '
-                        '"test_team_inbox", "test_team_tools", "test_team_routing", "test_team_views"])',
-                        str(bundle / 'app'), str(tests)], check=True, cwd=folder, timeout=240)
+                        '"test_team_inbox", "test_team_tools", "test_team_routing", "test_team_views", '
+                        '"test_voice", "test_voice_submission", "test_dictation", "test_announcements"])',
+                        str(bundle / 'app'), str(tests)], check=True, cwd=folder, timeout=360)
         exercise(folder, bundle)
     print('通过 · 安装包、独占、旧页面、迁入、暂停、恢复、备份与回退', system)
 

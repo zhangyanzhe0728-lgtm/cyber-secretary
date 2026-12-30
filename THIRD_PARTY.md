@@ -37,6 +37,7 @@
 | [regex](https://pypi.org/project/regex/) | 限时正则匹配 | 2026.12.31 | Apache-2.0 AND CNRI-Python |
 | [tzdata](https://pypi.org/project/tzdata/) | 时区数据 | 2026.6 | Apache-2.0 |
 | [Pillow](https://pypi.org/project/pillow/) | 图片处理 | 13.0.0 | MIT-CMU |
+| [Segno](https://pypi.org/project/segno/1.6.6/) | 本机生成一次性配对二维码 | 1.6.6 | BSD-3-Clause，发行包保留 `segno-1.6.6.dist-info/licenses/LICENSE` |
 | [HTTPX](https://pypi.org/project/httpx/) | 模型、GitLab 等 HTTP 请求 | 0.29.0 | BSD-3-Clause |
 | [pywin32](https://pypi.org/project/pywin32/) | 仅 Windows，系统凭据管理器 | 312 | PSF，另见 [Win32 扩展许可](https://github.com/mhammond/pywin32/blob/main/win32/License.txt) |
 | [keyring](https://keyring.readthedocs.io/en/latest/) | 仅 macOS，系统钥匙串 | 25.7.0 | [MIT](https://github.com/jaraco/keyring/blob/main/pyproject.toml) |
@@ -48,6 +49,9 @@ Intel Mac 发行包的 cryptography 扩展从上游同版源码构建，静态�
 用项目解释器运行 `python -m pip list` 查看实际版本。直接与间接依赖的完整许可请核对所安装的发行包及其声明。
 
 ## 其他工具与服务
+
+- 浏览器本机识别与系统中文语音取决于用户的操作系统、浏览器和语言包。这些组件不随本项目分发。
+- [通义语音识别](https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference)和 [Qwen Audio Agent](https://github.com/QwenAudio/qwen-audio-agent/tree/v2.3.0) 是相互独立的可选接入。项目只提供请求适配和本机 MCP 工具，未打包它们的程序、模型、音色或账号。启用前请核对服务协议、计费和[语音助手的隐私说明](https://github.com/QwenAudio/qwen-audio-agent/blob/v2.3.0/PRIVACY.md)。本项目与上述提供方没有隶属关系。
 
 - GitLab 与外部 MCP 的接入按需配置。请核对相应的服务条款、可用区域、数据范围和费用。
 - [浏览器测试](tests/test_start.cjs) 另需 Node.js、Playwright Core 和兼容浏览器。它们不随项目分发。

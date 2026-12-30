@@ -22,7 +22,7 @@ const roleSession=(()=>{
   let roleId,tabId;
   try{
     roleId=sessionStorage.getItem(key);
-    // 多秘书工作台重载时续用本页的助手选择。新开和复制的页面分配独立标识。
+    // 工作台重载时保留本页的助手选择和草稿领取资格。新开和复制的页面分配独立标识。
     const resume=sessionStorage.getItem(key+'.resume');
     sessionStorage.removeItem(key+'.resume');
     if(performance.getEntriesByType('navigation')[0]?.type==='reload'&&/^[a-f0-9]{32}$/.test(resume))tabId=resume;

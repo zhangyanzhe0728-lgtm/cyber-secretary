@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<title>赛博秘书 · 手机</title>
+<script src="/app.js"></script>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/dictation.css">
+<script src="/speech.js" defer></script>
+</head>
+<body>
+<header>
+  <span aria-hidden="true">S</span>
+  <strong>赛博秘书</strong>
+  <small id="connection" role="status">正在连接</small>
+</header>
+<main>
+  <section id="offline" hidden>
+    <h1>尚未连接</h1>
+    <p>在电脑上打开「秘书配置」，选择要配对的秘书，再用这台手机打开配对链接。</p>
+  </section>
+  <section id="join" hidden>
+    <h1>连接这台手机</h1>
+    <p>只打开自己从电脑工作台生成的链接。</p>
+    <label for="name">设备名称</label>
+    <input id="name" value="我的手机" maxlength="24" autocomplete="off">
+    <button id="pair" type="button" class="primary">发起配对</button>
+  </section>
+  <section id="pending" hidden>
+    <h1>核对配对码</h1>
+    <p>连接到 <strong id="target"></strong></p>
+    <strong id="code" dir="ltr"></strong>
+    <p>请在 3 分钟内核对两端显示的配对码。确认一致后，在电脑上允许连接。</p>
+  </section>
+  <section id="editor" hidden>
+    <h1>发给<bdi class="role"></bdi></h1>
+    <p id="scope"></p>
+    <div class="sheet">
+      <label for="text">消息内容</label>
+      <textarea id="text" rows="4" maxlength="800" autocomplete="off" spellcheck="false"
+        placeholder="点口述，或在这里打字…"></textarea>
+      <div id="speech"></div>
+    </div>
+    <button id="prepare" type="button" class="primary">核对内容</button>
+    <details id="allowed" hidden>
+      <summary>可直接查询什么？</summary>
+      <p id="query"></p>
+      <div id="phrases"></div>
+    </details>
+  </section>
+  <section id="review" hidden>
+    <h1 id="instruction"></h1>
+    <p>接收方　<bdi class="role"></bdi></p>
+    <div class="sheet">
+      <strong id="preview-label"></strong>
+      <p id="preview-text" dir="auto"></p>
+    </div>
+    <p id="safety"></p>
+    <button id="confirm" type="button" class="primary"></button>
+    <button id="edit" type="button">返回修改</button>
+  </section>
+  <section id="result" hidden>
+    <h1 id="state" aria-live="polite"></h1>
+    <p><bdi class="role"></bdi></p>
+    <small id="request-code" hidden></small>
+    <div class="sheet" id="receipt">
+      <strong id="label"></strong>
+      <p id="hint" dir="auto"></p>
+    </div>
+    <p id="receipt-note"></p>
+    <button id="check" type="button" class="primary">查进度</button>
+    <button id="withdraw" type="button" hidden>撤回草稿</button>
+    <button id="another" type="button" hidden>再说一条</button>
+  </section>
+  <section id="retry" hidden>
+    <h1>连接中断</h1>
+    <p>检查手机网络与电脑工作台的连接。重连不会重新发送消息。</p>
+    <button type="button" id="reconnect" class="primary">重新连接</button>
+  </section>
+  <p role="alert" id="error"></p>
+  <div id="cue" hidden>
+    <small id="playback" aria-live="polite"></small>
+    <button id="stop" type="button" hidden>停止播放</button>
+    <button id="mute" type="button">静音</button>
+  </div>
+  <p id="session" hidden>连接仅保留在此标签页，最长 12 小时。电脑工作台重启后需重新配对。</p>
+  <noscript>需要允许此网址使用 JavaScript 才能配对。</noscript>
+</main>
+</body>
+</html>

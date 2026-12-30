@@ -4,12 +4,13 @@ import sqlite3
 import threading
 import time
 
-from .impl import feeds
+from .impl import feeds, voice
 from .impl.feeds import gitlab, next_tick, once_slot, timer, validate_git, validate_timer
 from .registry import (Adapter, ENV_NAME, cursor_key, enabled_types, make_event, register_source,
                        register_tool, sources, tools)
 
 feeds.register()
+voice.register()
 
 
 def definitions(common=()):

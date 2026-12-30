@@ -1,0 +1,33 @@
+{
+  "source": {
+    "kind": "voice",
+    "config": {
+      "subscriptionId": "",
+      "phrases": "",
+      "showNumber": "no",
+      "stateLabels": "{}"
+    }
+  },
+  "subscription": {
+    "delivery": "internal",
+    "enabled": false,
+    "match": {
+      "type": "voice.requested"
+    },
+    "tools": [
+      "ext_local_voice_status"
+    ],
+    "autoTools": [
+      "ext_local_voice_status"
+    ],
+    "rules": [
+      {
+        "title": "仅核对本次指定的进度",
+        "rules": [
+          "调用 ext_local_voice_status 核对本轮已授权事项。仅根据返回的状态报告进展，缺少凭据时说明尚待核对。",
+          "不要查询其他事项或执行修改、委派、重试和外发。状态取回后结束本次查询。原事项的完成条件和锁保持不变。"
+        ]
+      }
+    ]
+  }
+}

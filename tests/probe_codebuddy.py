@@ -15,7 +15,8 @@ import time
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+if __name__ == '__main__':
+    sys.path.insert(0, str(ROOT))  # 被安装版测试导入时保留安装包的程序目录优先级
 from configuration import ConfigStore
 from events import adapters
 from sessions import codebuddy, task_lifecycle

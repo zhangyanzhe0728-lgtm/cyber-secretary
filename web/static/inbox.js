@@ -475,6 +475,120 @@ actions.mailNotifications=async()=>{
   toggle.onchange=()=>update(false);
   test.onclick=()=>update(true);
 };
+// 工作台进程串行播放提示。录音前等待已开始的声音停止，页面意外退出时服务端自动释放。
+window.beginVoiceCapture=async onLost=>{
+  const capture=(phase,token)=>request('announcementCapture',{phase,token});
+  const {token}=await capture('begin');
+  if(!token)return async()=>{};
+  let ended=false,timer;
+  const renew=async()=>{
+    try{
+      await capture('renew',token);
+      if(!ended)timer=setTimeout(renew,15000);
+    }catch{
+      if(!ended)onLost?.();
+    }
+  };
+  timer=setTimeout(renew,15000);
+  return async()=>{
+    if(ended)return;
+    ended=true;
+    clearTimeout(timer);
+    await capture('end',token).catch(()=>{});
+  };
+};
+
+$('#voice-announcements').onclick=()=>action(()=>window.openAnnouncementSettings());
+actions.mailVoice=window.openAnnouncementSettings=async()=>{
+  if(document.body.classList.contains('paused'))return toast('请先恢复工作台，再设置播报。',true);
+  if($('#panel').open)return;
+  let state=await request('announcements');
+  if($('dialog[open]')||document.body.classList.contains('paused'))return;
+  if(!state.available)return panel('语音播报','<p>'+esc(state.issue)+'</p>');
+  const p=state.prefs, roles=Object.entries(state.names);
+  panel('语音播报',`<section class="mail-voice">
+    <div class="voice-row"><label class="check"><input id="announce-on" type="checkbox" role="switch" ${p.enabled?'checked':''}>本机播报站内信</label>
+      <button type="button" id="announce-mute"></button></div>
+    <p>仅播报通用提示，隐藏标题和正文。秘书服务运行期间，关闭浏览器也能收到语音提醒。</p>
+    <div class="voice-example"><span id="announce-text"></span>
+      <button type="button" id="announce-test">试听</button></div>
+    <div class="voice-row voice-fields">
+      <label>提醒范围<select id="announce-which">${option('all','所有新消息和更新',p.pendingOnly?'':'all')}${option('pending','仅待我处理',p.pendingOnly?'pending':'')}</select></label>
+      <label>提示方式<select id="announce-style">${Object.entries(state.styles).map(([id,s])=>option(id,s.label,p.style)).join('')}</select></label>
+    </div>
+    <fieldset ${roles.length===1?'hidden':''}><legend>播报哪些秘书的来信</legend>
+      <div class="voice-row">${roles.map(([id,name])=>`<label class="check"><input type="checkbox" name="announce-role" value="${esc(id)}" ${roles.length===1||p.roles.includes(id)?'checked':''}>${esc(name)}</label>`).join('')}</div>
+    </fieldset>
+    <label class="check"><input id="announce-quiet" type="checkbox" ${p.quiet?'checked':''}>设置勿扰时段（按电脑时间）</label>
+    <div class="voice-row voice-fields" id="announce-hours">
+      <label>开始<input type="time" id="announce-from" value="${esc(p.quiet?.[0]||'22:00')}"></label>
+      <label>结束<input type="time" id="announce-to" value="${esc(p.quiet?.[1]||'08:00')}"></label>
+    </div>
+    <div class="voice-row voice-footer"><span role="status" id="announce-status"></span>
+      <button type="button" id="announce-save" class="primary">保存设置</button></div>
+  </section>`);
+  const here=$('.mail-voice'), dialog=$('#panel'), error=$('#panel-error'), status=$('#announce-status');
+  const mute=$('#announce-mute'), test=$('#announce-test'), save=$('#announce-save');
+  const style=$('#announce-style'), which=$('#announce-which'), quiet=$('#announce-quiet');
+  const visible=()=>here.isConnected&&dialog.open;
+  let pending=false, dirty=false, stale=false, timer, seq=0, validation='';
+  const render=()=>{
+    const blocked=state.recording||state.quiet||state.prefs.muted;
+    const label=state.recording?'口述中':state.prefs.muted?'已静音':state.quiet?'勿扰时段':
+      state.playing?'正在准备或播放…':state.prefs.enabled?'已开启':'已关闭';
+    status.textContent=dirty?'更改尚未保存':label;
+    mute.textContent=state.prefs.muted?'解除静音':'立即静音';
+    mute.disabled=pending||stale;
+    test.textContent=state.playing?'停止播放':'试听';
+    test.disabled=pending||!state.playing&&blocked;
+    save.disabled=pending||stale||!dirty;
+    $('#announce-hours').hidden=!quiet.checked;
+    $('#announce-text').textContent=state.styles[style.value][which.value==='pending'?'pending':'progress'];
+    here.querySelectorAll('input,select').forEach(el=>el.disabled=pending||stale);
+  };
+  const update=async(action,args,watch=false)=>{
+    if(!visible()||pending)return;
+    clearTimeout(timer);
+    if(!watch){pending=true;validation='';error.textContent='';render()}
+    const n=++seq;
+    try{
+      const next=await request(action,args);
+      if(!visible()||seq!==n)return;
+      if(action==='saveAnnouncements'){
+        if(args.prefs.muted===state.prefs.muted)dirty=false;
+      }else if(next.version!==state.version)stale=true;
+      state=next;
+      error.textContent=stale?'播报设置已变化，请重新打开核对。':validation||state.issue;
+    }catch(e){
+      if(visible()&&seq===n){
+        if(!watch)validation=e.message;
+        error.textContent=e.message;
+      }
+    }finally{
+      if(visible()&&seq===n){
+        pending=false;
+        render();
+        timer=setTimeout(()=>update('announcements',{},true),state.playing?600:4000);
+      }
+    }
+  };
+  here.onchange=()=>{
+    dirty=true;
+    if(validation){validation='';error.textContent=state.issue}
+    render();
+  };
+  mute.onclick=()=>update('saveAnnouncements',{version:state.version,prefs:{...state.prefs,muted:!state.prefs.muted}});
+  test.onclick=()=>state.playing?update('stopAnnouncements',{}):update('testAnnouncement',{style:style.value,kind:which.value==='all'?'progress':'pending'});
+  save.onclick=()=>{
+    const selected=[...here.querySelectorAll('[name="announce-role"]:checked')].map(c=>c.value);
+    const prefs={enabled:$('#announce-on').checked,muted:state.prefs.muted,roles:selected,style:style.value,
+      pendingOnly:which.value==='pending',quiet:quiet.checked?[$('#announce-from').value,$('#announce-to').value]:null};
+    return update('saveAnnouncements',{version:state.version,prefs});
+  };
+  error.textContent=state.issue;
+  render();
+  timer=setTimeout(()=>update('announcements',{},true),state.playing?600:4000);
+};
 actions.mailRules=()=>filterBy('inbox',{source:config.sources.find(s=>s.kind==='inbox')?.id||'',type:'inbox.responded'});
 let requestedEdition;
 function locateEdition(id,edition){

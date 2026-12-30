@@ -329,7 +329,18 @@ async function run(){
     const feed=await p.innerText('#secretary-jobs');
     assert.ok(feed.includes(expected)&&!feed.includes(forbidden),feed);
   }
-  assert.notEqual(await page.evaluate(()=>secretaryThreadId),await other.evaluate(()=>secretaryThreadId));
+  // 状态先于历史加载，首次建会可能恰好落在两个请求之间。两边完成后核对真实服务和页面上的会话标识。
+  const threads=await Promise.all([other,page].map(p=>p.evaluate(async()=>{
+    await refreshSecretary(true);
+    const state=await api('secretary/status?scope=conversation');
+    return {actual:state.threadId,shown:secretaryThreadId,role:roleSession.roleId};
+  })));
+  assert.deepEqual(threads.map(t=>t.role),['default',role]);
+  for(const thread of threads){
+    assert.ok(thread.actual);
+    assert.equal(thread.shown,thread.actual);
+  }
+  assert.notEqual(threads[0].actual,threads[1].actual);
   // 同一位秘书的不同标签页各自选择助手。另一页切换后，原页面的草稿和投递目标均不变。
   const mirror=await ctx.newPage();
   await mirror.goto(url);await ready(mirror);

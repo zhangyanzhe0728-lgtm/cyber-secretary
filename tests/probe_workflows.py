@@ -2,8 +2,13 @@
 from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 if __package__:
     from . import probe_codebuddy as cases

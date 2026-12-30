@@ -26,6 +26,16 @@ def handle(config, secretary, args):
             return db.execute('SELECT status,turn_id,queue_version FROM jobs WHERE id=?', (ident,)).fetchone()
 
     op = args.get('action')
+    if op in ('announcements', 'saveAnnouncements', 'testAnnouncement', 'stopAnnouncements',
+              'announcementCapture'):
+        if not box.notifications:
+            if op == 'announcementCapture':
+                return {}  # 未接入本机播报的系统仍可单独口述。
+            if op == 'announcements':
+                return dict(available=False, issue='当前系统不支持本机播报。')
+            raise ValueError('当前系统不支持本机播报')
+        voice = box.notifications.announcements
+        return voice.capture(args) if op == 'announcementCapture' else voice.handle(args)
     if op in ('notifications', 'testNotification'):
         if not box.notifications:
             if op == 'notifications' and 'enabled' not in args:

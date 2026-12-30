@@ -6,7 +6,7 @@ import threading
 import time
 
 from events.catalog import restricted
-from .agent_cli import ConnectionIssue
+from .agent_cli import ConnectionIssue, RejectedRequest
 from .dispatch import automatic_tools, invoke
 from .tool_config import AGENT_CONTROL_DEFINITIONS
 from .tools import mcp_config, tool_output
@@ -80,6 +80,14 @@ class ToolTurn:
     @property
     def workspace_enabled(self):
         return self.agents.config.secretary_enabled
+
+    def check_submission(self, *, follow_up=False):
+        """队列写锁释放后再核对事件授权。仅首个请求可判定本轮尚未提交。"""
+        try:
+            self.session.check_event(self.event)
+        except Exception:
+            issue = ConnectionIssue if follow_up else RejectedRequest
+            raise issue('restricted') from None
 
     def guard(self):
         if (not self.started or self.closed or self.disconnected.is_set() or self.session.turn_id != self.turn_id

@@ -4,11 +4,15 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 import secrets
+import sys
 from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 if __package__:
     from . import probe_codebuddy as cases

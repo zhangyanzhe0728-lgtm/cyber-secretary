@@ -129,6 +129,12 @@ class WorkspaceServer(ThreadingHTTPServer):
     # Windows 的 SO_REUSEADDR 允许第二个工作台同时绑定正在使用的端口。
     allow_reuse_address = not hasattr(socket, 'SO_EXCLUSIVEADDRUSE')
 
+    def server_close(self):
+        portal = getattr(self.RequestHandlerClass, 'voice_portal', None)
+        if portal:
+            portal.close()
+        super().server_close()
+
     def server_bind(self):
         if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -144,6 +150,9 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
     instance_id = maintenance.instance if maintenance else secrets.token_hex(16)
     original, managers = secretary, agents
     hub = getattr(original, 'conversations', None)
+    if hub and not getattr(config, 'voice', None):
+        from web.phone import VoicePortal
+        config.voice = VoicePortal(config, hub, maintenance)
     if runtime and hasattr(config, 'setup'):
         config.setup.applied_revision = lambda: runtime.applied_revision
 
@@ -283,6 +292,8 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                             parse_qs(urlparse(self.path).query).get('scope') == ['conversation']):
                         chats = secretary.conversations
                         state = chats.snapshot()
+                        if hub and not (maintenance and maintenance.paused):
+                            state['phoneDrafts'] = config.voice.draft_count(chats.role_id)
                         session = chats.sessions.get(state['conversation']['provider'], chats.primary)
                         return self.reply(review_state(config, session, state))
                     chats = getattr(secretary, 'conversations', None)
@@ -357,6 +368,8 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 files['/version.css'] = ('version.css', 'text/css')
                 files['/team.css'] = ('team.css', 'text/css')
                 files['/team.js'] = ('team.js', 'text/javascript')
+                for name in ('speech.js', 'dictation.js', 'phone.js', 'dictation.css', 'phone.css'):
+                    files['/'+name] = (name, 'text/css' if name.endswith('.css') else 'text/javascript')
                 files['/version.js'] = ('version.js', 'text/javascript')
                 if path in files:
                     filename, mime = files[path]
@@ -392,13 +405,13 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 body = self.rfile.read(length)
                 self.guard(write=True)
                 secretary, agents = self.workspace_context(path)
-                if path not in ('/api/version','/api/workspace','/api/config','/api/model-api', '/api/secretary/first-use', '/api/secretary/respond', '/api/secretary/resolve',
+                if path not in ('/api/phone','/api/transcribe','/api/version','/api/workspace','/api/config','/api/model-api', '/api/secretary/first-use', '/api/secretary/respond', '/api/secretary/resolve',
                                 '/api/agent-tools/call', '/api/agent-tools/definition', '/api/agent-tasks/respond', '/api/agent-tasks/resolve', '/api/secretary/rebuild', '/api/session-instructions/preview'):
                     return self.reply({'error': 'Not found'}, 404)
                 document = json.loads(body)
                 if not isinstance(document, dict):
                     raise ValueError('请求正文必须为对象')
-                if (path in ('/api/version','/api/model-api','/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond','/api/agent-tasks/resolve') or (path == '/api/workspace'
+                if (path in ('/api/phone','/api/transcribe','/api/version','/api/model-api','/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond','/api/agent-tasks/resolve') or (path == '/api/workspace'
                         and document.get('op') in ('team', 'inbox', 'deliveryCheck', 'acknowledgeDelivery', 'connections', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask', 'stop'))):
                     if (self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')
                             or self.headers.get('Sec-Fetch-Site') != 'same-origin'):
@@ -414,6 +427,13 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 if maintenance:
                     maintenance.admit(path, document, instance)
                     admitted = True
+                if path in ('/api/phone', '/api/transcribe'):
+                    if instance != instance_id or not hub:
+                        raise PermissionError('请在当前工作台重新打开语音设置')
+                    if path == '/api/transcribe':
+                        from web import transcribe
+                        return self.reply(transcribe.handle(document))
+                    return self.reply(config.voice.desktop(secretary.role_id, document))
                 if path == '/api/model-api':
                     chats = getattr(secretary, 'conversations', None)
                     if not chats:
@@ -603,4 +623,5 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 if admitted:
                     maintenance.leave()
 
+    Handler.voice_portal = getattr(config, 'voice', None)
     return Handler

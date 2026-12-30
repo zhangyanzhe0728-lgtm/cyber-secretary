@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from threading import Lock
+from .announcements import Announcements
 
 
 UNAVAILABLE = '无法调用系统通知，站内信仍会保留。请检查本机通知设置。'
@@ -50,6 +51,7 @@ class DesktopNotifications:
         with box.db() as db:
             row = db.execute("SELECT value FROM preferences WHERE name='desktop'").fetchone()
         self.enabled = row is not None and bool(row[0])
+        self.announcements = Announcements(box)
 
     def settings(self, *, enabled=None):
         with self.lock:
@@ -63,6 +65,7 @@ class DesktopNotifications:
                         opensMessage=self.sender is show_windows)
 
     def enqueue(self, ident, updated):
+        self.announcements.enqueue(ident, updated)
         if self.enabled:
             try:
                 self.worker.submit(self._deliver, ident, updated)
@@ -96,4 +99,5 @@ class DesktopNotifications:
         return self.settings()
 
     def close(self):
+        self.announcements.close()
         self.worker.shutdown(wait=False, cancel_futures=True)

@@ -21,6 +21,7 @@ async function start(){
   const reminders=process.argv.includes('--reminders');
   const workflows=process.argv.includes('--workflows');
   const examples=process.argv.includes('--examples');
+  const dictation=process.argv.includes('--dictation');
   let modelPort;
   const unsent=process.argv.includes('--unsent');
   const recovery=unsent||process.argv.includes('--recovery');
@@ -29,7 +30,8 @@ async function start(){
   const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
     {cwd:root,stdio:['pipe','pipe','inherit'],windowsHide:true,env:{...process.env,
       SECRETARY_UI_CONTROL:'stdin',
-      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:direct?'empty':buddy?'codebuddy':reminders||workflows||attention||delivery?'both':first,
+      CYBER_SECRETARY_ASR_WORKSPACE:'',CYBER_SECRETARY_ASR_KEY:'',
+      SECRETARY_UI_CONNECTIONS:connections?'1':'0',SECRETARY_UI_FIRST:direct?'empty':buddy?'codebuddy':reminders||workflows||attention||delivery||dictation?'both':first,
       SECRETARY_UI_DELIVERY:delivery?'1':'0',
       SECRETARY_UI_ATTENTION:attention?'1':'0',
       SECRETARY_UI_REMINDERS:reminders?'1':'0',
@@ -64,6 +66,10 @@ async function start(){
       if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false,animations:'disabled'});
     };
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    if(dictation){
+      await require('./test_dictation.cjs')({url,page,snap,get,errors,modelPort});
+      return;
+    }
     if(delivery){
       await require('./test_delivery.cjs')({url,page,snap,get,errors});
       return;

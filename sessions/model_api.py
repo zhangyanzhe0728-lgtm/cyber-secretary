@@ -90,6 +90,7 @@ class Model:
                     tools.guard()
                 except PermissionError:
                     raise ConnectionIssue('restricted') from None
+                tools.check_submission(follow_up=True)
 
         def authorize(issue=ConnectionIssue):
             current = self.status()
@@ -101,8 +102,10 @@ class Model:
             # 队列事务可能等待读者释放锁。提交完成后再核对，绝不把过期凭据交给网络层。
             authorize(RejectedRequest)
             # 凭据检查也可能等待账本解锁。首个请求还没出站，停用时可保留在原队列。
-            if tools is not None and not tools.workspace_enabled:
-                raise RejectedRequest('disabled')
+            if tools is not None:
+                if not tools.workspace_enabled:
+                    raise RejectedRequest('disabled')
+                tools.check_submission()
 
         try:
             secret = self.store.read_key(self.endpoint, self.key, state['version'])

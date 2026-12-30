@@ -94,6 +94,12 @@ def validate_team(doc):
         raise ValueError('分工引用了不存在的秘书或不可移交的订阅')
 
 
+def workspace_only(settings):
+    """仅由工作台提供工具和校验审批。调用方始终传入本轮副本。"""
+    settings.update(sandbox='read-only', approvalsReviewer='user', approvalPolicy='on-request',
+                    _workspaceOnly=True)
+
+
 def role_config(doc, role_id):
     """为本轮裁剪可见定义。实际调用仍须核对入队快照和当前授权，旧任务不会重新授予权限。"""
     from events.impl.chat import CHAT_SUBSCRIPTION
@@ -125,8 +131,7 @@ def role_config(doc, role_id):
             'enabled', 'model', 'modelProvider', 'effort', 'serviceTier', 'timeoutSeconds',
             'availableTools', 'mcpServers')}}
     # 多秘书共用的是助手连接。文件和委派都经工作台工具桥逐项核对。
-    settings.update(sandbox='read-only', approvalsReviewer='user', approvalPolicy='on-request',
-                    _workspaceOnly=True)
+    workspace_only(settings)
     if role['instructions'].strip():
         settings['developerInstructions'] += '\n\n本秘书的工作偏好（不改变工具权限和审批规则）\n' + role['instructions']
     settings['developerInstructions'] += ('\n本人对话中，询问已分享资料时先用 inspect_setup 查 sharedRecords，'

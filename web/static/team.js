@@ -42,10 +42,11 @@ const team=(()=>{
     try{return Object.keys(sessionStorage).some(k=>k.startsWith(draftPrefix))}catch{return false}
   }
   window.addEventListener('pagehide',event=>{
-    if(changing||event.persisted||!multiple()&&!hasDrafts())return;
-    // 刷新同一页也要保留原助手。仅沿用切换秘书时允许暂存的普通草稿。
+    if(changing||event.persisted)return;
+    // 单秘书也需保留原页面标识，供领取回执丢失时重试。此标识不含正文。
     try{
       sessionStorage.setItem(key+'.resume',roleSession.tabId);
+      if(!multiple()&&!hasDrafts())return;
       keepDrafts(connections.roleDrafts({refresh:true}));
     }catch{}
   });

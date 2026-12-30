@@ -566,10 +566,12 @@ class CodexSession(CodexConnection, WorkspaceSession):
                   'approvalPolicy', 'approvalsReviewer', 'baseInstructions', 'developerInstructions', 'serviceTier')}
         params['config'] = deepcopy(settings['config'])
         if settings.get('_workspaceOnly'):
-            # 工作台是多秘书唯一的工具授权入口，避免使用原生进程的共享扩展或本机命令。
+            # 多秘书和受限设备请求必须通过工作台核对授权，不使用共享扩展和本机命令。
             params['config'].update({'features.' + key: False for key in (
                 'shell_tool', 'unified_exec', 'view_image', 'image_generation', 'memories',
-                'multi_agent', 'multi_agent_v2', 'apps', 'plugins', 'code_mode')})
+                'multi_agent', 'multi_agent_v2', 'goals', 'apps', 'plugins', 'code_mode')})
+            # 有些 CLI 即使关闭旧的 multi_agent 开关仍会提供派生助手入口。
+            params['config']['agents.max_depth'] = 0
             params['config']['web_search'] = 'disabled'
             params['config']['project_doc_max_bytes'] = 0
         params['config']['mcp_servers'] = mcp_config(settings['mcpServers'], settings.get('_agentTools', []),
@@ -689,6 +691,22 @@ class CodexSession(CodexConnection, WorkspaceSession):
         target = event.get('data', {}).get('targetThreadId') if event.get('type') == 'agent.report' else None
         if target and target != self.thread_id:
             raise ValueError('回报目标会话已变化，保留记录，不投递到新会话')
+        if self.identity_task_id == 'secretary':
+            from events.impl.voice import REQUEST
+            if event['type'] == REQUEST:
+                if not self.agent_bridge:
+                    raise PermissionError('只读查询工具未就绪，请在工作台核对')
+                # 单秘书也只开放本次订阅的本机工具。下一轮仍沿用本人的原设置。
+                from .roles import workspace_only
+                settings = deepcopy(settings)
+                workspace_only(settings)
+                settings['_agentTools'] = []
+                events = settings['mcpServers']['events']
+                grants = {n for sub in self.config.journal.matched(event['id']) for n in sub.get('tools', [])}
+                events['_subscriptionOnly'] = True
+                events['tools'] = [t for t in events['tools'] if t['name'] == 'get_event_definition']
+                events['_extensions'] = [t for t in events.get('_extensions', [])
+                                         if t.get('local') and t['name'] in grants]
         if self.agent_bridge and self.identity_task_id == 'secretary':
             from .dispatch import automatic_tools
             auto = automatic_tools(self.config, event, self)
@@ -720,6 +738,14 @@ class CodexSession(CodexConnection, WorkspaceSession):
             if not self.workspace_config.secretary_enabled or not self.delegation_current(job):
                 db.rollback()
                 return
+        # 等待队列提交期间可能撤权。这里仍未发出 turn/start，失败无需人工核对或阻塞后续任务。
+        try:
+            self.check_input(job)
+        except Exception:
+            with self.db() as db:
+                db.execute("UPDATE jobs SET status='failed',error='设备授权已变化，未提交' "
+                           "WHERE id=? AND status='running'", (job['id'],))
+            raise
         result = self.rpc('turn/start', params)
         self.turn_id = result['turn']['id']
         request['acceptedTurnId'] = self.turn_id
@@ -868,6 +894,7 @@ class CodexSession(CodexConnection, WorkspaceSession):
                     self.state = 'idle'
                     continue
                 self.state, self.error = 'working', ''
+                self.check_input(job)
                 self.process_job(job, settings)
                 self.state = 'idle'
             except ConfigurationPending as exc:

@@ -1,0 +1,151 @@
+{
+  "sources": [
+    {
+      "id": "voice-demo-builds",
+      "kind": "gitlab",
+      "name": "示例项目 · 可在手机查询的流水线",
+      "config": {
+        "url": "https://git.example.invalid",
+        "project": "example/voice-demo",
+        "feed": "pipelines",
+        "tokenEnv": "VOICE_DEMO_GITLAB_READ_TOKEN"
+      }
+    },
+    {
+      "kind": "voice",
+      "config": {
+        "subscriptionId": "voice-demo-failed",
+        "phrases": "查构建进度|最近的构建怎么样了",
+        "showNumber": "yes",
+        "stateLabels": "{\"failed\":\"构建失败\"}"
+      },
+      "id": "voice-pipeline",
+      "name": "手机 · 查询示例构建"
+    }
+  ],
+  "local": [
+    "send_inbox_message",
+    "voice_status"
+  ],
+  "subscriptions": [
+    {
+      "id": "voice-demo-failed",
+      "name": "示例项目 · 失败流水线站内信",
+      "match": {
+        "sourceId": "voice-demo-builds",
+        "type": "gitlab.pipeline",
+        "data.state": "failed"
+      },
+      "delivery": "internal",
+      "tools": [
+        "send_inbox_message"
+      ],
+      "rules": [
+        {
+          "title": "处理与结束条件",
+          "rules": [
+            "每个项目的每个失败流水线编号只提醒一次。调用 send_inbox_message，kind=notice，purpose=pipeline，caseKey 用 data.project 加斜杠和 data.number，requestKey 用事件顶层 id。",
+            "标题写项目与编号，正文列分支、状态、提交与原链接。缺失字段标明未知，不推断原因。不得执行重跑、修改仓库或外发。确认返回 messageId 和 sent 或 existing，未知先查原信。"
+          ]
+        }
+      ]
+    },
+    {
+      "delivery": "internal",
+      "match": {
+        "type": "voice.requested",
+        "sourceId": "voice-pipeline"
+      },
+      "tools": [
+        "ext_local_voice_status"
+      ],
+      "autoTools": [
+        "ext_local_voice_status"
+      ],
+      "rules": [
+        {
+          "title": "仅核对本次指定的进度",
+          "rules": [
+            "调用 ext_local_voice_status 核对本轮已授权事项。仅根据返回的状态报告进展，缺少凭据时说明尚待核对。",
+            "不要查询其他事项或执行修改、委派、重试和外发。状态取回后结束本次查询。原事项的完成条件和锁保持不变。"
+          ]
+        }
+      ],
+      "id": "voice-pipeline-progress",
+      "name": "查询示例项目最近一次失败构建"
+    }
+  ],
+  "samples": [
+    {
+      "event": {
+        "sourceId": "voice-demo-builds",
+        "type": "gitlab.pipeline",
+        "data": {
+          "project": "example/voice-demo",
+          "number": "42",
+          "url": "https://git.example.invalid/example/voice-demo/-/pipelines/42",
+          "sha": "abc123",
+          "title": "main",
+          "state": "failed"
+        }
+      },
+      "hits": [
+        "voice-demo-failed"
+      ]
+    },
+    {
+      "event": {
+        "sourceId": "voice-demo-builds",
+        "type": "gitlab.pipeline",
+        "data": {
+          "project": "example/voice-demo",
+          "number": "42",
+          "url": "https://git.example.invalid/example/voice-demo/-/pipelines/42",
+          "sha": "abc123",
+          "title": "main",
+          "state": "success"
+        }
+      },
+      "hits": []
+    },
+    {
+      "event": {
+        "sourceId": "voice-demo-builds",
+        "type": "gitlab.pipeline",
+        "data": {
+          "project": "example/voice-demo",
+          "number": "42",
+          "url": "https://git.example.invalid/example/voice-demo/-/pipelines/42",
+          "sha": "abc123",
+          "title": "main",
+          "state": "running"
+        }
+      },
+      "hits": []
+    },
+    {
+      "event": {
+        "sourceId": "voice-pipeline",
+        "type": "voice.requested",
+        "data": {
+          "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "reference": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      },
+      "hits": [
+        "voice-pipeline-progress"
+      ]
+    },
+    {
+      "event": {
+        "sourceId": "other-device",
+        "type": "voice.requested",
+        "data": {
+          "requestId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "reference": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      },
+      "hits": []
+    }
+  ]
+}

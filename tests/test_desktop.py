@@ -355,6 +355,79 @@ class Workspace(unittest.TestCase):
             snapshot.assert_not_called()
         storage.validate_history(self.active)
 
+    def rollback_service(self, target='0.15.0'):
+        self.initialize()
+        self.current['previous'] = 'build-aaaaaaaa'
+        (self.home / 'versions' / self.current['previous']).mkdir(parents=True)
+        storage.atomic_json(self.home / 'current.json', self.current)
+        for module in (launcher, releases):
+            self.enterContext(patch.object(module, 'bundle_info', return_value={'version': target}))
+        service = Maintenance(self.home, self.current, StringIO())
+        service.root, service.server = self.active, Mock()
+        service.config = ConfigStore(self.active / 'config.json', leased=True)
+        service.chats = Conversations(service.config, registered())
+        self.addCleanup(service.chats.primary.close)
+        self.addCleanup(service.chats.close)
+        return service
+
+    def test_rollback_checks_configured_capabilities_before_preview_or_copy(self):
+        from events.impl.voice import KIND, LOCAL, REQUEST
+        service = self.rollback_service()
+        original = service.config.read()
+        source = dict(id='fixture', kind=KIND, name='合成查询', config=dict(
+            subscriptionId='sample', phrases='查进度', showNumber='no', stateLabels='{}'))
+        for label, fields in (
+                ('配对设备事件源', dict(sources=original['sources'] + [source])),
+                ('语音状态查询工具', dict(extensions=dict(local=[LOCAL]))),
+                ('语音查询事件规则', dict(eventHandlingRules={REQUEST: []}))):
+            with self.subTest(label=label), patch.object(launcher, 'snapshot') as copy:
+                doc = dict(original, revision=service.config.published_revision, **fields)
+                service.config.save(doc)
+                before = storage.inventory(self.active)
+                with self.assertRaisesRegex(ValueError, label):
+                    service.handle({'action': 'previous'}, service.instance)
+                with self.assertRaisesRegex(ValueError, label):
+                    launcher.plan(self.home, self.current, {'action': 'rollback'})
+                copy.assert_not_called()
+                self.assertIsNone(service.ticket)
+                self.assertIsNone(service.command)
+                self.assertEqual(storage.inventory(self.active), before)
+                self.assertEqual(list(self.active.parent.iterdir()), [self.active])
+                self.assertEqual(json.loads((self.home / 'current.json').read_text('utf-8')), self.current)
+                launcher.require_compatible(self.active, '0.16.0')
+
+    def test_rollback_rechecks_changes_at_shutdown_even_with_an_older_launcher(self):
+        from events.impl.voice import LOCAL
+        service = self.rollback_service()
+        ticket = service.handle({'action': 'previous'}, service.instance)['ticket']
+        doc = service.config.read()
+        doc['extensions']['local'].append(LOCAL)
+        service.config.save(doc)
+        before = storage.inventory(self.active)
+        with self.assertRaisesRegex(ValueError, '语音状态查询工具'):
+            service.handle(dict(action='rollback', ticket=ticket), service.instance)
+        service.server.shutdown.assert_not_called()
+        self.assertIsNone(service.command)
+        self.assertFalse(getattr(service.config.journal, 'draining', False))
+        self.assertEqual(storage.inventory(self.active), before)
+        with self.assertRaisesRegex(ValueError, '过期'):
+            service.handle(dict(action='rollback', ticket=ticket), service.instance)
+
+        # 旧版能读取普通说明和已支持的工具。保留过往语音配置版本也不影响当前回退。
+        doc = service.config.read()
+        doc['secretary']['developerInstructions'] = 'voice.requested 和 voice_status 是说明文字'
+        doc['extensions']['local'] = ['send_inbox_message']
+        service.config.save(doc)
+        ticket = service.handle({'action': 'previous'}, service.instance)['ticket']
+        result = service.handle(dict(action='rollback', ticket=ticket), service.instance)
+        self.assertTrue(result['switching'])
+        self.assertEqual(service.command, {'action': 'rollback'})
+        planned = launcher.plan(self.home, self.current, service.command)
+        self.assertEqual(planned['version'], '0.15.0')
+        self.assertEqual(planned['backup'], self.active.name)
+        copy = launcher.data_path(self.home, planned['data'])
+        self.assertEqual(storage.summary(copy), storage.summary(self.active))
+
     def test_reopening_legacy_workspace_before_activation_cannot_start_imported_tasks(self):
         self.initialize()
         state = self.import_data()

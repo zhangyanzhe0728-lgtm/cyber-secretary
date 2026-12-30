@@ -10,7 +10,7 @@ import threading
 import time
 
 from vendor import codebuddy as distribution
-from .agent_cli import Cancelled, ConnectionIssue, ToolCLI
+from .agent_cli import Cancelled, ConnectionIssue, RejectedRequest, ToolCLI
 
 
 def command():
@@ -363,6 +363,9 @@ class CodeBuddy(ToolCLI):
             try:
                 return exchange.exchange(str(work), prompt, before_send, authorize=authorize)
             except (ConnectionIssue, ValueError, TypeError, KeyError, AttributeError, OSError, RecursionError) as exc:
+                if isinstance(exc, RejectedRequest) and not exchange.submitting:
+                    # 等待队列时进程也可能超时。若已明确拒绝提交，仍可继续处理后续任务。
+                    raise
                 if exchange.timed_out:
                     raise ConnectionIssue('timeout') from None
                 if cancel.is_set() and not exchange.submitting:

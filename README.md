@@ -10,11 +10,11 @@
 
 从 [GitHub 发行页](https://github.com/zhangyanzhe0728-lgtm/cyber-secretary/releases/latest) 选择与你电脑匹配的安装包。解压后可直接使用，包内自带 Python。
 
-| 系统 | 下载 v0.15.0 | 第一次打开 |
+| 系统 | 下载 v0.16.0 | 第一次打开 |
 | --- | --- | --- |
-| Windows x64 | [Windows 压缩包](https://github.com/zhangyanzhe0728-lgtm/cyber-secretary/releases/download/v0.15.0/cyber-secretary-0.15.0-windows-x64.zip) | 解压整个文件夹，双击 `启动赛博秘书.cmd`，保留运行窗口 |
-| Mac，Apple 芯片 | [Mac Apple 芯片版](https://github.com/zhangyanzhe0728-lgtm/cyber-secretary/releases/download/v0.15.0/cyber-secretary-0.15.0-macos-arm64.zip) | 解压后把 `CyberSecretary.app` 放到「应用程序」，双击打开 |
-| Mac，Intel | [Mac Intel 版](https://github.com/zhangyanzhe0728-lgtm/cyber-secretary/releases/download/v0.15.0/cyber-secretary-0.15.0-macos-x64.zip) | 同上。机型可在「关于本机」查看 |
+| Windows x64 | [Windows 压缩包](https://github.com/zhangyanzhe0728-lgtm/cyber-secretary/releases/download/v0.16.0/cyber-secretary-0.16.0-windows-x64.zip) | 解压整个文件夹，双击 `启动赛博秘书.cmd`，保留运行窗口 |
+| Mac，Apple 芯片 | [Mac Apple 芯片版](https://github.com/zhangyanzhe0728-lgtm/cyber-secretary/releases/download/v0.16.0/cyber-secretary-0.16.0-macos-arm64.zip) | 解压后把 `CyberSecretary.app` 放到「应用程序」，双击打开 |
+| Mac，Intel | [Mac Intel 版](https://github.com/zhangyanzhe0728-lgtm/cyber-secretary/releases/download/v0.16.0/cyber-secretary-0.16.0-macos-x64.zip) | 同上。机型可在「关于本机」查看 |
 
 Mac 版面向 macOS 13 及以上。发行包提供 SHA-256 和项目签名，未取得 Apple 开发者签名、公证或 Windows 代码签名。系统可能拦截首次打开。请先核对来源和校验值，参见 [Apple 提示说明](https://support.apple.com/zh-cn/102445)。公司设备有安装限制时请联系管理员。开发者也可以[从源码启动](#启动工作台)。
 
@@ -25,6 +25,19 @@ Mac 版面向 macOS 13 及以上。发行包提供 SHA-256 和项目签名，未
 钉钉接入可选，在「秘书会话」说“帮我盯一下钉钉群的消息”，按[群消息引导](#关注钉钉群消息)完成授权、试配和启用。
 
 不知道从哪开始，可以问秘书“你能做什么？”或“接入钉钉需要什么工具？”[秘书能力说明](CAPABILITIES.md) 收录了常用场景和接入地址。
+
+## 口述、手机与播报
+
+| 想做什么 | 从哪里开始 | 结果 |
+| --- | --- | --- |
+| 说一段话交给秘书 | 在「秘书会话」点麦克风，按提示启用本机识别，点「开始口述」 | 单次最长 20 秒。结束后可改字、重说或取消。核对后点击发送。 |
+| 在手机上写一份草稿 | 打开「秘书配置 → 配对手机 → 连接新手机」。第一次可点「仅在本机试用」，在同一电脑的新标签页打开一次性链接 | 核对两端的配对码。默认只能交草稿，电脑上领取、核对后再发送。真实手机需要自备私网 HTTPS 入口。 |
+| 离开电脑时查进度 | 在配对前点「添加只读查询」，选一条由当前秘书负责的订阅，填入完整短语。在配对确认页为手机选择该查询 | 手机会先展示所选订阅最近一件事的标识。点「确认查询」后，只返回获准的简短状态。其他说法只交草稿。 |
+| 有事要处理时提醒我 | 在「秘书配置 → 主动播报」选秘书、提醒范围和勿扰时段 | 默认关闭。启用后由电脑播放通用提示，原信留在站内信。停止播放不影响任务。 |
+
+可以先用文字试完整个配对流程。浏览器缺少本机识别时，仍可打字，或单独配置通义转写并按次同意。手机提示仅对本设备发起的查询生效，需要保持页面在前台。此版本不支持电话呼入或外呼。
+
+参见[设置手机、通义转写与 Qwen Audio Agent](AGENT_SETUP.md#语音与设备)、[构建进度示例](examples/voice.json)和[语音数据的范围](SECURITY.md#语音与配对)。三种助手共用这套入口。
 
 ## 一个人用多位秘书
 
@@ -182,6 +195,8 @@ Mac 版面向 macOS 13 及以上。发行包提供 SHA-256 和项目签名，未
 切换使用新的数据副本。若候选版本未通过启动检查，会回到原版本。开始接收工作后不会自动还原旧快照。点 **回到上一版** 时会再备份并检查上一版能否读取最新记录，不能读取时保留当前版本。程序、备份和未完成切换留下的副本会占用本机空间。请预留足够的磁盘空间，另外维护一份停机备份。
 
 **已经设置多位秘书时**，切换版本前需要核对所有秘书的队列和未结事项。旧版无法识别分工时，安装版会阻止回退。请保留升级前的完整停机备份，勿用旧程序打开新数据目录。
+
+**已配置手机查询时**，v0.15 及更早版本无法读取配对设备来源、查询工具授权或相关事件规则。即使只停用订阅，这些配置也会保留。安装版会在回退前核对兼容性。请保留完整工作台，避免为回退而删除配置或历史。
 
 **启动时提示历史缺失或归属不一致**，先核对启动目录和配置文件名。不要删除数据库、单独拷贝会话文件或在原目录重新初始化。若旧版本上次异常退出，且还未开始升级，请在原版本中核实未结事项，正常退出后再升级。已开始升级时请保留两份目录，使用同一时间点的完整备份恢复。
 
