@@ -15,6 +15,11 @@ LOCK = '.secretary.lock'
 
 def plain(path, *, sqlite_temporary=False):
     info = path.lstat()
+    # 与提交并发时，POSIX 可能返回刚被移除的 SQLite 日志。只对这类普通临时文件重查一次。
+    # 消失时由调用者处理 FileNotFoundError，仍在原路径的文件必须通过下方全部检查。
+    if (sqlite_temporary and os.name == 'posix' and stat.S_ISREG(info.st_mode) and info.st_nlink == 0
+            and not (getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+        info = path.lstat()
     # Windows 上 SQLite 删除日志时，文件名可能仍可查而链接数已归零。仅允许临时普通文件。
     deleting = sqlite_temporary and os.name == 'nt' and info.st_nlink == 0 and stat.S_ISREG(info.st_mode)
     if (stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT

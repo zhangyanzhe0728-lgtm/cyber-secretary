@@ -5,14 +5,15 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
+import stat
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from configuration import ConfigurationConflict, ConfigStore, validate_config
-from desktop import storage
+from desktop import lease, storage
 from events.adapters import make_event
 from events.impl.chat import CHAT_SOURCE, OWNER_MESSAGE
 from events.impl.dingtalk import MESSAGE_RECEIVED, MESSAGE_REACTION
@@ -31,6 +32,52 @@ from web.workspace import workspace
 def event(key):
     return Event(key, 'incoming', 'manual.request', '2032-05-20T10:00:00Z', '2032-05-20T10:00:00Z',
                  {'text': '只是一段外部输入，不声明负责人'})
+
+
+class SQLiteSidecar(unittest.TestCase):
+    """会话读历史时，另一个连接正好提交并移除了临时日志。"""
+
+    @staticmethod
+    def metadata(links, mode=stat.S_IFREG, attributes=0):
+        return SimpleNamespace(st_mode=mode, st_nlink=links, st_file_attributes=attributes)
+
+    def test_unlinked_sidecar_is_checked_again_before_reading(self):
+        gone, fresh = self.metadata(0), self.metadata(1)
+        with patch.object(lease, 'os', SimpleNamespace(name='posix')):
+            for suffix in ('-journal', '-wal', '-shm'):
+                with self.subTest(suffix=suffix):
+                    # 会话层允许临时文件消失。若出现下一笔事务的文件，检查新的元数据。
+                    path = Mock(spec=Path)
+                    path.name = 'secretary.sqlite3' + suffix
+                    path.lstat.side_effect = [gone, FileNotFoundError()]
+                    with self.assertRaises(FileNotFoundError):
+                        lease.plain(path, sqlite_temporary=True)
+                    path.lstat.side_effect = [gone, fresh]
+                    self.assertIs(lease.plain(path, sqlite_temporary=True), fresh)
+
+    def test_sidecar_disappearance_never_relaxes_file_checks(self):
+        gone, fresh = self.metadata(0), self.metadata(1)
+        irregular = [self.metadata(2), self.metadata(1, stat.S_IFLNK), self.metadata(1, stat.S_IFDIR),
+                     self.metadata(1, stat.S_IFIFO), self.metadata(0, attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)]
+        with patch.object(lease, 'os', SimpleNamespace(name='posix')):
+            for first, later in [(item, fresh) for item in irregular] + [(gone, item) for item in irregular + [gone]]:
+                path = Mock(spec=Path)
+                path.lstat.side_effect = [first, later]
+                with self.assertRaises(ValueError):
+                    lease.plain(path, sqlite_temporary=True)
+            path = Mock(spec=Path)
+            path.lstat.side_effect = [gone, fresh]
+            with self.assertRaises(ValueError):
+                lease.plain(path)
+            path.lstat.assert_called_once_with()
+        with patch.object(lease, 'os', SimpleNamespace(name='nt')):
+            path = Mock(spec=Path)
+            path.lstat.return_value = gone
+            self.assertIs(lease.plain(path, sqlite_temporary=True), gone)
+            for item in irregular:
+                path.lstat.return_value = item
+                with self.assertRaises(ValueError):
+                    lease.plain(path, sqlite_temporary=True)
 
 
 class Team(unittest.TestCase):
