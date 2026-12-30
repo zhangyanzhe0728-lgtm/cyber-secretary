@@ -171,13 +171,14 @@ def verify(archive):
                         ('win32cred' if sys.platform == 'win32' else 'keyring.backends.macOS')],
                        check=True, cwd=folder)
         tests = Path(__file__).resolve().parents[1] / 'tests'
-        # 用压缩包内的程序及依赖验证分工，既不加载工程源码也不连接外部服务。
+        # 用压缩包内的程序及依赖验证分工和语音。Windows 托管机创建隔离工作台较慢，
+        # 整组预留 15 分钟，单项等待限制和外层构建时限不变。
         subprocess.run([str(python), '-I', '-B', '-X', 'utf8', '-c',
                         'import sys, unittest; sys.path[:0] = sys.argv[1:3]; '
                         'unittest.main(module=None, argv=["packaged-team", "test_team", '
                         '"test_team_inbox", "test_team_tools", "test_team_routing", "test_team_views", '
                         '"test_voice", "test_voice_submission", "test_dictation", "test_announcements"])',
-                        str(bundle / 'app'), str(tests)], check=True, cwd=folder, timeout=360)
+                        str(bundle / 'app'), str(tests)], check=True, cwd=folder, timeout=900)
         exercise(folder, bundle)
     print('通过 · 安装包、独占、旧页面、迁入、暂停、恢复、备份与回退', system)
 
