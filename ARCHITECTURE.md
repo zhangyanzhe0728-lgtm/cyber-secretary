@@ -45,6 +45,8 @@
 - 同一资源可以被不同来源引用。关联只用于追溯，各条事件仍按自己的订阅和去重键处理。多轮回报按任务、原生会话、实际子轮和持久回执逐跳核实。嵌套委派要在每一级的真实父会话中核对本地轮次，见[回报追溯](sessions/report_chain.py)。新任务只能继承交付限制，不能借其他任务的工具授权。
 - 复用站内信、附件、审批、事项和版本确认。页面可以按数据格式展示，不从一段文字推断已经完成或发起业务动作。自动处理由本机服务驱动，允许关闭浏览器。
 - 分别核对发布、投递、处理和最终交付。没有启用且命中的订阅时只保存事实。不能将入队、单轮结束、模型自述或结果未知当作完成凭据。
+- 工作台的提交核对按原来源、事件类型和请求标识定位记录。读取原归属、会话任务、本轮引导或写信事务，核对不调用投递、不启用助手、不确认业务完成。新稿与原提交分开管理。只有用户明确重试时才按原标识和原内容提交，仍需服务端的去重和版本校验。
+- 跨秘书核对时，工作台只提示原负责人。本人选择切换后，原秘书按提交标识重新校验权限，正文、重试参数、审批和锁不随标识传递。原订阅按写信事务、原事件的来源和类型、订阅标识及分工核对，证据不足时不猜测。
 
 ## 安装、数据归属与版本切换
 
@@ -57,6 +59,7 @@
 - 接入适配器声明已启用配置依赖的账号并负责验证。维护页面只列出核对结果和原权限，不能自行绑定新账号。迁入副本只引用旧版系统凭据，首次更换时分配独立的凭据标识。
 - 迁入副本默认暂停。暂停状态写入磁盘，在重新打开、切换助手和浏览站内信时都不运行事件源、秘书或受托任务。核对凭据后仍须本人确认。工具与账号按原授权管理。无项目的受托工作目录指向当前工作台副本，显式项目路径保持原配置。
 - 浏览器只提交操作和一次性确认凭据。服务端保存选择路径、更新清单与原记录指纹。页面写入绑定本次启动实例。切换时封闭提交入口、复查活动队列和未结事项，防止下载期间的新请求被打断。
+- 切换或退出时还要核对所有秘书待领取的手机草稿。原角色才能处理草稿，配对期限和草稿期限取较早者。恢复被打断的更新前，重新检查下载内容、当前版本和活动状态，安装内容与授权凭据分别管理。
 
 ## 同一工作台内的秘书分工
 
@@ -230,6 +233,8 @@ macOS 终端请将 `.\.venv\Scripts\python.exe` 替换为 `./.venv/bin/python`�
 [首次接入测试](tests/test_first_use.py)用合成发行包和模拟账号验证解包、取消、重试、授权回调、权限和首次发送。不下载真实程序，不读取个人登录。前端验证可在 Node 能加载 `playwright-core` 时，设置 `CHROME_PATH` 为浏览器程序路径、`PYTHON` 为虚拟环境解释器路径后运行 `node tests/test_start.cjs`。该测试启动临时工作台，模拟 Codex 和授权页面，覆盖首次使用、直接对话、丢失回执重试、刷新、窄屏、配置追问、方案修改、放弃、启用、暂停与接入入口。
 
 多助手验收运行 `node tests/test_start.cjs --connections`，覆盖跨页草稿、切换、主动引用、并行处理与精确中断。`--recovery` 和 `--unsent` 验证回执丢失和切换时原任务已结束的处理。首屏矩阵用 `--first=empty`、`--first=both`、`--first=codebuddy`、`--first=login`、`--first=codexOnly`、`--first=buddyOnly`、`--first=slow` 和 `--first=limited`。使用合成状态，不需要登录。参见[接入与安装测试](tests/test_access.py)、[队列与路由测试](tests/test_conversations.py)。
+
+断线与恢复可用 `node tests/test_start.cjs --chat-receipt` 和同一命令追加 `--model-api` 验证。手动提交用 `node tests/test_start.cjs --workflows --manual-receipt`，再依次追加 `--codebuddy`、`--model-api` 分别复测。原订阅定位用 `node tests/test_start.cjs --origin-links`。维护页面用 `node tests/test_start.cjs --maintenance --first=both`。服务端用例见 [提交回执](tests/test_receipts.py) 和 [更新恢复](tests/test_maintenance_resume.py)。均使用临时工作台和合成数据。
 
 可选的 `python -B -X utf8 tests/probe_codebuddy.py --group --minutes --delegate` 在临时用户目录运行已安装的 CodeBuddy CLI，用本机合成模型检查实际 MCP 调用、试配、定时提醒、模拟群接入、纪要审批与反馈、委派回报、取消、事项锁与恢复。探针禁用 Codex 启动。浏览器回归另运行 `node tests/test_start.cjs --codebuddy` 和 `node tests/test_start.cjs --codebuddy --group-watch`。这些用例不验证在线模型、真实订阅、登录页面或企业授权。
 

@@ -238,8 +238,30 @@ function pendingSubmission(text){
   if(questionAtEdit&&questionAtEdit!==pendingOwner.question)return null;
   return pendingOwner;
 }
+function answeringNextQuestion(){
+  return pendingOwner?.edited&&!pendingOwner.restored&&pendingOwner.mode!=='steer'&&
+    questionAtEdit&&questionAtEdit!==pendingOwner.question&&setupReview?.id===questionAtEdit&&setupReview.state==='ready';
+}
 function targetName(turn){
   return turn.preview||[sourceBy(turn.sourceId)?.name,eventType(turn.type)?.name||turn.type].filter(Boolean).join(' · ');
+}
+function paintOwnerReceipt(){
+  const box=$('#owner-pending'),check=$('#owner-receipt'),end=$('#owner-forget');
+  const receipt=connections.receipt();
+  box.hidden=check.hidden=sendingOwner||!receipt;
+  if(box.hidden)return;
+  const {id,item}=receipt;
+  const kind={queue:'普通消息',priority:'优先消息',steer:'本轮补充'}[item.mode];
+  const title=providerLabel(id)+' · '+kind+'待核对';
+  const note=item.reviewed?'请先查看原会话，避免重复提交。':
+    item.restored?'已保留提交标识，核对时不会重发。':'只查上次记录，不会发送当前草稿。';
+  const heading=$('#owner-pending-title'),hint=$('#owner-pending-note');
+  if(heading.textContent!==title)heading.textContent=title;
+  if(hint.textContent!==note)hint.textContent=note;
+  const label=checkingReceipt?'核对中…':item.reviewed?'再核对一次':'核对发送结果';
+  if(check.textContent!==label)check.textContent=label;
+  check.disabled=end.disabled=checkingReceipt||connections.busy()||setupBusy||!!window.ownerSpeech?.busy();
+  end.hidden=!item.reviewed||item===workflowExamples.receipt()&&item.unrecorded;
 }
 function updateComposer(){
   const enable=!conversation.textOnly&&!config.secretary?.enabled;
@@ -250,25 +272,30 @@ function updateComposer(){
   const dictating=window.ownerSpeech?.busy();
   const blocked=connecting||sendingOwner||checkingReceipt||dictating||setupBusy||questionNeedsSync(setupReview)||workflowExamples.blocked()||
     !secretaryHistoryLoaded||!ownerText.value.trim()||['pending','running'].includes(secretaryRebuildState);
-  ownerSteer.hidden=!conversation.nativeThreads||enable||!ownerTurn||waitingApproval||!!questionDraft||workflowExamples.active();
-  ownerPriority.hidden=enable||!ownerBacklog||workflowExamples.active();
-  ownerSteer.disabled=ownerPriority.disabled=ownerSend.disabled=blocked;
-  $('#owner-receipt').hidden=sendingOwner||(!workflowExamples.receipt()&&pendingSubmission(ownerText.value.trim())?.mode!=='queue');
-  $('#owner-receipt').disabled=sendingOwner||checkingReceipt;
+  const retry=pendingSubmission(ownerText.value.trim()),nextAnswer=answeringNextQuestion();
+  ownerSteer.hidden=!!pendingOwner||!conversation.nativeThreads||enable||!ownerTurn||waitingApproval||!!questionDraft||workflowExamples.active();
+  ownerPriority.hidden=!!pendingOwner||enable||!ownerBacklog||workflowExamples.active();
+  ownerSteer.disabled=ownerPriority.disabled=ownerSend.disabled=blocked||!!pendingOwner&&!nextAnswer&&(!retry||retry.mode==='steer');
+  paintOwnerReceipt();
   const direct=connections.current()?.modelApi;
   const limited=!direct&&firstUse.limited();
   ownerSend.formNoValidate=limited;
   if(limited)ownerSend.disabled=sendingOwner||checkingReceipt||dictating||firstUse.busy()||connections.busy();
   const enableTeam=enable&&team.multiple();
   ownerSend.querySelector('span').textContent=limited?'切换助手':checkingReceipt?'核对中…':sendingOwner?'发送中…':
+    nextAnswer?'核对并发送回答':
+    retry&&retry.mode!=='steer'?(enableTeam?'启用工作台并重试':enable?'启用并重试':retry.mode==='priority'?'重试优先消息':'重试发送'):
     enableTeam?'启用工作台并发送':enable?'启用并发送':busy?'排到队尾':'发送';
-  ownerSend.title=limited?'选择可用的助手':enableTeam?'启用整个工作台并发送':enable?'确认启用后发送':busy?'作为新任务，排在所有等待中的消息后（Enter）':'发送（Enter）';
+  ownerSend.title=limited?'选择可用的助手':nextAnswer?'确认上条已接收后，发送当前回答':pendingOwner?(ownerSend.disabled?'请先核对上次发送结果':'沿用上次发送的标识和排队方式'):
+    enableTeam?'启用整个工作台并发送':enable?'确认启用后发送':busy?'作为新任务，排在所有等待中的消息后（Enter）':'发送（Enter）';
   const hint=$('#owner-hint');
   hint.textContent=direct?
     firstUse.limited()?(ownerText.value?'草稿尚未发送':'今日调用已暂停'):
     (conversation.textOnly?'仅对话 · ':'')+(direct.service==='custom'?'可能按量计费':'按 API 用量计费')+' · '+modelApi.count(conversation.modelUsage):
     !conversation.nativeThreads&&(enable||reviewConnection)?'使用 '+providerLabel(conversation.provider)+' 和已授权工具，可能消耗额度':
     enable?'发送前需确认启用 '+conversation.name:
+    nextAnswer?'只核对上一条，当前回答单独发送':
+    pendingOwner?(retry&&retry.mode!=='steer'?'重试沿用原标识和排队方式':'先核对上次结果，再发新消息'):
     busy?(ownerBacklog?ownerBacklog+' 条等待 · 优先消息排在普通消息前，':'')+'Enter 排到队尾':'Enter 发送，Shift + Enter 换行';
   if(enableTeam&&!limited)hint.prepend('将启用整个工作台的对话和自动任务。');
   if(direct?.service==='custom'&&connections.entries().some(p=>p.id!==conversation.provider&&p.shortName===connections.current().shortName)){
@@ -284,6 +311,8 @@ function growComposer(){
   updateComposer();
 }
 ownerText.addEventListener('input',()=>{
+  // 编辑后即使再次写成同文，核对旧消息也不能清空这份新稿。示例由独立的草稿对区分。
+  if(pendingOwner&&!workflowExamples.receipt())pendingOwner.edited=true;
   syncQuestionDraft();
   if(!ownerText.value.trim())draftTurn=null;
   else if(!draftTurn&&ownerTurn)draftTurn=ownerTurn.turnId;
@@ -294,10 +323,20 @@ ownerText.addEventListener('keydown',event=>{
   event.preventDefault();
   if(!event.repeat&&!ownerSend.disabled)$('#owner-form').requestSubmit();
 });
-$('#owner-form').onsubmit=event=>{event.preventDefault();sendOwner('queue',event.submitter===ownerSend)};
+$('#owner-form').onsubmit=event=>{
+  event.preventDefault();
+  sendOwner(pendingSubmission(ownerText.value.trim())?.mode==='priority'?'priority':'queue',event.submitter===ownerSend);
+};
 ownerSteer.onclick=()=>sendOwner('steer');
 ownerPriority.onclick=()=>sendOwner('priority');
-$('#owner-receipt').onclick=()=>sendOwner('queue',false,true);
+$('#owner-receipt').onclick=checkOwnerReceipt;
+$('#owner-forget').onclick=()=>{
+  const receipt=connections.receipt();
+  if(!receipt?.item.reviewed||checkingReceipt||sendingOwner||$('#owner-forget').hidden)return;
+  if(!confirm('结束核对不会撤回上次提交。再次发送可能重复处理，确定结束核对吗？'))return;
+  connections.finishReceipt(receipt,false);
+  showError('#owner-error',null);updateComposer();
+};
 function acceptActivation(sent,payload){
   if(payload.enable&&sent.enabled&&config.revision===payload.revision&&sent.revision===config.revision+1){
     config.secretary.enabled=true;config.revision=sent.revision;
@@ -305,35 +344,76 @@ function acceptActivation(sent,payload){
     secretarySettingsLoaded=false;renderConnection();
   }
 }
-async function sendOwner(mode,explicit=false,receiptOnly=false){
+// 只读核对不经过发送逻辑。即使助手离线、队列清空或草稿已改，也只问原标识。
+async function checkOwnerReceipt(){
+  const receipt=connections.receipt();
+  if(!receipt||sendingOwner||checkingReceipt||$('#owner-receipt').disabled)return;
+  const {id,item}=receipt,steer=item.mode==='steer';
+  checkingReceipt=true;showError('#owner-error',null);updateComposer();
+  try{
+    const sent=await ws('ownerReceipt',{requestKey:item.payload.requestKey});
+    if(connections.receipt()?.item!==item)return;
+    if(steer){
+      if(sent.guidanceState==='rejected'){
+        connections.finishReceipt(receipt,false);
+        throw Error('原轮次未接收这条补充，没有另行排队。');
+      }
+      if(sent.guidanceState!=='accepted'){
+        item.reviewed=sent.guidanceState!=='sending';
+        throw Error('尚未确认原轮次收到补充，请在原会话核对。没有另行排队。');
+      }
+    }else if(sent.state!=='queued'&&!sent.jobStatus){
+      item.reviewed=true;
+      item.unrecorded=sent.state==='unknown';
+      if(item.unrecorded&&item===workflowExamples.receipt()&&item.text!==ownerText.value.trim()&&
+         confirm('未查到新需求入队。要用上次发送的原文替换当前编辑，准备按原标识重试吗？不会自动发送。')){
+        ownerText.value=item.text;questionAtEdit=item.question;
+      }
+      throw Error(item.unrecorded?'未查到这条消息入队，仍无法确认提交结果。':'尚未确认入队，没有重发。请稍后再核对。');
+    }
+    if(id===conversation.provider&&!firstUse.ready(connections.current()))firstUse.retry();
+    acceptActivation(sent,item.payload);
+    connections.finishReceipt(receipt,true);
+    // 原会话的任务可能已经落库，但收件记录仍在等待入队回执。
+    const progress=sent.jobStatus==='completed'?'本轮已结束，请在会话中核对待确认事项':secretaryStatusNames[sent.jobStatus];
+    const state=steer?'原轮次已接收补充':'原消息已接收'+(progress?' · '+progress:'');
+    toast(providerLabel(id)+' · '+state+'，没有重发。');
+    await refreshSecretary().catch(()=>toast('已收到回执，暂时无法刷新会话。',true));
+  }catch(err){
+    showError('#owner-error',err instanceof TypeError?Error('连接中断，请稍后再核对。没有重发。'):err);
+  }finally{checkingReceipt=false;growComposer()}
+}
+async function sendOwner(mode,explicit=false){
   if(sendingOwner||checkingReceipt||window.ownerSpeech?.busy())return;
-  if(!receiptOnly&&firstUse.limited()){connections.openMenu(true);return}
+  if(firstUse.limited()){connections.openMenu(true);return}
   // 切页和保存配置可能早于轮询。过期的「发送」按钮不能替用户确认「启用并发送」。
   const revision=composerRevision,connection=firstUse.mode();
   updateComposer();
-  if(!receiptOnly&&(ownerSend.disabled||revision!==config.revision||connection!==firstUse.mode()))return;
+  if(ownerSend.disabled||revision!==config.revision||connection!==firstUse.mode())return;
   const text=ownerText.value.trim(),enable=!conversation.textOnly&&!config.secretary.enabled;
   const steer=mode==='steer',priority=mode==='priority';
-  if(!text&&!receiptOnly||steer&&ownerSteer.hidden||priority&&ownerPriority.hidden)return;
-  if(!receiptOnly&&!connections.verifyDraft())return;
-  // 新需求在断线后被修改或清空时，仍按原标识核对。新文字不能拿去重试原请求。
-  const old=receiptOnly&&workflowExamples.receipt()||pendingSubmission(text);
-  if(receiptOnly&&old?.mode!=='queue')return;
-  const differs=receiptOnly&&old.text!==text,edited=differs&&!!text;
-  if(!receiptOnly&&enable&&!connection)return;
-  if(!receiptOnly&&enable&&dirty.has('secretary'))return showError('#owner-error',Error('请先保存或放弃秘书配置草稿，再启用秘书。'));
-  const changed=steer&&((draftTurn&&draftTurn!==ownerTurn.turnId)||
-    (old?.mode==='steer'&&old.payload.turnId!==ownerTurn.turnId));
+  const old=pendingSubmission(text);
+  if(!old&&mode==='queue'&&answeringNextQuestion()){
+    // 新题可以和上一题同文。先只读核实旧请求，核对失败时同时保留回执和本题草稿。
+    const question=questionAtEdit,selection=conversation.selection,thread=secretaryThreadId;
+    ownerText.readOnly=true;
+    try{await checkOwnerReceipt()}finally{ownerText.readOnly=false}
+    if(pendingOwner||ownerSend.disabled||revision!==config.revision||connection!==firstUse.mode()||
+       selection!==conversation.selection||thread!==secretaryThreadId||text!==ownerText.value.trim()||
+       questionAtEdit!==question||setupReview?.id!==question||setupReview.state!=='ready')return;
+  }
+  if(pendingOwner&&(!old||old.mode!==mode||steer))return;
+  if(!text||steer&&ownerSteer.hidden||priority&&!old&&ownerPriority.hidden)return;
+  if(!connections.verifyDraft())return;
+  if(enable&&!connection)return;
+  if(enable&&dirty.has('secretary'))return showError('#owner-error',Error('请先保存或放弃秘书配置草稿，再启用秘书。'));
+  const changed=steer&&draftTurn&&draftTurn!==ownerTurn.turnId;
   if(changed&&!confirm('原轮次已结束。要把补充说明另发给现在的任务“'+targetName(ownerTurn)+'”吗？'))return;
   // 按钮已明确标注「启用并发送」和费用。首次用 Enter 时仍需确认。
-  if(enable&&!explicit&&!receiptOnly&&!confirm((team.multiple()?'启用整个工作台的对话和自动任务':'启用秘书')+'并发送这条消息？消息将交给 '+providerLabel(conversation.provider)+' 处理，可能消耗额度。启用后可在「秘书配置」中停用。'))return;
-  if(old&&old.mode!==mode) {
-    if(!confirm('上一条消息的结果尚未核实。更换发送方式可能重复执行，仍要另发一条吗？'))return;
-  }
-  const retry=old&&old.mode===mode&&!changed;
+  if(enable&&!explicit&&!confirm((team.multiple()?'启用整个工作台的对话和自动任务':'启用秘书')+'并发送这条消息？消息将交给 '+providerLabel(conversation.provider)+' 处理，可能消耗额度。启用后可在「秘书配置」中停用。'))return;
   const payload={text,threadId:secretaryThreadId,revision:config.revision,requestKey:crypto.randomUUID()};
   if(conversation.providers.length)payload.selection=conversation.selection;
-  if(!retry&&questionDraft&&!receiptOnly){
+  if(!old&&questionDraft){
     if(steer||enable||setupReview?.id!==questionDraft.id||setupReview.state!=='ready'){
       showError('#owner-error',Error('问题已更新，未发送。请先清空选项，再按当前要求回答。'));
       return;
@@ -349,12 +429,13 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
     if(priority)payload.priority=true;
   }
   // 同一方式重试沿用原标识。丢失回执时，不能把引导改投到后来开始的轮次。
-  if(!retry)pendingOwner={mode,text,payload,question:questionAtEdit};
+  if(!old)pendingOwner={mode,text,payload,question:questionAtEdit};
+  else old.reviewed=false;
   // 只有刚核对过、且服务没有请求和任务记录的需求允许暂存。再次发送或核对前作废旧结果。
   if(workflowExamples.receipt())pendingOwner.unrecorded=false;
   sendingOwner=true;ownerText.readOnly=true;updateComposer();showError('#owner-error',null);
   try{
-    if(retry&&!steer&&!receiptOnly&&['revision','enable','threadId','connection'].some(k=>old.payload[k]!==payload[k])){
+    if(old&&['revision','enable','threadId','connection'].some(k=>old.payload[k]!==payload[k])){
       // 断线可能发生在请求发出之前。先读原凭据，无入队记录才允许按当前页面重试。
       const prior=await ws('ownerReceipt',{requestKey:old.payload.requestKey});
       if(!prior.jobStatus&&['unknown','pending','failed'].includes(prior.state)){
@@ -366,8 +447,7 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
         pendingOwner.payload=refreshed;
       }
     }
-    const sent=receiptOnly?await ws('ownerReceipt',{requestKey:old.payload.requestKey}):
-      await ws(steer?'steerTurn':'ownerMessage',pendingOwner.payload);
+    const sent=await ws(steer?'steerTurn':'ownerMessage',pendingOwner.payload);
     if(steer){
       if(sent.state==='rejected'){
         pendingOwner=null;
@@ -376,20 +456,11 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
       if(sent.state!=='accepted'||sent.turnId!==pendingOwner.payload.turnId)
         throw Error('暂时无法确认补充是否送达。请查看原会话，消息未加入队列。');
     }else{
-      if(receiptOnly&&workflowExamples.receipt()&&sent.state==='unknown'&&!sent.jobStatus)
-        old.unrecorded=true;
-      if(differs&&old.unrecorded&&
-         confirm('未查到新需求入队。要用上次发送的原文替换当前编辑，准备按原标识重试吗？不会自动发送。')){
-        ownerText.value=old.text;questionAtEdit=old.question;
-      }
-      if(receiptOnly&&sent.state!=='queued')throw Error(sent.state==='unknown'&&!sent.jobStatus?
-        '未查到这条消息入队。请核对当前设置，再用原方式重试。':'尚未确认入队，没有重发。请稍后再核对。');
       if(sent.state!=='queued')throw Error('请在事件记录中核对本次提交状态后再发送。');
-      if(receiptOnly){firstUse.retry();toast(edited?'已确认原消息入队，后续编辑仍在输入框，未发送。':'已确认原消息入队，没有重复发送')}
       acceptActivation(sent,pendingOwner.payload);
     }
     pendingOwner=null;draftTurn=null;questionDraft=null;questionAtEdit=null;
-    if(!edited){ownerText.value='';workflowExamples.accepted()}
+    ownerText.value='';workflowExamples.accepted();
     if(!steer){setupReview=null;renderSetupReview()}
     actions.clear();secretaryScrollToLatest=true;
     if(steer)toast('当前任务已收到补充');
@@ -406,9 +477,9 @@ async function sendOwner(mode,explicit=false,receiptOnly=false){
       }catch{}
     }
     // 核对旧提交失败不代表原请求未入队。保留断线前使用的标识。
-    if(!receiptOnly&&!retry&&err.status>=400&&err.status<500)pendingOwner=null;
-    if(!receiptOnly&&payload.connection&&err.status)firstUse.retry();
-    showError('#owner-error',err instanceof TypeError?Error('连接中断，请先查看会话。用原方式重试相同内容会沿用消息标识。'):err);
+    if(!old&&err.status>=400&&err.status<500)pendingOwner=null;
+    if(payload.connection&&err.status)firstUse.retry();
+    showError('#owner-error',err instanceof TypeError?Error('连接中断，请先核对上次发送结果。'):err);
   }finally{
     sendingOwner=false;ownerText.readOnly=false;growComposer();
     if(!$('#timeline').hidden&&!$('#view-secretary-chat').hidden)ownerText.focus({preventScroll:true});

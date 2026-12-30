@@ -564,7 +564,7 @@ class Workspace(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '等待确认'):
             service.switch('install')
         service.chats.primary.requests.clear()
-        def enqueue(home, release):
+        def enqueue(home, release, *, files=None):
             with self.chats.primary.db() as db:
                 db.execute("INSERT INTO jobs(id,event,status,created_at) VALUES('job','{}','pending','now')")
             return 'build-abcdefgh'

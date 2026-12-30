@@ -75,7 +75,7 @@ async function fit(name,selector){
     if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,`team-${name}-${width}.png`),animations:'disabled'});
   }
 }
-const ready=(p,role='default')=>p.waitForFunction(id=>document.readyState!=='loading'&&roleSession.roleId===id&&team.current(id)&&
+const ready=(p,role='default')=>p.waitForFunction(id=>document.readyState==='complete'&&roleSession.roleId===id&&team.current(id)&&
   secretaryHistoryLoaded&&!firstUse.detecting()&&!connections.busy()&&firstUse.ready(connections.current()),role);
 const roleButton=id=>'#team-roster button[data-key="'+id+'"]';
 const current=p=>p.evaluate(()=>roleSession.roleId);
@@ -136,6 +136,13 @@ async function independentRefresh(role,ordinary){
   await page.reload();await ready(page,role);
   assert.equal(await page.evaluate(()=>conversation.provider),'codebuddy');
   assert.equal(await page.inputValue('#owner-text'),'');
+  // 原文和授权没有持久化。独立核对入口按此页原秘书、原助手恢复。
+  assert.match(await page.innerText('#owner-pending-title'),/CodeBuddy/);
+  assert.ok(!await page.evaluate(word=>JSON.stringify(sessionStorage).includes(word),lost));
+  await page.click('#owner-receipt');
+  await page.waitForSelector('#owner-error:has-text("未查到这条消息入队")');
+  await page.click('#owner-forget');
+  await page.waitForFunction(()=>!pendingOwner);
 }
 async function message(p,text){
   await p.fill('#owner-text',text);

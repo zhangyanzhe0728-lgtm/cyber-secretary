@@ -31,9 +31,9 @@ const workflowExamples=(()=>{
       lastPress={time,x,y,target:prior.target};
       return;
     }
-    if(event.target.closest('#example-use,#example-exit,#intent-switch,#intent-dismiss,[data-device-op=take]')||
+    if(event.target.closest('#example-use,#example-exit,#intent-switch,#intent-dismiss,#owner-receipt,#owner-forget,[data-device-op=take]')||
        event.target.closest('[data-speech=cancel],[data-speech=undo],[data-speech=stop]')||
-       active()&&event.target.closest('#owner-send,#owner-priority,#owner-receipt'))lastPress={time,x,y,target};
+       active()&&event.target.closest('#owner-send,#owner-priority'))lastPress={time,x,y,target};
   },true);
   function draw(){
     const current=step(),history=path.slice(0,-1);
@@ -247,12 +247,12 @@ const workflowExamples=(()=>{
     }else waiting=null;
     growComposer();
   };
-  function accepted(){
-    const d=pair();
+  function accepted(id=conversation.provider){
+    const d=pairs.get(id);
     if(!d?.active)return;
     // 已经发送或确认入队。不把另一条消息放回可直接发送的输入框，避免连点发送旧稿。
     if(d.other.text){d.saved=true;d.active=false}
-    else pairs.delete(conversation.provider);
+    else pairs.delete(id);
   }
   // 其他入口转来的文字同样暂存原稿、绑定助手，复用待答保护和原请求回执。
   function importedDraft(name,text){
@@ -276,5 +276,6 @@ const workflowExamples=(()=>{
     $('#scope-examples').hidden=$('#more-examples').hidden=false;
     if(secretaryHistoryLoaded)updateComposer();
   });
-  return {intro,sync,connected,active,blocked,receipt,accepted,importedDraft,bound:id=>pairs.has(id),hasDraft:()=>!!waiting||pairs.size>0};
+  return {intro,sync,connected,active,blocked,receipt,accepted,importedDraft,bound:id=>pairs.has(id),
+    savedReceipt:id=>pairs.get(id)?.pending,hasDraft:()=>!!waiting||pairs.size>0};
 })();

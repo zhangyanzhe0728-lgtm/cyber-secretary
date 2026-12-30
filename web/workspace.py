@@ -16,7 +16,7 @@ from integrations.external import invoke
 from integrations.dingtalk_notices import PUBLIC as GROUP_NOTICE, SELF_PUBLIC as SELF_NOTICE
 from inbox import api as inbox_api
 from .attention import overview
-from . import team
+from . import receipts, team
 from desktop.lease import plain
 from events.assignment import UNASSIGNED
 from integrations import shared_records
@@ -570,22 +570,9 @@ def workspace(data, config, secretary, agents, messenger):
     if method == 'setupConnection':
         return config.setup.connections.handle(secretary, data)
     if method == 'ownerReceipt':
-        # 断线后可能已经退出登录。只核对原标识，绝不调用路由、重新启用或再次投递。
-        key = data.get('requestKey')
-        if set(data) != {'op', 'requestKey'} or not isinstance(key, str) or not re.fullmatch('[a-zA-Z0-9_-]{8,80}', key):
-            raise ValueError('消息标识无效')
-        now = datetime.now(timezone.utc)
-        event = adapters.make_event(CHAT_SOURCE, OWNER_MESSAGE, key, now.isoformat(), now, {})
-        with journal.lock, secretary.lock, journal.db() as db:
-            row = db.execute('SELECT state FROM inbox WHERE id=? AND source=? AND type=?',
-                             (event.id, event.sourceId, event.type)).fetchone()
-            target = chats.for_job(event.id) if chats and row else secretary
-            with target.db() as jobs:
-                job = jobs.execute('SELECT status FROM jobs WHERE id=?',(event.id,)).fetchone()
-            doc = config.read()
-        return dict(id=event.id, state=row['state'] if row else 'unknown', revision=doc['revision'],
-                    enabled=doc['secretary']['enabled'], jobStatus=job['status'] if job else None,
-                    **({'automationProvider': doc['automationProvider']} if 'automationProvider' in doc else {}))
+        return receipts.owner(data, config, secretary)
+    if method == 'manualReceipt':
+        return receipts.manual(data, config, secretary)
     if method in ('ownerMessage','steerTurn'):
         return owner_message(data, config, secretary)
     if method == 'manualRequest':

@@ -1,5 +1,6 @@
 """本机维护协议。浏览器只能确认先前看过的选择，不能指定路径、命令、包地址或更新公钥。"""
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 import json
 import os
@@ -61,6 +62,13 @@ def allowed_while_paused(path, data):
     return op in ('connections', 'catalog', 'activity', 'taskDetail', 'trace', 'deliveryCheck', 'versions', 'version')
 
 
+@dataclass(frozen=True)
+class StagedUpdate:
+    release: dict
+    build: str
+    files: dict
+
+
 class Maintenance:
     def __init__(self, home, state, control):
         self.home, self.state, self.control = home, state, control
@@ -72,6 +80,7 @@ class Maintenance:
         self.requests = 0
         self.resuming = False
         self.ticket = None
+        self.staged = None
         self.verified = set()
 
     def requirements(self):
@@ -134,8 +143,9 @@ class Maintenance:
         print(json.dumps(dict(status='prepared', instance=self.instance)), file=self.control, flush=True)
         await_activation(self.home, self.instance, before)
 
-    def status(self):
+    def status(self, role=None):
         state = self.state
+        staged = self.staged
         previous = None
         if state['previous']:
             try:
@@ -153,6 +163,8 @@ class Maintenance:
         return dict(desktop=True, version=VERSION, instance=self.instance, paused=self.paused, result=state['result'],
                     reason=state.get('reason'),
                     previous=previous, empty=empty, summary=info, backup=bool(state.get('backup')),
+                    downloaded=staged.release['version'] if staged else None,
+                    phoneDraft=self.phone_draft(role) if role else None,
                     connections=self.connections() if self.paused else [],
                     directory=str(self.home), workspace=str(self.root),
                     provider='、'.join(dict.fromkeys(h.providers[h.processor().provider].label
@@ -187,7 +199,15 @@ class Maintenance:
                 return fields
         raise ValueError('确认已过期或选择已变化，请重新核对。')
 
+    def phone_draft(self, role=None):
+        voice = getattr(self.config, 'voice', None)
+        return voice.maintenance_drafts(role) if voice else None
+
     def idle(self):
+        # 手机和电脑的提交均经 admit/leave。最终调用方持有 gate，
+        # 确保核对完所有秘书的未领草稿后不会又有新草稿交进来。
+        if self.phone_draft():
+            raise ValueError('仍有手机草稿待处理。请回到原秘书的工作台领取或放弃草稿。')
         if self.paused and any(a.worker and a.worker.is_alive() for a, _ in self.requirements().values()):
             raise ValueError('正在核对接入账号，请稍后重试。')
         if (any(h.models.pending for h in self.chats.roles.values()) or any(
@@ -202,6 +222,20 @@ class Maintenance:
         version = releases.bundle_info(version_path(self.home, self.state['previous']))['version']
         require_compatible(self.root, version)
         return version
+
+    def verify_download(self, staged):
+        # 文件复核期间只持有维护操作锁，工作台仍可接收任务和手机草稿。
+        try:
+            releases.verify_staged(version_path(self.home, staged.build), staged.release, staged.files)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.staged = None
+            raise ValueError('安装内容未通过复核，请重新检查更新并下载。原版本仍在运行。') from exc
+
+    def check_activity(self):
+        with self.gate:
+            if self.requests or self.command or self.resuming:
+                raise ValueError('还有操作正在处理，请稍后重试。')
+        self.idle()
 
     def switch(self, action, **fields):
         # 先挡住页面提交和新投递。已收到的消息仍按原目标落盘，服务退出后再次核对。
@@ -312,24 +346,42 @@ class Maintenance:
             return self.switch('import', **item)
         if action == 'check':
             self.ticket = None
+            if self.staged:
+                self.check_activity()
             try:
                 release = releases.latest()
             except Exception as exc:
                 raise ValueError('无法获取已签名的版本信息。请检查网络或稍后重试。') from exc
+            # 原凭据已失效。只有新验签的版本、平台、大小和哈希均相同，才可继续。
+            if self.staged and self.staged.release != release:
+                self.staged = None
             if releases.version_tuple(release['version']) <= releases.version_tuple(VERSION):
                 return dict(current=True)
-            return dict(version=release['version'], size=release['size'], ticket=self.offer('install', release=release))
+            if self.staged:
+                self.verify_download(self.staged)
+                self.check_activity()
+            return dict(version=release['version'], size=release['size'], downloaded=bool(self.staged),
+                        ticket=self.offer('install', release=release))
         if action == 'install':
             release = self.consume(action, data['ticket'])['release']
             self.idle()
-            try:
-                build = releases.download(self.home, release)
-            except Exception as exc:
-                raise ValueError('下载或校验未通过，请检查网络和磁盘空间。原版本仍在运行。') from exc
+            if not self.staged or self.staged.release != release:
+                files = {}
+                try:
+                    build = releases.download(self.home, release, files=files)
+                except Exception as exc:
+                    raise ValueError('下载或校验未通过，请检查网络和磁盘空间。原版本仍在运行。') from exc
+                # 仅保留在当前进程，和短期操作凭据分开。即使下载期间新增任务也能重新确认。
+                self.staged = StagedUpdate(dict(release), build, files)
             self.idle()
-            return dict(ticket=self.offer('activate', build=build))
+            return dict(ticket=self.offer('activate', build=self.staged.build))
         if action == 'activate':
-            return self.switch('install', **self.consume('activate', data['ticket']))
+            build = self.consume('activate', data['ticket'])['build']
+            staged = self.staged
+            if not staged or build != staged.build:
+                raise ValueError('待安装的版本已变化，请重新核对。')
+            self.verify_download(staged)
+            return self.switch('install', build=build)
         if action == 'previous' and self.state['previous']:
             self.idle()
             version = self.previous_version()

@@ -40,16 +40,62 @@ function matchDescription(path,v){
   }
   return {how:'等于',text:JSON.stringify(v)};
 }
+// 使用收件时实际选中的订阅，不能从当前配置或信件中的来源名称反推。
+function eventSubscription(event,id,roleId){
+  if(!event?.revision||!event.source||!event.type||!roleId||event.roleId!==roleId||
+      ['historical','expired'].includes(event.state)||!Array.isArray(event.matches)||!event.matches.includes(id))
+    throw Error('原事件的订阅或负责秘书缺少可核对的记录。');
+  return {id,source:event.source,type:event.type};
+}
+// 重绘时重新核对当前配置。分工已更新、配置尚未同步时，不能继续操作旧规则。
+function linkedSubscriptions({refs,roleId,revision}){
+  if(revision>config.revision)return {list:[],stale:true,issue:dirty.size?
+    '配置已变化，请先处理未保存的配置，再核对原订阅。':'配置已变化，请重新核对原订阅。'};
+  const list=[],issues=new Set();
+  for(const ref of refs){
+    const s=subBy(ref.id);
+    if(!s)issues.add('原订阅已删除或不可用。');
+    else if(!team.current(roleId)||team.owner(s.id)!==roleId)issues.add('原订阅的负责秘书已变更。');
+    else if(s.match.type==='owner.message'||ref.source!==s.match.sourceId||ref.type!==s.match.type)
+      issues.add('原订阅的来源或事件已变化。');
+    else list.push(s);
+  }
+  return {list,issue:[...issues].join('')};
+}
+async function locateSubscriptions(view,refs,roleId,active,mailId){
+  const state=await team.refresh(true);
+  if(!active())return false;
+  if(state.revision!==config.revision){
+    if(dirty.size)throw Error('请先处理未保存的配置，再同步最新订阅。');
+    await team.reloadConfiguration();
+    if(!active())return false;
+    if(state.revision!==config.revision)throw Error('配置已变化，请重新核对原订阅。');
+  }
+  const link={refs,roleId,revision:state.revision}, {list,issue}=linkedSubscriptions(link);
+  if(!list.length)throw Error(issue||'找不到关联的订阅。');
+  $('#panel').close();
+  filterBy(view,{link},mailId);
+  $('#subscription-list [data-linked-sub]')?.focus({preventScroll:true});
+  return true;
+}
 function renderSubscriptions(){
   $('#subscription-count').textContent=config.subscriptions.length;
-  const list=config.subscriptions.filter(s=>(!subFilter.source||subFilter.source===s.match.sourceId)&&(!subFilter.type||s.match.type===subFilter.type)&&
+  const linked=subFilter.link&&linkedSubscriptions(subFilter.link);
+  const list=linked?.list||config.subscriptions.filter(s=>(!subFilter.source||subFilter.source===s.match.sourceId)&&(!subFilter.type||s.match.type===subFilter.type)&&
     (!subFilter.roleId||s.match.type!=='owner.message'&&team.owner(s.id)===subFilter.roleId));
   $('#subscription-total').textContent=list.length;
-  $('#sub-filter').innerHTML=`<select aria-label="筛选来源" id="ss">${option('','全部来源')}${config.sources.map(s=>option(s.id,s.name,subFilter.source)).join('')}</select>
-  <select aria-label="筛选事件" id="st">${option('','全部类型')}${eventTypes.filter(t=>config.sources.some(s=>supportsEvent(s,t))||config.subscriptions.some(s=>s.match.type===t.type)).map(t=>option(t.type,t.name,subFilter.type)).join('')}</select>${subBack?cmd('← 返回','backSub'):''}${draft?cmd('继续编辑草稿','draft','subscriptions'):''}`;
-  $('#ss').onchange=e=>{subFilter.source=e.target.value;renderSubscriptions()};
-  $('#st').onchange=e=>{subFilter.type=e.target.value;renderSubscriptions()};
-  if(team.multiple()){
+  const back=subBack?.mailId?'← 返回原信':subBack?.v==='secretary-chat'?'← 返回会话':'← 返回';
+  const filters=linked?pill(subBack?.mailId?'原信对应的订阅':'关联订阅','info')+
+    (linked.stale?cmd('重新核对','refreshLinked','','quiet'):cmd('查看全部订阅','allSubs','','quiet')):
+    `<select aria-label="筛选来源" id="ss">${option('','全部来源')}${config.sources.map(s=>option(s.id,s.name,subFilter.source)).join('')}</select>
+    <select aria-label="筛选事件" id="st">${option('','全部类型')}${eventTypes.filter(t=>config.sources.some(s=>supportsEvent(s,t))||config.subscriptions.some(s=>s.match.type===t.type)).map(t=>option(t.type,t.name,subFilter.type)).join('')}</select>`;
+  $('#sub-filter').innerHTML=(subBack?cmd(back,'backSub'):'')+filters+(draft?cmd('继续编辑草稿','draft','subscriptions'):'')+
+    (linked?.issue?`<span role="status">${esc(linked.issue)}</span>`:'');
+  if(!linked){
+    $('#ss').onchange=e=>{subFilter.source=e.target.value;renderSubscriptions()};
+    $('#st').onchange=e=>{subFilter.type=e.target.value;renderSubscriptions()};
+  }
+  if(!linked&&team.multiple()){
     $('#sub-filter').insertAdjacentHTML('beforeend',`<select id="sub-role" aria-label="按负责秘书筛选">${team.options(subFilter.roleId||'',true)}</select>`);
     $('#sub-role').onchange=e=>{subFilter.roleId=e.target.value;renderSubscriptions()};
   }
@@ -64,7 +110,8 @@ function renderSubscriptions(){
     const assign=team.multiple()?cmd('负责秘书 · '+team.name(role)+(team.current(role)?.paused?' · 暂停接单':'')+' ›','teamAssign',s.id,'team-keeper'):'';
     const schedule=source?.kind==='timer'?`<small>${esc(schedules.summary(source.config))}</small>`:'';
     const enabled=schedule&&s.enabled?`<span data-timer-id="${esc(source.id)}" class="badge ok">${schedules.subscriptionState(source)}</span>`:pill(s.enabled?'已启用':'已停用',s.enabled?'ok':'');
-    return `<article class="sheet"><header><div><h2>${esc(s.name||s.id)}　${enabled}</h2><small>${esc(source?.name)}　→　${esc(eventType(m.type)?.name)}</small>${schedule}</div>
+    const marker=linked?`data-linked-sub="${esc(s.id)}" tabindex="-1" ${list.length===1?'aria-current="true"':''}`:'';
+    return `<article class="sheet" ${marker}><header><div><h2>${esc(s.name||s.id)}　${enabled}</h2><small>${esc(source?.name)}　→　${esc(eventType(m.type)?.name)}</small>${schedule}</div>
     <div class="line">${assign}<button type="button" class="delivery-toggle" data-op="checkSub" data-key="${esc(s.id)}" aria-expanded="false">为什么没收到？</button>${cmd('编辑','editSub',s.id)}${cmd('试配','testSub',s.id)}${cmd('复制','copySub',s.id)}</div></header>
     <section class="delivery-check" aria-label="核对收件和交付" hidden></section>
     <div class="columns"><div><small>匹配条件</small>${groups.length?groups.map(g=>esc(g.rows.map(r=>
@@ -82,10 +129,23 @@ function renderSubscriptions(){
   }).join('')||empty('当前范围内暂无订阅')+(subFilter.roleId?cmd('从全部订阅中分配','teamRules'):'');
 }
 actions.history=()=>$('#history-link').click();
-function filterBy(v,filter){subBack={v,filter:subFilter};subFilter=filter;renderSubscriptions();navigate('subscriptions')}
+function filterBy(v,filter,mailId){
+  subBack={v,filter:subFilter.link?{}:subFilter,mailId};
+  subFilter=filter;navigate('subscriptions');
+}
+actions.allSubs=()=>{subFilter={};renderSubscriptions()};
+actions.refreshLinked=()=>team.refresh(true);
+$('nav [data-view="subscriptions"]').addEventListener('click',()=>{
+  if(subFilter.link){subBack=null;actions.allSubs()}
+});
 actions.related=id=>filterBy('sources',{source:id});
 actions.byType=type=>filterBy('event-types',{type});
-actions.backSub=()=>{const back=subBack;subBack=null;subFilter=back.filter;renderSubscriptions();navigate(back.v)};
+actions.backSub=()=>{
+  const back=subBack;
+  if(back.mailId&&actions.mailLink(back.mailId,null,true)===false)return;
+  subBack=null;subFilter=back.filter;renderSubscriptions();
+  if(!back.mailId)navigate(back.v);
+};
 function asGroups(match){
   const flat=Object.entries(match).filter(([k])=>!['sourceId','type','$groups'].includes(k)).map(([path,value])=>({path,value}));
   return structuredClone([...(flat.length?[{mode:'all',rows:flat}]:[]),...(match.$groups||[])]);

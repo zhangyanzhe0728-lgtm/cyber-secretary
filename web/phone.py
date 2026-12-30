@@ -19,6 +19,9 @@ from web import transcribe
 from web.phone_transport import BRIDGE, DeviceServer, qr, trusted_origin
 
 
+_DRAFT_STATES = ('draft', 'taken', 'transferring')
+
+
 class DeviceError(ValueError):
     """可以展示给设备的受控说明。"""
 
@@ -81,6 +84,7 @@ class Request:
     played: bool = False
     holder: str = ''
     confirmed: float = 0
+    expires_at: int = 0
 
 
 class VoicePortal:
@@ -134,7 +138,8 @@ class VoicePortal:
                 del self.devices[key]
         live = {d.id for d in self.devices.values()}
         for rid, req in list(self.requests.items()):
-            if req.device.id not in live or now >= req.expires:
+            if (req.device.id not in live or now >= req.expires
+                    or req.device.invalid and req.state in _DRAFT_STATES):
                 del self.requests[rid]
 
     def _invite(self, role, origin):
@@ -181,16 +186,45 @@ class VoicePortal:
             return dict(token=token, code=device.code, roleName=profile(doc, role)['name'])
 
     def draft_count(self, role):
+        return sum(self._visible_draft(r, role) for r in self._drafts(role))
+
+    def _drafts(self, role=None):
+        """核对暂存中及尚未完成领取的草稿，不把配对撤销前的请求带入新权限。"""
         with self.lock:
             if self.closed:
-                return 0
+                return ()
             self._prune()
-            return sum(self._visible_draft(r, role) for r in self.requests.values())
+            pending = [r for r in self.requests.values() if r.state in _DRAFT_STATES
+                       and (role is None or r.device.role == role)]
+        if not pending:
+            return ()
+        with self.config.lock:
+            revision = self.config.published_revision
+            changed = {r.device.id: r.device for r in pending if r.device.revision != revision}
+            if changed:
+                doc = self.config.published_snapshot()
+                for device in changed.values():
+                    try:
+                        self._current(device, doc)
+                    except PermissionError:
+                        pass
+            with self.lock:
+                self._prune()
+                return tuple(r for r in pending if self.requests.get(r.id) is r and r.state in _DRAFT_STATES)
+
+    def maintenance_drafts(self, role=None):
+        # 调用方在最终停机检查时已封闭提交。所有秘书都能阻止重启，
+        # 只有可领取的原页面可以看到自己的截止时间。维护接口不返回设备、标识或正文。
+        pending = self._drafts()
+        if not pending:
+            return None
+        deadline = min((r.expires_at for r in pending if self._visible_draft(r, role)), default=None)
+        return dict(blocked=True, expiresAt=deadline) if deadline else dict(blocked=True)
 
     @staticmethod
     def _visible_draft(req, role):
         return req.device.role == role and (req.state == 'draft' or
-            req.state == 'taken' and bool(req.holder) and req.holder == browser_tab.get())
+            req.state in ('taken', 'transferring') and bool(req.holder) and req.holder == browser_tab.get())
 
     def _desktop_status(self, role, doc):
         who = profile(doc, role)
@@ -205,7 +239,8 @@ class VoicePortal:
                 pass
         with self.lock:
             self._prune()
-            drafts = [dict(id=r.id, text=r.text, deviceName=r.device.name, taken=r.state == 'taken')
+            drafts = [dict(id=r.id, text=r.text, deviceName=r.device.name, taken=r.state != 'draft',
+                           expiresAt=r.expires_at)
                       for r in self.requests.values() if self._visible_draft(r, role)]
             pending, devices = [], []
             for d in self.devices.values():
@@ -228,6 +263,8 @@ class VoicePortal:
         action, ident = data.get('action'), data.get('id')
         if action == 'status':
             return self._desktop_status(role, self.config.published_snapshot())
+        if action == 'maintenanceDrafts':
+            return dict(phoneDraft=self.maintenance_drafts(role))
         with self.config.lock:
             doc = self.config.read()
             who = profile(doc, role)
@@ -243,13 +280,16 @@ class VoicePortal:
                 return self._invite(role, data.get('origin'))
             if not isinstance(ident, str):
                 raise ValueError('请选择设备或请求')
+            draft_action = action in ('take', 'finishTake', 'ackTake', 'dismiss')
+            if draft_action:
+                self._drafts(role)
             with self.lock:
                 self._prune()
                 if action == 'cancel':
                     if role in self.invites and self.invites[role].id == ident:
                         del self.invites[role]
                     return dict(ok=True)
-                if action in ('take', 'finishTake', 'dismiss'):
+                if draft_action:
                     req = self.requests.get(ident)
                     if not req or not self._visible_draft(req, role):
                         raise ConfigurationConflict('草稿已撤回、已失效或由另一个页面领取')
@@ -258,9 +298,18 @@ class VoicePortal:
                         if not tab:
                             raise DeviceError('请从原工作台页面领取草稿')
                         # 独占领取后仅原页面仍可核对同一份，响应丢失时刷新或重试也不丢失正文。
-                        req.holder, req.state = tab, 'taken'
+                        if req.state == 'draft':
+                            req.holder, req.state = tab, 'taken'
                         return dict(id=ident, text=req.text, deviceName=req.device.name)
-                    if action == 'finishTake' and req.state != 'taken':
+                    if action == 'finishTake':
+                        if req.state == 'draft':
+                            raise ConfigurationConflict('请先核对原草稿')
+                        if data.get('awaitImport') is True:
+                            # 与解除配对串行。先确认的这一次允许转入，回执中断仍限原页面核对。
+                            # 旧版页面在转入之后才发 finishTake，沿用原有清理语义。
+                            req.state = 'transferring'
+                            return dict(ok=True, id=ident)
+                    if action == 'ackTake' and req.state != 'transferring':
                         raise ConfigurationConflict('请先核对原草稿')
                     req.text, req.state, req.holder = '', 'closed', ''
                     return dict(ok=True)
@@ -422,7 +471,7 @@ class VoicePortal:
             for old in self.requests.values():
                 if old.device is d and old.state == 'pending':
                     old.state, old.text = 'expired', ''
-            if sum(r.device is d and r.state in ('draft','taken') for r in self.requests.values()) >= 8:
+            if sum(r.device is d and r.state in _DRAFT_STATES for r in self.requests.values()) >= 8:
                 raise DeviceError('请在电脑上先处理已有草稿')
             if sum(r.device is d for r in self.requests.values()) >= 96:
                 raise DeviceError('本设备请求过多，请稍后再试')
@@ -445,8 +494,10 @@ class VoicePortal:
                     req.state, req.text = 'expired', ''
                     raise DeviceError('分工或配置已变化，请重新核对')
                 req.confirmed = time.monotonic()
-                req.expires = req.confirmed + 1800
+                req.expires = min(req.confirmed + 1800, d.expires)
                 if not req.reference:
+                    # 单调时钟负责失效。两端只展示工作台给出的同一个绝对时间。
+                    req.expires_at = int((time.time() + req.expires - req.confirmed) * 1000)
                     req.state = 'draft'
                     return
                 if not d.grant or d.bridge or not doc['secretary']['enabled']:
@@ -546,7 +597,10 @@ class VoicePortal:
             if self.requests.get(req.id) is not req:
                 raise PermissionError
             if not cue:
-                return dict(state=state, label=req.label, hint=hint)
+                if req.state in _DRAFT_STATES:
+                    return dict(state='draft' if req.state == 'draft' else 'taken',
+                                label=req.label, hint='', expiresAt=req.expires_at)
+                return dict(state=state if req.reference else req.state, label=req.label, hint=hint)
             if state != 'done' or req.played or not req.device.announce:
                 return dict(text='')
             from inbox.announcements import prompt

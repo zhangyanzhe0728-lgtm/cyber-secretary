@@ -279,10 +279,12 @@
       $('hint').textContent=data.hint||'';
       $('receipt').hidden=!data.label&&!data.hint;
       const uncertain=['pending','check'].includes(state);
+      const by=Number.isSafeInteger(data.expiresAt)?'在 '+new Date(data.expiresAt).toLocaleString('zh-CN',
+        {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})+' 前':'尽快';
       $('receipt-note').textContent=uncertain?'可以按原编号核对，不会重复发送。仍不确定时请查看电脑。':
-        state==='draft'?'请在 30 分钟内用电脑领取草稿，核对后再发送。':
-        state==='taken'?'请在原工作台页面核对草稿。领取后不能从手机撤回。':
-        state==='closed'?'打开草稿或忽略草稿都不会自动派单。':'';
+        state==='draft'?'请'+by+'用电脑领取草稿，核对后再发送。解除配对后会失效。':
+        state==='taken'?'请'+by+'回到原工作台页面核对草稿。领取后不能从手机撤回。':
+        state==='closed'?'打开或放弃草稿都不会自动派单。':'';
       $('withdraw').hidden=state!=='draft';
       $('check').hidden=finished.includes(state);
       $('check').textContent=uncertain?'核对是否送达':'查进度';

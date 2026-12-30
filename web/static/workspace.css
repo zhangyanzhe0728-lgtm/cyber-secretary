@@ -76,6 +76,8 @@ blockquote{margin:0 0 7px;padding:3px 10px;border-left:3px solid #8da99a;color:#
 .seg button,.steps button{background:transparent;border:0;color:#546d62}
 .seg button.on,.steps button.on{background:white;color:#155e49;font-weight:600;box-shadow:0 1px 4px #143d3020}
 #filters select,#sub-filter select{flex:0 1 auto;min-width:95px;padding:6px 25px 6px 9px;font-size:12px;background:white}
+#subscription-list [data-linked-sub]{border-color:var(--leaf);box-shadow:inset 3px 0 var(--leaf)}
+#subscription-list [data-linked-sub]:focus-visible{outline:2px solid var(--leaf);outline-offset:3px}
 #chat-info{margin:10px 0;color:#63796f;font-size:12px}
 #chat-info summary{width:fit-content;cursor:pointer}
 #thread-links{margin:12px 0 0;flex-wrap:wrap}
@@ -213,6 +215,18 @@ dialog .dialog-actions{position:sticky;bottom:0;z-index:1;background:white;paddi
 #owner-send{display:inline-flex;align-items:center;gap:7px;min-height:38px;border:0;border-radius:12px;font-size:14px;padding:8px 14px}
 #owner-send:disabled{opacity:1;color:white;background:#749a89}
 #owner-error{text-align:center;overflow-wrap:anywhere}
+#owner-pending{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px;max-width:920px;margin:0 auto 10px;padding:12px 16px;border:1px solid var(--edge);border-radius:14px;background:var(--first-panel,#fff);color:var(--ink);overflow-wrap:anywhere}
+#owner-pending [role=status]{flex:1 1 245px;min-width:0}
+#owner-pending-note{font-size:13px;line-height:1.5;margin:4px 0 0;opacity:.83}
+#owner-pending .line{margin-left:auto;justify-content:flex-end;gap:4px}
+#owner-pending button{font-size:13px;padding:8px 11px}
+#owner-forget{color:var(--ink)}
+#owner-forget:hover{background:var(--first-tint,var(--soft))}
+#owner-receipt{border:0;color:var(--first-panel,#fff);background:var(--leaf);font-weight:600}
+#owner-receipt:hover{filter:brightness(.92)}
+@media(max-width:650px),(max-height:630px){
+  #chat-dock:has(#owner-pending:not([hidden])){position:static}
+}
 #start-setup{text-align:center;margin-top:20px;font-size:13px;color:#587369;line-height:1.8}
 #start-setup button{color:var(--leaf);padding:4px 6px;font-size:inherit}
 .chat-turn.owner-turn{padding:22px 4px 0;border:0;background:none;max-width:920px;margin:0 auto 20px}
@@ -299,4 +313,17 @@ body:has(#view-secretary-chat:not([hidden]) #timeline:not([hidden])) #toast{top:
   #owner-steer,#owner-priority{font-size:12px;min-height:36px;padding:7px 9px}
   .send-options:has(button[type=button]:not([hidden])) #owner-send{min-height:36px;font-size:12px;padding:7px 10px}
   .send-options:has(button[type=button]:not([hidden])) #owner-send svg{display:none}
+}
+.manual-result{margin:0 auto 12px;max-width:920px;border:1px solid var(--edge);background:var(--first-panel,#fff);color:var(--ink);border-radius:14px;padding:16px 18px;overflow-wrap:anywhere;text-align:left}
+.manual-result strong{font-size:15px}
+.manual-result p{margin:6px 0;font-size:13px;line-height:1.65}
+.manual-result summary{color:var(--leaf);cursor:pointer;font-size:12px;width:fit-content}
+.manual-result .manual-original{white-space:pre-wrap;max-height:120px;overflow:auto;border-left:3px solid var(--edge);padding-left:10px}
+.manual-result .line{display:flex;justify-content:flex-end;gap:6px;margin-top:10px;flex-wrap:wrap}
+.manual-result button{font-size:13px;padding:8px 12px}
+#manual-review .manual-result{margin:0;padding:0;border:0;background:transparent;color:inherit}
+#view-secretary-chat:has(#manual-receipt:not([hidden])) #chat-dock{position:static}
+@media(max-width:520px){
+  .manual-result{padding:12px}
+  .manual-result button{font-size:12px;padding:8px 9px}
 }

@@ -55,6 +55,22 @@
   countButton.type='button';countButton.id='phone-incoming';countButton.hidden=true;
   $('#owner-form').before(countButton);
   let info=null,invitation=null,opened=false,busy=false,reading=false,serial=0,lastRead=0;
+  // 本页已完成转入但清理回执可能丢失。刷新后仍只允许清理，不把已丢弃的输入重新打开。
+  const importedKey=roleSession.key+'.phoneImported.'+roleId+'.'+roleSession.tabId;
+  const imported=new Set();
+  try{
+    const ids=JSON.parse(sessionStorage.getItem(importedKey));
+    if(Array.isArray(ids))for(const id of ids)if(typeof id==='string'&&/^[a-f0-9]{32}$/.test(id))imported.add(id);
+  }catch{}
+  function saveImported(){
+    try{
+      if(imported.size)sessionStorage.setItem(importedKey,JSON.stringify([...imported]));
+      else sessionStorage.removeItem(importedKey);
+    }catch{} // 临时存储被禁用时仅在本页内去重。这里不保存正文或设备信息。
+  }
+  function cleared(id){
+    if(imported.delete(id))saveImported();
+  }
   let connectionError=false;
   let lastPending='',lastDrafts='',lastDevices='',lastTargets='';
 
@@ -83,6 +99,8 @@
   function destination(text){
     return {roleId,provider:conversation.provider,selection:conversation.selection,text};
   }
+  window.phoneDeadline=at=>new Date(at).toLocaleString('zh-CN',
+    {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
   function paintDrafts(){
     const drafts=info.drafts;
     let reason='';
@@ -90,17 +108,23 @@
       try{window.canOpenPhoneDraft(destination())}
       catch(error){reason=error.message||'请先连接会话助手。'}
     }
-    const signature=JSON.stringify([drafts,info.roleName,conversation.provider,conversation.name,reason]);
+    const signature=JSON.stringify([drafts,[...imported],info.roleName,conversation.provider,conversation.name,reason]);
     if(signature===lastDrafts)return;
     lastDrafts=signature;
-    showList('drafts','待本人核对',drafts.map(d=>`
+    showList('drafts','待本人核对',drafts.map(d=>imported.has(d.id)?`
+      <article class="phone-card">
+        <strong>已转入会话，等待清理暂存</strong>
+        <small>不会再次转入或发送消息。</small>
+        <div class="line">${button('ackTake',d.id,'清理暂存','quiet')}</div>
+      </article>`:`
       <article class="phone-card">
         <strong><bdi>${esc(d.deviceName)}</bdi> · ${d.taken?'已领取，等待转入':'未发送'}</strong>
         <p class="phone-text" dir="auto">${esc(d.text)}</p>
         <small>${reason?esc(reason):'转到'+esc(info.roleName)+' · '+esc(conversation.name)+'，由你确认发送。'}</small>
+        ${Number.isSafeInteger(d.expiresAt)?'<small class="phone-deadline">请在 '+esc(window.phoneDeadline(d.expiresAt))+' 前处理，解除配对后会失效。</small>':''}
         <div class="line">
           ${reason?button('chat',d.id,'回到会话','primary'):button('take',d.id,'转到会话','primary')}
-          ${button('dismiss',d.id,'忽略','quiet')}
+          ${button('dismiss',d.id,'放弃草稿','quiet')}
         </div>
       </article>`).join(''));
   }
@@ -165,6 +189,7 @@
     if(connectionError)report();
     const first=!info;
     info=data;
+    for(const id of imported)if(!info.drafts.some(d=>d.id===id))cleared(id);
     find('title').textContent=info.roleName+' · 配对设备';
     find('port').textContent='127.0.0.1:'+info.port;
     if(first){
@@ -280,21 +305,44 @@
     await team.refresh(true);
   });
 
-  // 领取应答丢失时原标签页仍可核对同一份，转入成功后才清除服务器内存中的正文。
-  async function take(id){
-    const draft=info.drafts.find(d=>d.id===id);
-    if(!draft)return;
-    const data=destination(draft.text);
-    window.canOpenPhoneDraft(data);
-    const held=await request('take',{id});
-    if(held.id!==id||held.text!==draft.text)throw Error('这份草稿已变化，请刷新核对。');
-    if(!window.openPhoneDraft(data))throw Error('请在当前会话重新打开草稿。');
+  function removeDraft(id){
     info.drafts=info.drafts.filter(d=>d.id!==id);
     badge(info.drafts.length);
+    paintDrafts();
+  }
+  // take 只预留给当前页。转入确认与撤销由服务端排序，收到明确许可后才改动输入框。
+  async function take(id){
+    const draft=info.drafts.find(d=>d.id===id);
+    if(!draft||imported.has(id))return;
+    const data=destination(draft.text);
+    window.canOpenPhoneDraft(data);
+    try{
+      const held=await request('take',{id});
+      if(held.id!==id||held.text!==draft.text)throw Error('这份草稿已变化，请刷新核对。');
+      window.canOpenPhoneDraft(data);
+      const result=await request('finishTake',{id,awaitImport:true});
+      if(result.ok!==true||result.id!==id)throw Error('未能核实转入许可，请刷新核对。');
+    }catch(error){
+      if(error.status===409){
+        removeDraft(id);
+        throw Error('草稿已失效、撤回或由其他页面领取，未转入会话。');
+      }
+      throw error;
+    }
+    if(!window.openPhoneDraft(data))throw Error('请在当前会话重新打开草稿。');
+    imported.add(id);
+    saveImported();
+    removeDraft(id);
     dialog.close();
     navigate('secretary-chat');
     $('#owner-text').focus();
-    await request('finishTake',{id}).catch(()=>toast('已转到输入框，领取回执待核对。请勿重复发送。',true));
+    try{
+      await request('ackTake',{id});
+      cleared(id);
+    }catch(error){
+      if(error.status===409)cleared(id);
+      else toast('草稿已转入会话，未发送。请在配对设备中刷新并核对暂存。',true);
+    }
   }
   async function apply(op,id,card){
     if(op==='chat'){
@@ -303,9 +351,16 @@
       return;
     }
     if(op==='take')return take(id);
+    if(op==='ackTake'&&imported.has(id)){
+      await request('ackTake',{id});
+      cleared(id);
+      message('已清理暂存。');
+      return;
+    }
     if(op==='dismiss'){
+      if(!confirm('放弃这份手机草稿？它不会发送，放弃后无法恢复。'))return;
       await request('dismiss',{id});
-      message('已忽略，未发送消息。');
+      message('已放弃草稿，未发送消息。');
       return;
     }
     if(op==='approve'){
@@ -317,7 +372,7 @@
       await request('approve',{id,code:pending.code,revision:info.revision,queryId,announce,cloud});
       message('已配对，权限仅对当前秘书生效。');
     }else if(op==='revoke'||op==='reject'){
-      if(op==='revoke'&&!confirm('解除配对后，设备将不能继续查询或提交草稿。原秘书会保留已接收的任务。'))return;
+      if(op==='revoke'&&!confirm('解除后，这台设备无法继续查询或提交，尚未确认转入的草稿将失效。已确认的转入和已接收的任务不受影响。'))return;
       await request('revoke',{id});
       message(op==='reject'?'已拒绝配对。':'已解除配对。');
     }

@@ -12,7 +12,7 @@ const who=m=>m?.roleId||m?.target?.roleId||'default';
 const roleLabel=m=>team.multiple()&&m.reason!=='role-conflict'?team.name(who(m)):'';
 let roleFilter='';
 function displayOptions(m){
-  if(m.kind!=='thread')return {};
+  if(m.kind!=='thread'||team.owner(m.originSubscriptionId)!==who(m))return {};
   const binding=subBy(m.originSubscriptionId)?.caseBinding;
   return binding?.purpose===m.purpose?binding:{};
 }
@@ -305,8 +305,9 @@ async function load(id=selected,mark=false,initial=false){
   const ticket=++seq;
   // 轮询不能抢走显式选择或覆盖刚开始编辑的反馈。
   loadingLetter=true;
-  // 跨信时先停用即将替换的旧详情。重复查看同一封信仍可继续编辑。
-  detail.inert=!!selected&&id!==selected;
+  // 切信或打开未读版本后，重叠的刷新也要沿用旧详情的保护，直到最后一次加载结束。
+  // 独立的同信只读刷新仍允许编辑。
+  if(selected&&id!==selected)detail.inert=true;
   try{await loadLetter(ticket,id,mark,initial)}
   catch(error){if(ticket===seq)badges(null);throw error}
   finally{if(ticket===seq){loadingLetter=false;detail.inert=false}}
@@ -332,23 +333,29 @@ async function loadLetter(ticket,id,mark,initial){
     id='';initial=false;mark=false;
   }
   if(initial&&!id&&!narrow())id=data.items.find(filters[filter])?.id||'';
+  // 获取列表期间也可能已开始编辑，不能把尚未展示的新版标为已读。
+  if(editing)return;
   const item=data.items.find(m=>m.id===id);
-  const m=!item?null:virtual(item)?item:await request(mark?'open':'view',{id});
-  if(ticket!==seq)return;
-  if(editing&&(!mark||id!==selected))return;
+  // 同一封已读信只读刷新，不能顺带消费列表返回后才到达的新版。
+  // open 会直接标已读，等待新正文时不能再以旧版本开始反馈。失败时由 load 恢复。
+  const open=mark&&item&&!virtual(item)&&(id!==selected||item.unread);
+  if(open)detail.inert=true;
+  const m=!item?null:virtual(item)?item:await request(open?'open':'view',{id});
+  if(ticket!==seq||editing&&(!mark||id!==selected))return;
   if(m&&!virtual(m)&&m.updated===item.updated){
     // 路由日志和各助手的处理状态由汇总补齐，不能把旧版的操作放到新正文上。
     if(m.state===item.state)Object.assign(m,{target:item.target,section:item.section,reason:item.reason});
     if(item.unread&&!m.unread){item.unread=false;data.unread=Math.max(0,data.unread-1)}
   }
   items=data.items;badges(overall||data);
-  // 同一封已展开的信再次标为已读时，响应返回前可能已开始输入。保留草稿和它对应的原版本。
   if(editing){renderList();return}
   const changed=selected!==id||JSON.stringify(letter)!==JSON.stringify(m);
   selected=id;letter=m;loadedCounts=counts;
   renderList();
-  if(changed||!detail.hasChildNodes()||mark||busy||initial)renderDetail();
-  if(mark&&m){detail.inert=false;detail.focus({preventScroll:true});if(narrow())window.scrollTo(0,0)}
+  // 返回原信时，若内容未变，别在点入输入框与敲下第一个字之间替换表单。
+  const keepFocus=!open&&detail.matches(':focus-within');
+  if(changed||!detail.hasChildNodes()||busy||(mark||initial)&&!keepFocus)renderDetail();
+  if(mark&&m&&!keepFocus){detail.inert=false;detail.focus({preventScroll:true});if(narrow())window.scrollTo(0,0)}
 }
 async function pulse(force=false){
   if(loading||loadingLetter||document.hidden||busy)return;
@@ -382,12 +389,20 @@ document.addEventListener('assistant-changed',()=>{
   if(!pane.hidden&&letter?.target&&!editing&&!busy)renderDetail();
 });
 actions.showAttention=()=>{
+  if(editing&&!busy)return navigate('inbox');
   if(!leave())return;
   roleFilter=$('#mail-role').value='';
   filter=counts?.pending?'pending':'all';selected='';target='';
   navigate('inbox');
 };
-actions.mailOpen=id=>{if(leave())return load(id,true)};
+function focusFeedback(){
+  detail.querySelector('#mail-note,#mail-check input,#mail-check select')?.focus();
+}
+actions.mailOpen=id=>{
+  if(busy)return;
+  if(selected===id&&editing)return focusFeedback();
+  if(selected===id||leave())return load(id,true);
+};
 actions.mailAttention=actions.mailOpen;
 actions.mailReview=async id=>{
   if(!letter?.target||id!==selected||!leave())return;
@@ -440,9 +455,17 @@ actions.mailTrace=async(id,b)=>{
   if(role&&role!==roleSession.roleId)return team.switchTo(role,{trace:id});
   await updateActivity();await actions.trace(id)
 };
-actions.mailSource=id=>{
-  const sub=subBy(id);if(!sub)throw Error('原订阅已删除，仍可查看事件链路');
-  filterBy('inbox',{source:sub.match.sourceId,type:sub.match.type});
+actions.mailSource=async id=>{
+  const m=letter;
+  if(!m||virtual(m)||m.originSubscriptionId!==id)throw Error('信件已变化，请重新核对。');
+  const active=()=>!pane.hidden&&!detail.inert&&selected===m.id&&letter?.id===m.id&&
+    letter.originEventId===m.originEventId&&letter.originSubscriptionId===id&&who(letter)===who(m)&&!$('dialog[open]');
+  if(!m.originEventId||!id||!m.roleId)throw Error('原信缺少订阅关联记录，无法核对原订阅。');
+  const {event,letters}=await ws('deliveryCheck',{id:m.originEventId});
+  if(!active())return false;
+  if(event?.id!==m.originEventId||!letters?.some(row=>row.id===m.id&&row.subscription===id))
+    throw Error('未找到原信的交付记录，无法核对原订阅。');
+  return locateSubscriptions('inbox',[eventSubscription(event,id,m.roleId)],m.roleId,active,m.id);
 };
 actions.mailNotifications=async()=>{
   const prefs=await request('notifications');
@@ -601,23 +624,27 @@ function locateEdition(id,edition){
   entry.focus({preventScroll:true});
   entry.scrollIntoView({block:'center'});
 }
-actions.mailLink=(id,b)=>{
+actions.mailLink=(id,b,returning=false)=>{
   const edition=b?.closest('[data-mail-version]')?.dataset.mailVersion;
-  if(b?.closest('.delivery-check')&&!$('#view-inbox').hidden&&id===selected&&letter?.id===id){
+  // 从原订阅、交付记录或提交回执回到同一封信，保留正在编辑的版本、截图和反馈。
+  if(id===selected&&letter?.id===id&&(returning||editing||busy||b?.closest('.delivery-check')&&!pane.hidden)){
     $('#panel').close();
+    if(pane.hidden)navigate('inbox');
     locateEdition(id,edition);
-    return;
+    if(!edition&&editing)focusFeedback();
+    return true;
   }
-  if(!leave())return;
+  if(!leave())return false;
   roleFilter=$('#mail-role').value='';
   requestedEdition=edition;
   $('#panel').close();target=id;filter='all';navigate('inbox');
+  return true;
 };
 inputRenderers.set('inbox.responded',d=>[esc(d.title),esc(d.choice||d.text||
   (d.action==='confirm'?'已确认草稿':d.action==='revise'?'已提交更正':d.attachmentId?'已上传附件':'已回复')),
   cmd('查看原信','mailLink',d.messageId,'quiet')].join(' · '));
 viewHandlers.set('inbox',()=>{
-  if(editing&&!target)return;
+  if((editing||busy)&&!target)return;
   const id=target||selected,mark=!!target,edition=requestedEdition;
   target='';requestedEdition=undefined;
   action(async()=>{await load(id,mark,true);locateEdition(id,edition)});
@@ -625,7 +652,7 @@ viewHandlers.set('inbox',()=>{
 const direct=()=>{
   const match=location.hash.match(/^#inbox(?:\/([a-f0-9]{32}))?$/);
   if(!match)return;
-  if(match[1]){
+  if(match[1]&&!(match[1]===selected&&hasMailDraft())){
     if(!leave())return;
     roleFilter=$('#mail-role').value='';
     target=match[1];filter='all';

@@ -46,6 +46,7 @@ const team=(()=>{
     // 单秘书也需保留原页面标识，供领取回执丢失时重试。此标识不含正文。
     try{
       sessionStorage.setItem(key+'.resume',roleSession.tabId);
+      connections.saveReceipts();
       if(!multiple()&&!hasDrafts())return;
       keepDrafts(connections.roleDrafts({refresh:true}));
     }catch{}
@@ -55,6 +56,7 @@ const team=(()=>{
     if(!current(id))throw Error('这位秘书已变化，请刷新后重新核对。');
     if(id===roleId){navigate('secretary-chat');return}
     guard();
+    if(window.manualRequests?.preventSwitch(id))throw Error('请先核对上次手动提交的结果。');
     if(hasMailDraft())throw Error('请先处理站内信中尚未提交的内容。');
     const drafts=connections.roleDrafts();
     try{
@@ -62,6 +64,7 @@ const team=(()=>{
       if(jump)sessionStorage.setItem(jumpKey,JSON.stringify({...jump,roleId:id}));
       else sessionStorage.removeItem(jumpKey);
       sessionStorage.setItem(key+'.resume',roleSession.tabId);
+      window.manualRequests?.transfer(id);
       sessionStorage.setItem(key,id);
     }catch{throw Error('无法在此标签页保留秘书和草稿，请检查浏览器存储权限。')}
     changing=true;
@@ -116,10 +119,12 @@ const team=(()=>{
     notice.hidden=!state.conflicts.length;
     const message=notice.hidden?'':`<span>${state.conflicts.length} 件新事项待分配</span>${cmd('去分配','teamResolve',state.conflicts[0].id,'quiet')}`;
     if(notice.dataset.render!==message){notice.innerHTML=message;notice.dataset.render=message}
+    const stale=subFilter.link&&data.revision>config.revision;
+    if(stale)subFilter.link.revision=data.revision;
+    if((changed||stale)&&!$('#view-subscriptions').hidden)renderSubscriptions();
     if(changed){
       $('#mail-role').innerHTML=options($('#mail-role').value,true);
       if(!$('#view-event-types').hidden)renderEventTypes();
-      if(!$('#view-subscriptions').hidden)renderSubscriptions();
       if(!$('#view-tools').hidden&&!$('#tool-access').hidden)renderToolAccess();
       document.dispatchEvent(new Event('team-changed'));
     }
@@ -129,7 +134,14 @@ const team=(()=>{
   function refresh(fresh=false){
     if(reading&&!fresh)return reading;
     const ticket=++serial;
-    reading=ws('team').then(data=>ticket===serial?apply(data):state).finally(()=>{if(ticket===serial)reading=null});
+    reading=ws('team').then(async data=>{
+      if(ticket!==serial)return state;
+      apply(data);
+      // 删除或改源也会更新版本，即使分工未变。单独保护正在编辑的配置草稿。
+      if(subFilter.link&&!$('#view-subscriptions').hidden&&data.revision>config.revision&&!dirty.size)
+        await reloadConfiguration();
+      return state;
+    }).finally(()=>{if(ticket===serial)reading=null});
     return reading;
   }
   function pulse(force=false){
@@ -376,6 +388,6 @@ const team=(()=>{
     if(jump.check)await actions.checkEvent(jump.check);
     if(jump.task)await actions.task(jump.task);
   }));
-  return {multiple,name,owner,options,paintSelected,current,switchTo,scopeMarkup,bindScope,takeDrafts,hasDrafts,refresh,pulse,conflictTitle,
+  return {multiple,name,owner,options,paintSelected,current,switchTo,scopeMarkup,bindScope,takeDrafts,hasDrafts,refresh,pulse,conflictTitle,changing:()=>changing,
     reloadConfiguration,defaultProvider:()=>current('default')?.automationProvider,conflicts:()=>state.conflicts};
 })();

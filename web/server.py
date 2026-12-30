@@ -22,6 +22,7 @@ from sessions.tool_config import AGENT_CONTROL_DEFINITIONS, REPORT_TOOL_DEFINITI
 from sessions.transparency import RUNTIME_RULES, LOCAL_RULES
 from events.catalog import event_types
 from web.workspace import workspace
+from web.receipts import OriginalSecretary
 from sessions.dispatch import invoke
 from events.impl.dingtalk import DingTalkAccount
 from integrations import workflows
@@ -223,7 +224,8 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 secretary, agents = self.workspace_context(path)
                 if path == '/api/version':
                     from desktop import VERSION
-                    return self.reply(maintenance.status() if maintenance else
+                    current = hub and self.headers.get('X-Workspace-Instance') == instance_id
+                    return self.reply(maintenance.status(secretary.role_id if current else None) if maintenance else
                                       dict(desktop=False, version=VERSION, instance=instance_id))
                 if (self.headers.get('X-Workspace-Instance', instance_id) != instance_id
                         or path.startswith('/api/') and self.headers.get('Sec-Fetch-Mode') in ('cors', 'same-origin')
@@ -359,6 +361,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 files = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
                          '/secretary.js': ('secretary.js', 'text/javascript'), '/tools.js': ('tools.js', 'text/javascript'),
                          '/connections.js': ('connections.js', 'text/javascript'),
+                         '/manual.js': ('manual.js', 'text/javascript'),
                          '/session-settings.js': ('session-settings.js', 'text/javascript'),
                          '/runtime.js': ('runtime.js', 'text/javascript'),
                          '/delivery.js': ('delivery.js', 'text/javascript'),
@@ -412,7 +415,7 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 if not isinstance(document, dict):
                     raise ValueError('请求正文必须为对象')
                 if (path in ('/api/phone','/api/transcribe','/api/version','/api/model-api','/api/secretary/first-use','/api/secretary/respond','/api/agent-tasks/respond','/api/agent-tasks/resolve') or (path == '/api/workspace'
-                        and document.get('op') in ('team', 'inbox', 'deliveryCheck', 'acknowledgeDelivery', 'connections', 'ownerMessage', 'ownerReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask', 'stop'))):
+                        and document.get('op') in ('team', 'inbox', 'deliveryCheck', 'acknowledgeDelivery', 'connections', 'ownerMessage', 'ownerReceipt', 'manualReceipt', 'steerTurn', 'setupDecision', 'setupConnection', 'confirmTask', 'reopenTask', 'stop'))):
                     if (self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')
                             or self.headers.get('Sec-Fetch-Site') != 'same-origin'):
                         raise PermissionError('仅允许从本机工作台提交')
@@ -609,6 +612,8 @@ def workspace_handler(config, runtime, secretary=None, agents=None, agent_token=
                 return self.reply(config.save(document))
             except ConfigurationConflict as exc:
                 self.reply({'error': str(exc)}, 409)
+            except OriginalSecretary as exc:
+                self.reply({'error': str(exc), 'originalRole': exc.role_id}, 403)
             except PermissionError as exc:
                 self.reply({'error': str(exc)}, 403)
             except (ValueError, TypeError, KeyError) as exc:

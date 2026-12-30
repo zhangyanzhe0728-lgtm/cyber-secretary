@@ -42,7 +42,10 @@ module.exports=async({url,page,snap,get,errors,modelPort})=>{
     LocalOnly.prototype.processLocally=false;
     window.SpeechRecognition=window.webkitSpeechRecognition=LocalOnly;
     const later=window.setTimeout;
-    window.setTimeout=(fn,ms,...args)=>later(fn,fixture.timeout&&ms===30000?20:ms,...args);
+    window.setTimeout=(fn,ms,...args)=>{
+      if(fixture.timeout&&ms===30000)fixture.expire=()=>fn(...args);
+      return later(fn,ms,...args);
+    };
     // 云端流程在确认前只录音。合成 WAV 通过浏览器的解码和重采样过程。
     navigator.mediaDevices.getUserMedia=async()=>{
       fixture.tracks++;
@@ -97,11 +100,22 @@ module.exports=async({url,page,snap,get,errors,modelPort})=>{
     await page.goto(url);
     await page.evaluate(()=>{
       const begin=window.beginVoiceCapture;
-      voiceFixture.releases=0;
+      voiceFixture.releases=voiceFixture.begins=0;
       window.beginVoiceCapture=async fn=>{
+        voiceFixture.begins++;
         voiceFixture.lost=fn;
         const release=await begin(fn);
-        return async()=>{voiceFixture.releases++;await release()};
+        if(voiceFixture.deferBegin){
+          voiceFixture.deferBegin=false;
+          await new Promise(resolve=>{voiceFixture.finishBegin=resolve});
+        }
+        return async()=>{
+          voiceFixture.releases++;
+          const defer=voiceFixture.deferEnd;
+          voiceFixture.deferEnd=false;
+          await release();
+          if(defer)await new Promise(resolve=>{voiceFixture.finishEnd=resolve});
+        };
       };
     });
     if(modelPort){
@@ -157,16 +171,43 @@ module.exports=async({url,page,snap,get,errors,modelPort})=>{
     await mic();await wait('stop');
     await page.evaluate(()=>voiceFixture.asr.onerror({error:'not-allowed'}));
     await wait('close');assert.equal(await value(),'原稿');await click('close');
-    await page.evaluate(()=>voiceFixture.timeout=true);
-    await mic();await click('start');await wait('close');await click('close');
+    // 已在服务端取得录音保护，浏览器还没收到结果就超时。立即重试必须等上次释放。
+    await page.evaluate(()=>{voiceFixture.timeout=voiceFixture.deferBegin=true});
+    await mic();await click('start');
+    await page.waitForFunction(()=>!!voiceFixture.finishBegin);
+    await page.evaluate(()=>voiceFixture.expire());
+    await wait('close');await click('close');
     await page.evaluate(()=>{voiceFixture.timeout=false;voiceFixture.late()});
     assert.equal(await value(),'原稿');
-    await mic();await wait('stop');await say('超'.repeat(8001));await click('stop');
+    const attempts=await page.evaluate(()=>voiceFixture.begins);
+    await mic();
+    assert.equal(await page.evaluate(()=>voiceFixture.begins),attempts,'上次录音保护尚未释放');
+    await click('cancel');
+    await mic();
+    assert.equal(await page.evaluate(()=>voiceFixture.begins),attempts);
+    await page.evaluate(()=>voiceFixture.finishBegin());
+    await wait('stop');
+    assert.equal(await page.evaluate(()=>voiceFixture.begins),attempts+1);
+    assert.equal(await page.evaluate(()=>voiceFixture.releases),attempts);
+    // 服务已释放，页面迟迟没有收到回包。仍可重新取得保护，旧回包不能结束新录音。
+    await page.evaluate(()=>{voiceFixture.deferEnd=true});
+    await say('超'.repeat(8001));await click('stop');
     await wait('close');assert.equal(await value(),'原稿');await click('close');
-    await mic();await wait('stop');await say('临时',false);
+    await page.waitForFunction(()=>!!voiceFixture.finishEnd);
+    await mic();await wait('stop');
+    await page.evaluate(()=>voiceFixture.finishEnd());
+    assert.equal(await page.evaluate(()=>voiceFixture.begins),attempts+2);
+    await say('临时',false);
     await page.click('[data-view="inbox"]');await page.waitForFunction(()=>!ownerSpeech.busy());
     await page.evaluate(()=>voiceFixture.late());await page.click('[data-view="secretary-chat"]');
     await waitIdle();assert.equal(await value(),'原稿');
+    // 已调用识别器但始终没有开始回调。超时后到达的转写不能写入草稿。
+    const starts=await page.evaluate(()=>{voiceFixture.timeout=true;return voiceFixture.starts});
+    await mic();
+    await page.waitForFunction(n=>voiceFixture.starts===n+1,starts);
+    await page.evaluate(()=>{voiceFixture.expire();voiceFixture.timeout=false;voiceFixture.late()});
+    await wait('close');await click('close');
+    assert.equal(await value(),'原稿');
     if(provider==='codex'){
       // 单秘书模式也要绑定口述稿，切换后不能转发给另一助手。
       await mic();await wait('stop');await say('只留在原助手');await click('stop');

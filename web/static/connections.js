@@ -205,14 +205,70 @@ const connections=(()=>{
     externalDraft=!!d?.externalDraft;
     window.ownerSpeech?.resume(d?.spoken);
   }
-  // 切换秘书时仅保留各助手的普通输入。审批、问题、示例和待核实的回执不写进浏览器存储。
+  // 普通输入和待核对标识分开保管。恢复的标识只能查询，不能构造重试请求。
+  const receiptKey=roleSession.key+'.receipts.'+roleSession.tabId+'.'+roleSession.roleId;
+  function waitingForReceipts(){
+    if(loaded)return false;
+    try{return !!sessionStorage.getItem(receiptKey)}catch{return false}
+  }
+  function saveReceipts(){
+    if(!loaded)return;
+    const refs=[];
+    for(const {id} of entries()){
+      const pending=id===conversation.provider?pendingOwner:stored.get(id)?.pendingOwner;
+      for(const item of [pending,pending?.prior,workflowExamples.savedReceipt(id)]){
+        if(item?.payload?.requestKey)refs.push([id,item.mode,item.payload.requestKey]);
+      }
+    }
+    if(refs.length)sessionStorage.setItem(receiptKey,JSON.stringify(refs));
+    else sessionStorage.removeItem(receiptKey);
+  }
+  function takeReceipts(next){
+    try{
+      const refs=JSON.parse(sessionStorage.getItem(receiptKey)||'[]');
+      sessionStorage.removeItem(receiptKey);
+      if(!Array.isArray(refs))return;
+      for(const row of refs){
+        if(!Array.isArray(row))continue;
+        const [id,mode,requestKey]=row;
+        if(!next.providers.some(p=>p.id===id)||!['queue','priority','steer'].includes(mode)||
+           typeof requestKey!=='string'||!/^[a-zA-Z0-9_-]{8,80}$/.test(requestKey))continue;
+        const draft=stored.get(id)||{};
+        const item={mode,payload:{requestKey},restored:true};
+        // 同一助手可能还有一份由用户暂存的示例重试。
+        if(draft.pendingOwner)draft.pendingOwner.prior=item;
+        else draft.pendingOwner=item;
+        stored.set(id,draft);
+      }
+    }catch{} // 浏览器禁用临时存储时仍允许当页核对。
+  }
+  function receipt(){
+    if(pendingOwner)return {id:conversation.provider,item:pendingOwner};
+    for(const [id,d] of stored)if(d.pendingOwner)return {id,item:d.pendingOwner};
+    return null;
+  }
+  function finishReceipt({id,item},accepted){
+    const here=id===conversation.provider,d=here?takeDraft():stored.get(id);
+    if((here?pendingOwner:d?.pendingOwner)!==item)return;
+    const clear=accepted&&!item.edited&&item.text&&d.text?.trim()===item.text&&
+      (!d.questionAtEdit||d.questionAtEdit===item.question);
+    if(here){
+      pendingOwner=item.prior||null;
+      if(clear)restoreDraft();
+    }else if(clear||!d.text){
+      if(item.prior)stored.set(id,{pendingOwner:item.prior});
+      else stored.delete(id);
+    }else d.pendingOwner=item.prior||null;
+    if(clear)workflowExamples.accepted(id);
+  }
+  // 切换秘书时仅保留各助手的普通输入。问题、审批、示例和待核对正文不写进浏览器存储。
   function roleDrafts({refresh=false}={}){
     if(window.ownerSpeech?.busy())window.ownerSpeech.cancel();
     if(!loaded&&ownerText.value)throw Error('正在加载会话，草稿已保留，请稍后再切换。');
     const drafts=new Map(stored);
     if(loaded)drafts.set(conversation.provider,{...takeDraft(),pendingOwner});
     const sensitive=d=>d.pendingOwner||d.questionDraft||d.text&&d.questionAtEdit;
-    if(!refresh&&(workflowExamples.hasDraft()||[...drafts.values()].some(sensitive)||
+    if(!refresh&&(waitingForReceipts()||workflowExamples.hasDraft()||[...drafts.values()].some(sensitive)||
       [...questionAnswers.values()].some(d=>d.main.size||d.tasks.size)||
       [...document.querySelectorAll('.secretary-request textarea')].some(input=>input.value)))
       throw Error('有待核对的发送结果、问题回答或示例草稿，请先处理后再切换秘书。');
@@ -228,14 +284,22 @@ const connections=(()=>{
     const changed=conversation.selection!==next.selection;
     if(!loaded){
       for(const [id,d] of team.takeDrafts())stored.set(id,d);
-      if(stored.has(next.provider)&&!ownerText.value){restoreDraft(stored.get(next.provider));stored.delete(next.provider)}
+      takeReceipts(next);
+      const own=stored.get(next.provider);
+      if(own){
+        if(!ownerText.value)restoreDraft(own);
+        pendingOwner=own.pendingOwner||null;
+        stored.delete(next.provider);
+      }
     }
     if(loaded&&changed){
       const different=conversation.provider!==next.provider;
       if(different){
         // 普通草稿留在输入框。与审批、旧轮次或丢失回执绑定的草稿仅在原助手恢复。
         const own=stored.get(next.provider);
+        // 上一条待核对时，保留手写回答的问题标识，切回不能误认成上一题的同文重试。
         const bound=team.multiple()||questionDraft||pendingSubmission(ownerText.value.trim())||
+          pendingOwner&&questionAtEdit&&ownerText.value.trim()||
           window.ownerSpeech?.draft()!=null||workflowExamples.bound(conversation.provider);
         // 已改写的普通草稿可以随用户切换。旧回执单独保存，不用空白覆盖新稿。
         const resume=own?.text||workflowExamples.bound(next.provider);
@@ -350,12 +414,16 @@ const connections=(()=>{
     externalDraft=false;return true;
   }
   ownerText.addEventListener('input',()=>{if(!ownerText.value)externalDraft=false});
-  return {adopt,paint,paintProcessor,refreshSettings,modelSaved,picked:pickedEntry,title,processorEdited:()=>processorEdited,choose,current,entries,openMenu,verifyDraft,takeDraft,restoreDraft,roleDrafts,
-    review:id=>choose(entries().find(p=>p.id===id),false,true),
-    hasDraft:()=>!!pendingOwner||sendingOwner||!!ownerText.value.trim()||
+  function hasDraft(){
+    return !!pendingOwner||waitingForReceipts()||sendingOwner||checkingReceipt||!!window.ownerSpeech?.busy()||!!ownerText.value.trim()||
       [...stored.values()].some(d=>d.text?.trim()||d.pendingOwner)||
       [...questionAnswers.values()].some(d=>d.main.size||d.tasks.size)||
-      [...document.querySelectorAll('.secretary-request textarea')].some(input=>input.value.trim()),
+      [...document.querySelectorAll('.secretary-request textarea')].some(input=>input.value.trim());
+  }
+  return {adopt,paint,paintProcessor,refreshSettings,modelSaved,picked:pickedEntry,title,processorEdited:()=>processorEdited,choose,current,entries,openMenu,verifyDraft,takeDraft,restoreDraft,roleDrafts,
+    receipt,finishReceipt,saveReceipts,guardUnload:()=>!team.changing()&&(hasDraft()||workflowExamples.hasDraft()),
+    hasDraft:()=>hasDraft()||switching||!!preparing||!!expected,
+    review:id=>choose(entries().find(p=>p.id===id),false,true),
     busy:()=>switching||!!preparing||!!expected,running:()=>savedRuns.some(r=>r.provider===conversation.provider),
     load:()=>{picked=conversation.provider;paint()}};
 })();

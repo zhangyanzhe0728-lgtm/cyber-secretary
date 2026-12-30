@@ -97,6 +97,10 @@
 <p id="start-caption" aria-live="polite">正在检测助手…</p>
 </section>
 <div id="chat-dock">
+<div id="owner-pending" hidden>
+<div role="status"><strong id="owner-pending-title"></strong><p id="owner-pending-note"></p></div>
+<div class="line"><button type="button" class="quiet" id="owner-forget" hidden>结束核对</button><button type="button" id="owner-receipt" hidden>核对发送结果</button></div>
+</div>
 <div id="example-intent" hidden>
 <div><strong id="intent-title"></strong><button type="button" id="intent-return" class="quiet">← 返回示例</button></div>
 <p id="intent-text"></p><div><span id="intent-hint" role="status"></span>
@@ -105,6 +109,7 @@
 </div>
 <div id="assistant-start" hidden></div>
 <p id="quota-note" role="status" hidden><span id="quota-reason"></span><button id="model-adjust" type="button" class="quiet" hidden>调整上限</button></p>
+<section id="manual-receipt" aria-label="手动提交结果" hidden></section>
 <form id="owner-form" aria-label="给秘书发消息">
 <div id="owner-runs" aria-live="polite" hidden></div>
 <div id="owner-voice-panel" hidden></div>
@@ -141,7 +146,6 @@
 </form>
 <div id="first-foot" hidden><span id="first-help"></span><button class="quiet" type="button" id="first-later">稍后设置</button></div>
 <div class="form-error" role="alert" id="owner-error" hidden></div>
-<button type="button" class="quiet" id="owner-receipt" hidden>核对上次发送结果</button>
 <div id="start-setup" hidden><button type="button" class="quiet" data-op="startSource">手动添加事件源 →</button></div>
 </div>
 </div><div id="secretary-requests"></div>
@@ -389,4 +393,5 @@
 <dialog id="wizard" aria-labelledby="wizard-title"></dialog>
 <div id="toast" role="status" hidden></div><script src="/connectors.js"></script><script src="/app.js"></script><script src="/runtime.js"></script><script src="/session-settings.js"></script><script src="/reports.js"></script><script src="/secretary.js"></script><script src="/tools.js"></script>
 <script src="/workspace.js"></script><script src="/business.js"></script><script src="/activity.js"></script><script src="/delivery.js"></script>
+<script src="/manual.js"></script>
 <script src="/connections.js"></script><script src="/first-use.js"></script><script src="/model-api.js"></script><script src="/choices.js"></script><script src="/setup.js"></script><script src="/setup-guide.js"></script><script src="/schedule.js"></script><script src="/workflows.js"></script><script src="/examples.js"></script><script src="/attention.js"></script><script src="/team.js"></script><script src="/inbox.js"></script><script src="/speech.js"></script><script src="/dictation.js"></script><script src="/phone.js"></script><script src="/version.js"></script></body></html>

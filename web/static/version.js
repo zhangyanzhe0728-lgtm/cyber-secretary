@@ -19,7 +19,32 @@
     s.autoTools.length?'可自动调用 '+s.autoTools.join('、'):'',s.grants.length?'允许原群回复 '+s.grants.join('、'):''].filter(Boolean).join(' · '))
   let state, ticket='', busy=false, serial=0
   let connector=null,preparing=false
+  let downloading=false,interrupted=false
+  let draftTimer, draftRead=0
+  function watchDrafts(immediate=false){
+    clearTimeout(draftTimer)
+    const read=++draftRead
+    const check=panel.querySelector('[data-maintain=check]')
+    if(!check||page.hidden||document.hidden||!state?.desktop||state.paused)return
+    const id=serial, remaining=(state.phoneDraft?.expiresAt||0)-Date.now()
+    const current=()=>read===draftRead&&id===serial&&check.isConnected&&!page.hidden&&!document.hidden&&!busy&&!preparing
+    // 只查当前页面有权知道的阻塞状态。到期时间用于安排复查，不能代替服务端判断。
+    draftTimer=setTimeout(async()=>{
+      if(!current())return
+      try{
+        const {phoneDraft}=await api('phone',{action:'maintenanceDrafts'})
+        if(!current())return
+        if((phoneDraft===null||phoneDraft?.blocked===true)&&
+          (!!phoneDraft!==!!state.phoneDraft||phoneDraft?.expiresAt!==state.phoneDraft?.expiresAt)){
+          state.phoneDraft=phoneDraft
+          return show()
+        }
+      }catch{} // 临时断线保留原状态，下一轮或手动刷新时继续核对。
+      if(current())watchDrafts()
+    },immediate?0:remaining>0?Math.min(5000,remaining+100):5000)
+  }
   function render(icon,title,subtitle,rows='',actions='',warning='',extra=''){
+    clearTimeout(draftTimer)
     panel.innerHTML='<div class="version-card"><div class="version-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="'+icons[icon]+'"/></svg></div>'+
       '<h2>'+esc(title)+'</h2><p>'+esc(subtitle)+'</p>'+
       (rows?'<div class="version-rows">'+rows+'</div>':'')+
@@ -27,6 +52,7 @@
       (actions?'<div class="version-ops">'+actions+'</div>':'')+'</div>'+extra
   }
   function progress(text){
+    clearTimeout(draftTimer)
     panel.innerHTML='<div class="version-card"><p class="version-busy" role="status">'+esc(text)+'</p><progress aria-label="'+esc(text)+'"></progress></div>'
   }
   function sync(data){
@@ -35,7 +61,7 @@
     banner.hidden=!data.paused||!page.hidden
     $('#use-previous').hidden=!data.desktop||!data.empty
   }
-  function show(){
+  function show(notice=''){
     ticket=''
     const s=state
     const footer='<div class="version-links">'+link+btn('askQuit','退出工作台')+'</div>'
@@ -66,13 +92,27 @@
         failed?'工作台仍暂停。如旧版有新数据，请撤销后重新迁入。':'请保持旧版关闭，避免两份工作台重复处理。',footer)
       return
     }
-    const note=results[s.result]?'当前版本 v'+s.version+' · '+(failed?'原数据仍在使用。':'数据已核对。'):'只在你点击时检查更新。'
-    const rows=row('当前版本 v'+s.version,'更新前自动备份程序和数据。',btn('check','检查更新',true))+
+    const note=s.downloaded?'当前版本 v'+s.version+' 仍在运行。处理完后可继续更新。':
+      results[s.result]?'当前版本 v'+s.version+' · '+(failed?'原数据仍在使用。':'数据已核对。'):'只在你点击时检查更新。'
+    const draft=s.phoneDraft
+    const rows=(draft?(draft.expiresAt?
+      row('手机草稿待处理','请在 '+window.phoneDeadline(draft.expiresAt)+' 前领取或放弃。',btn('drafts','查看草稿',true)+btn('back','刷新')):
+      row('还有手机草稿待处理','请回到原秘书和原页面处理，完成后将自动复查。',btn('back','刷新',true))):'')+
+      (s.downloaded?row('已下载 v'+s.downloaded,'继续时会重新核对版本和安装内容。',btn('check','继续更新',true)):
+      row('当前版本 v'+s.version,'更新前自动备份程序和数据。',btn('check','检查更新',true)))+
       (s.empty?row('沿用旧版数据','从这台电脑的旧版文件夹迁入。',btn('choose','选择文件夹')):'')+
       (s.previous?row('上一版 v'+s.previous,'回退程序时保留最新记录。',btn('previous','回到上一版')):'')+
       row('本机数据',s.backup?'切换前的程序和数据已保留在本机。':'数据与程序分开保存。请勿删除工作台目录。',btn('location','查看位置'))
-    render(failed?'shield':results[s.result]?'check':'update',heading,note,rows,results[s.result]?btn('home','回到会话'):'',
-           failed?reasons[s.reason]||'请核对本机工作台后再试。':'',footer)
+    render(failed?'shield':s.downloaded?'update':results[s.result]?'check':'update',s.downloaded?'已暂缓重启':heading,
+           note,rows,results[s.result]||notice?btn('home','回到会话'):'',
+           notice||(failed?reasons[s.reason]||'请核对本机工作台后再试。':''),footer)
+    if(draft){
+      for(const button of panel.querySelectorAll('[data-maintain=check],[data-maintain=previous],[data-maintain=choose],[data-maintain=askQuit]')){
+        button.disabled=true
+        button.title='请先处理手机草稿。'
+      }
+    }
+    watchDrafts()
   }
   function failure(error,action){
     const message=error?.message||'本机服务未响应。'
@@ -95,6 +135,7 @@
   function readyToLeave(){
     if(dirty.size||$('dialog[open] form'))throw Error('还有配置未保存，请先保存或放弃修改。')
     if(hasMailDraft())throw Error('站内信还有未提交的回复或截图，请先处理。')
+    if(window.manualRequests?.hasPending())throw Error('还有手动请求或草稿待核对，请回到原请求处理。')
     if(connections.hasDraft()||workflowExamples.hasDraft()||team.hasDrafts())throw Error('会话中还有草稿，请检查各秘书、助手的输入框和暂存的示例。')
   }
   function protect(on){
@@ -165,6 +206,11 @@
       return
     }
     if(action==='back')return load()
+    if(action==='drafts'){
+      window.openPhoneSettings()
+      $('#phone-panel').addEventListener('close',()=>{if(!page.hidden)load()},{once:true})
+      return
+    }
     if(action==='home')return navigate('secretary-chat')
     if(action==='mail')return navigate('inbox')
     if(action==='connect'){navigate('secretary-chat');$('#first-flag').focus();connections.openMenu(true);return}
@@ -178,26 +224,32 @@
         btn('back','返回')+btn('askQuit','退出工作台',true),'请勿把这个目录上传到公开仓库或发给其他人。')
       return
     }
-    const steps={check:'正在检查更新…',choose:'请在系统窗口中选择包含 main.py 和 data 的旧版文件夹…',
-      previous:'正在核对上一版…',review:'正在核对原助手和队列…',install:'正在下载并校验更新包…',
+    const steps={check:state.downloaded?'正在复核版本、安装内容和待处理事项…':'正在检查更新…',choose:'请在系统窗口中选择包含 main.py 和 data 的旧版文件夹…',
+      previous:'正在核对上一版…',review:'正在核对原助手和队列…',install:state.downloaded?'正在复核安装内容…':'正在下载并校验更新包…',
       rollback:'正在核对原程序…',import:'正在复核旧版数据…',resume:'正在核对原有设置…',quit:'正在退出…',
       cancelImport:'正在核对迁入记录…',undo:'正在返回迁入前的工作台…'}
     const confirm=['import','install','rollback','resume','undo'].includes(action)
     busy=true
     serial++
+    let switching=false
     try{
       if(confirm||action==='quit')readyToLeave()
       if((confirm&&action!=='install')||action==='quit')protect(true)
+      downloading=action==='install'
+      interrupted=false
       progress(steps[action])
       let result=await api('version',confirm?{action,ticket}:{action})
       if(action==='install'){
         // 下载期间允许继续工作，重启前同时复核页面草稿与服务队列。
+        downloading=false
         readyToLeave()
-        if(page.hidden)throw Error('下载已完成。你已离开更新页，暂不重启。')
+        if(interrupted||page.hidden||document.hidden)throw Error('你已离开更新页。下载已完成，暂不重启。')
         protect(true)
+        progress('正在复核安装内容和待处理事项…')
         result=await api('version',{action:'activate',ticket:result.ticket})
       }
       if(result.switching){
+        switching=true
         if(action==='quit'){
           render('check','正在退出工作台','可以关闭此页。下次请使用启动程序打开。')
           return
@@ -216,11 +268,13 @@
         render('folder','撤销这次迁入？','返回迁入前的空工作台。原文件夹和刚才迁入的副本都会保留，自动任务不会恢复。','',
           cancel+btn('undo','确认撤销并重启',true))
       }else if(action==='check'){
+        state.downloaded=result.downloaded?result.version:null
         if(result.current)return render('check','已是最新版本','赛博秘书 v'+state.version,'',btn('back','返回')+btn('home','回到会话',true))
-        render('update','发现新版本 v'+result.version,'下载大小约 '+Math.ceil(result.size/1048576)+' MB。',
+        render('update',result.downloaded?'继续更新到 v'+result.version+'？':'发现新版本 v'+result.version,
+          result.downloaded?'已核对版本和安装内容，重启前会再次核对。':'下载大小约 '+Math.ceil(result.size/1048576)+' MB。',
           row('自动备份','保留当前版本 v'+state.version+' 和工作台数据。')+
           row('工作台将短暂重启','新版启动检查未通过时自动回到当前版本。'),
-          btn('back','稍后再说')+btn('install','更新并重启',true))
+          btn('back','稍后再说')+btn('install',result.downloaded?'确认更新并重启':'更新并重启',true))
       }else if(action==='review'){
         const s=state.summary
         render('shield','恢复原有设置？','请核对订阅、工具权限和账号，确认旧版已退出。',
@@ -233,8 +287,22 @@
         render('shield','回到 v'+result.version+'？','先备份当前程序和数据，再用上一版检查最新记录。','',
           cancel+btn('rollback','确认回退并重启',true),'如果上一版无法读取最新数据，工作台将继续使用当前版本。')
       }
-    }catch(error){protect(false);failure(error,action);if(page.hidden)toast(error.message,true)}
-    finally{busy=false}
+    }catch(error){
+      protect(false)
+      if(page.hidden)toast(error.message,true)
+      if(!switching&&(confirm||action==='quit'||action==='check'&&state.downloaded)){
+        // 只读复查上次下载和待领草稿。丢失响应、离开页面或被任务阻塞时均不重放安装请求。
+        try{
+          const data=await api('version')
+          if(data.instance===launch&&(data.downloaded||data.phoneDraft||state.downloaded)){
+            sync(data)
+            return show(error.message)
+          }
+        }catch{}
+      }
+      failure(error,action)
+    }
+    finally{busy=false;downloading=false}
   }
   panel.addEventListener('click',event=>{
     const button=event.target.closest('button[data-maintain]')
@@ -248,5 +316,13 @@
     else if(launch)load(true)
   })
   window.addEventListener('hashchange',()=>{if(location.hash==='#version')navigate('version')})
-  new MutationObserver(()=>{banner.hidden=!state?.paused||!page.hidden}).observe(page,{attributes:true,attributeFilter:['hidden']})
+  document.addEventListener('visibilitychange',()=>{
+    if(downloading&&document.hidden)interrupted=true
+    watchDrafts(true)
+  })
+  new MutationObserver(changes=>{
+    if(downloading&&changes.some(change=>change.oldValue===null))interrupted=true
+    if(page.hidden)clearTimeout(draftTimer)
+    banner.hidden=!state?.paused||!page.hidden
+  }).observe(page,{attributes:true,attributeOldValue:true,attributeFilter:['hidden']})
 })()

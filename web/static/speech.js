@@ -19,12 +19,10 @@
     return btoa(binary);
   }
   function stopTracks(stream){stream?.getTracks().forEach(track=>track.stop())}
-  function release(fn){
-    if(fn)Promise.resolve().then(fn).catch(()=>{}); // 短期播放互斥到期自动回收。
-  }
   window.createDictation=function({host,textarea,trigger,cloud,beginCapture,canStart=()=>true,
                                     target=()=>'',onBusy=()=>{},onText=()=>{}}){
     let session=null,prepared=false,undo=null,writing=false,destroyed=false,spoken=false;
+    let releasing=Promise.resolve();
     const Recognition=window.SpeechRecognition||window.webkitSpeechRecognition;
     const canRecord=()=>window.isSecureContext&&navigator.mediaDevices?.getUserMedia&&
       window.MediaRecorder&&window.OfflineAudioContext;
@@ -90,7 +88,16 @@
     }
     function captureDone(s){
       stopTracks(s.stream);s.stream=null;
-      release(s.release);s.release=null;
+      if(s.capture){
+        // 即使准备期间已取消或超时，迟到的录音保护仍归原操作，收到后只释放一次。
+        // 释放回包丢失不能一直挡住重试。超时后仍由服务端裁定互斥，迟到的清理继续执行。
+        releasing=new Promise(resolve=>{
+          const timer=setTimeout(resolve,5000);
+          const finished=()=>{clearTimeout(timer);resolve()};
+          s.capture.then(unlock=>unlock?.()).then(finished,finished);
+        });
+        s.capture=null;
+      }
       clearTimeout(s.timer);
     }
     function end(){
@@ -163,11 +170,11 @@
       panel('正在准备麦克风','请允许麦克风访问。',[back()]);
       delay(s,()=>error(s,audioError),30000);
       if(beginCapture){
-        let unlock;
-        try{unlock=await beginCapture(()=>error(s,'口述已停止，请重新核对播报状态。'))}
+        // 同一个输入框重试前等上一段完成清理。等待期间切换助手或取消，不能再申请录音。
+        s.capture=releasing.then(()=>valid(s)?beginCapture(()=>error(s,'口述已停止，请重新核对播报状态。')):null);
+        try{await s.capture}
         catch{error(s,'正在切换播报状态，请稍后重试。');return false}
-        if(!valid(s)){release(unlock);return false}
-        s.release=unlock;
+        if(!valid(s))return false;
       }
       return true;
     }

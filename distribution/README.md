@@ -7,7 +7,7 @@
 从[发行页](https://github.com/zhangyanzhe0728-lgtm/cyber-secretary/releases)下载 ZIP 和**同一版**的 `updates.json`。使用一份已信任的源码和装有 `cryptography` 的 Python 3.12，在项目根目录运行下列命令。校验脚本只读取归档和清单。公钥位于 [desktop/releases.py](../desktop/releases.py)。
 
 ```sh
-python -I -B distribution/check.py windows-x64 cyber-secretary-0.16.0-windows-x64.zip updates.json
+python -I -B distribution/check.py windows-x64 cyber-secretary-0.16.1-windows-x64.zip updates.json
 ```
 
 Mac 选择 `macos-arm64` 或 `macos-x64` 并对应替换文件名。签名只能证明清单由持有项目私钥的一方签发。请同时核对所需的版本。安装版检查更新还会拒绝等于或早于当前版本的远程清单。公开发行包没有平台开发者签名或 Apple 公证。
@@ -20,7 +20,7 @@ Intel Mac 构建机还需要 Rust 和 Homebrew 的 `openssl@3`。上游不再提
 
 ```sh
 python -I -B -X utf8 distribution/build.py --output packages
-python -I -B -X utf8 distribution/verify.py packages/cyber-secretary-0.16.0-windows-x64.zip
+python -I -B -X utf8 distribution/verify.py packages/cyber-secretary-0.16.1-windows-x64.zip
 ```
 
 - [构建清单](build.py)只收录选定的 Git 程序文件和构建时单独准备的 Python。开发机的 `data`、工具和虚拟环境不进入包内。请核对工作树与目标提交一致，禁止在装有真实资料的目录上做发布测试。

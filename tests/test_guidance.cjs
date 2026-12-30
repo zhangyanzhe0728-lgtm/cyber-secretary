@@ -9,7 +9,7 @@ module.exports=async({url,page,snap,get,errors,buddy})=>{
   const card=page.locator('#setup-review'),input=page.locator('#owner-text');
   const selections=card.locator('.answer-choices button');
   const button=key=>card.locator('[data-op="guideStep"][data-key="'+key+'"]');
-  const idle=()=>page.waitForFunction(()=>!setupBusy&&!sendingOwner);
+  const idle=()=>page.waitForFunction(()=>!setupBusy&&!sendingOwner&&!checkingReceipt);
   const switchTo=async id=>{
     await page.click('#first-flag');
     await page.click('#assistant-list [data-assistant="'+id+'"]:enabled');
@@ -27,11 +27,12 @@ module.exports=async({url,page,snap,get,errors,buddy})=>{
     await page.waitForFunction(()=>document.documentElement.scrollWidth<=innerWidth+1);
     assert.ok(await card.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
   };
-  const posts=[];
+  const posts=[],receipts=[];
   page.on('request',req=>{
     if(req.url()===url+'api/workspace'&&req.method()==='POST'){
       const body=req.postDataJSON();
       if(body.op==='ownerMessage')posts.push(body);
+      if(body.op==='ownerReceipt')receipts.push(body);
     }
   });
   page.on('pageerror',e=>console.error(e.message));
@@ -241,9 +242,41 @@ module.exports=async({url,page,snap,get,errors,buddy})=>{
     let pairs=0;
     for(const [from,to] of [[true,true],[false,false],[true,false],[false,true]]){
       await startPair(from);
+      const count=posts.length,previousKey=posts.at(-1).requestKey;
       await answer(to);
+      if(!pairs){
+        // 核对本身也可能断线。不能丢下原标识去发送新题，或把新回答覆盖为原题。
+        await page.evaluate(()=>{
+          const original=window.fetch;
+          window.fetch=async(path,init)=>{
+            if(path==='/api/workspace'&&JSON.parse(init.body).op==='ownerReceipt'){
+              window.fetch=original;
+              throw new TypeError('模拟核对中断');
+            }
+            return original(path,init);
+          };
+        });
+        await send();
+        await page.waitForSelector('#owner-error:has-text("没有重发")');
+        assert.equal(posts.length,count);
+        assert.equal(await input.inputValue(),'按照建议');
+        assert.equal(await page.evaluate(()=>pendingOwner.payload.requestKey),previousKey);
+        assert.equal(await page.evaluate(()=>questionDraft.id===setupReview.id),true);
+      }
+      if(!from&&!to){
+        await switchTo('codebuddy');
+        assert.equal(await input.inputValue(),'');
+        await switchTo('codex');
+        await second.waitFor();
+        assert.equal(await input.inputValue(),'按照建议');
+        assert.equal(await page.evaluate(()=>questionAtEdit===setupReview.id),true);
+      }
+      const checked=receipts.length;
       await send();
       await page.locator('.chat-answer').filter({hasText:'已收到两次选择'}).nth(pairs++).waitFor();
+      assert.equal(posts.length,count+1);
+      assert.deepEqual(receipts.slice(checked),[{op:'ownerReceipt',requestKey:previousKey}]);
+      assert.ok(!await page.isVisible('#owner-pending'));
       const previous=posts.at(-2),latest=posts.at(-1);
       assert.equal(latest.text,previous.text);
       assert.notEqual(latest.requestKey,previous.requestKey);

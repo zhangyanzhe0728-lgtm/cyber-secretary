@@ -207,12 +207,12 @@
   };
   actions.checkTask=(id,b)=>team.switchTo(host(b).dataset.eventRole,{task:id});
   actions.checkOrigin=async(key,b)=>{
-    const e=checks.get(host(b)).info.event;
-    const rule=subBy(key);
-    if(!rule||e.source!==rule.match.sourceId||e.type!==rule.match.type)throw Error('订阅已变化，请重新核对。');
+    const panel=host(b),e=checks.get(panel).info.event;
+    const ref=eventSubscription(e,key,e.roleId);
     const from=$('main>section:not([hidden])').id.slice(5);
-    $('#panel').close();
-    filterBy(from,{source:e.source,type:e.type});
+    const active=()=>visible(panel)&&checks.get(panel)?.info?.event===e;
+    if(!await locateSubscriptions(from,[ref],e.roleId,active))return;
+    const rule=subBy(key);
     const button=[...document.querySelectorAll('#subscription-list [data-op=checkSub]')].find(el=>el.dataset.key===key);
     if(!button)return;
     const box=button.closest('article').querySelector('.delivery-check');

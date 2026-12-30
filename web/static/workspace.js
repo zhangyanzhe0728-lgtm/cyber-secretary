@@ -61,7 +61,11 @@ for(const name of ['secretary','tools']){
   form.addEventListener('input',()=>markDirty(name));
   form.querySelector('.dialog-actions').insertAdjacentHTML('afterbegin',cmd('放弃更改','discard',name));
 }
-window.addEventListener('beforeunload',event=>{if(dirty.size||$('dialog[open] form')){event.preventDefault();event.returnValue=''}});
+window.addEventListener('beforeunload',event=>{
+  if(dirty.size||$('dialog[open] form')||connections.guardUnload()||hasMailDraft()||(!team.changing()&&window.manualRequests?.hasPending())){
+    event.preventDefault();event.returnValue='';
+  }
+});
 actions.draft=name=>name==='subscriptions'?openWizard():$('button[data-view="'+name+'"]').click();
 actions.discard=async name=>{
   if(dirty.has(name)&&!confirm('放弃未保存的'+draftNames[name]+'？'))return;
@@ -317,88 +321,5 @@ actions.provider=i=>{
     next.extensions??={};const providers=next.extensions.mcp??=[];
     if(i==='')providers.push(item);else providers[i]=item;
     try{await save(next);$('#panel').close();await renderToolsIndex()}catch(err){$('#panel-error').textContent=err.message}
-  };
-};
-
-const manualExamples=new Map();
-actions.manual=sourceId=>{
-  // 展示和提交必须来自同一份配置。侧栏轮询取得的新分工不能偷偷改掉接收方。
-  let doc={...config};
-  const sources=doc.sources.filter(s=>s.kind==='manual');
-  if(!sources.length)throw Error('请先添加手动请求来源');
-  panel('发起请求',`<form id="manual-form">
-    <label>事件来源<select name="sourceId">${sources.map(s=>option(s.id,s.name,sourceId)).join('')}</select></label>
-    <small id="manual-routing"></small>
-    <div class="line" id="manual-examples"></div>
-    <label>请求内容<textarea name="text" required maxlength="8000" rows="6" placeholder="说明目标、范围和需要的结果"></textarea></label>
-    <div class="dialog-actions"><button type="submit" class="primary">提交给秘书</button></div>
-  </form>`);
-  const form=$('#manual-form'),source=form.elements.sourceId,input=form.elements.text,send=form.querySelector('button');
-  let previous='',key='',busy=false;
-  const active=()=>form.isConnected&&$('#panel').open;
-  const role=id=>doc.team?.roles.find(r=>r.id===id);
-  function update(){
-    const subs=doc.subscriptions.filter(s=>s.enabled&&s.match.sourceId===source.value&&s.match.type==='manual.request');
-    $('#manual-routing').textContent=subs.length?'启用的订阅 · '+subs.map(s=>{
-      const r=role(Object.hasOwn(doc.team?.assignments||{},s.id)?doc.team.assignments[s.id]:'default');
-      const target=r?r.name+' · '+providerLabel(r.automationProvider)+' · ':'';
-      return (s.name||s.id)+'（'+target+policies[s.delivery||'ask']+'）';
-    }).join('、'):'暂无启用的订阅';
-    send.disabled=!subs.length;
-    const examples=$('#manual-examples');
-    examples.replaceChildren();
-    for(const name of new Set(subs.flatMap(s=>s.tools||[]))){
-      for(const [label,text] of Object.entries(manualExamples.get(name)||{})){
-        const btn=document.createElement('button');
-        btn.type='button';btn.textContent=label;
-        btn.onclick=()=>{
-          if(input.value.trim()&&!confirm('用示例替换当前内容？'))return;
-          input.value=text;input.focus();
-        };
-        examples.append(btn);
-      }
-    }
-  }
-  source.onchange=update;update();input.focus();
-  form.onsubmit=async e=>{
-    e.preventDefault();
-    if(busy||send.disabled)return;
-    const text=input.value.trim(),sourceId=source.value,identity=JSON.stringify([sourceId,text]);
-    if(!text){$('#panel-error').textContent='请填写请求内容';return}
-    if(identity!==previous){previous=identity;key=crypto.randomUUID()}
-    busy=true;form.inert=true;$('#panel-error').textContent='';
-    try{
-      let result;
-      try{
-        result=await ws('manualRequest',{sourceId,text,requestKey:key,revision:doc.revision});
-      }catch(err){
-        if(err.status!==409||!active())throw err;
-        doc=await team.reloadConfiguration();
-        if(!active())return;
-        source.innerHTML=doc.sources.filter(s=>s.kind==='manual').map(s=>option(s.id,s.name,sourceId)).join('');
-        source.value=sourceId;
-        update();
-        $('#panel-error').textContent=source.value?'分工或配置已变化，本次未提交。请核对最新订阅和接收方后再提交。':'原来源已变化，本次未提交。请重新选择来源。';
-        return;
-      }
-      if(!active()){toast('请求已提交，请查看事件记录');return}
-      if(result.state==='unmatched')throw Error('未命中启用的订阅，请检查匹配条件。');
-      if(result.roleConflict){
-        $('#panel').close();
-        if(dirty.size||doc.revision!==config.revision)return toast('请求已接收，请在站内信中核对分配。');
-        return await actions.teamResolve(result.id);
-      }
-      const recipient=role(result.roleId)?.name;
-      if(result.state==='paused'){$('#panel').close();toast((recipient||'负责秘书')+'已暂停接单，等待恢复后处理。');return}
-      if(result.state==='held')throw Error('订阅的交付范围冲突，请在事件记录中处理。');
-      if(result.state!=='queued')throw Error('请求状态已变化，请查看事件记录。');
-      $('#panel').close();toast(recipient?'请求已交给'+recipient+'，等待处理。':'请求已入队');
-      if(!result.roleId||result.roleId===roleSession.roleId){navigate('secretary-chat');await refreshSecretary()}
-    }catch(err){
-      if(form.isConnected&&$('#panel').open)$('#panel-error').textContent=err.message;
-      else toast(err.message,true);
-    }finally{
-      busy=false;form.inert=false;
-    }
   };
 };

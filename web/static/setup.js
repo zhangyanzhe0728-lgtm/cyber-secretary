@@ -175,14 +175,12 @@ if(typeof ResizeObserver!=='undefined'){
   }).observe(dock,{box:'border-box'});
 }
 actions.setupReload=()=>$('#reload').click();
-actions.setupSubs=async()=>{
-  const latest=await api('config');
-  if(latest.revision!==config.revision){
-    if(dirty.size)throw Error('请先处理未保存的配置，再同步最新订阅。');
-    config=latest;secretarySettingsLoaded=toolsSettingsLoaded=false;
-    render();
-  }
-  subFilter={};subBack=null;navigate('subscriptions');
+actions.setupSubs=()=>{
+  const review=setupReview;
+  if(!review?.subscriptions?.length)throw Error('找不到原方案，请在事件订阅中核对。');
+  const refs=review.subscriptions.map(s=>({id:s.id,source:s.match.sourceId,type:s.match.type}));
+  return locateSubscriptions('secretary-chat',refs,roleSession.roleId,()=>
+    !$('#view-secretary-chat').hidden&&review.id===setupReview?.id&&!$('dialog[open]'));
 };
 actions.setupConnect=async key=>{
   if(setupReview?.state!=='ready'||key!==setupReview.connector)return;

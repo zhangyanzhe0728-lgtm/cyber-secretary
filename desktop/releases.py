@@ -14,6 +14,7 @@ import time
 from zipfile import BadZipFile, ZipFile
 
 from . import REPOSITORY, VERSION
+from .lease import plain
 
 PUBLIC_KEY = 'c996ccd3631a0e56d11049d08bcc055fca4e3066ad440a98abb12b3523955783'
 ORIGIN = f'https://github.com/{REPOSITORY}/releases'
@@ -99,7 +100,7 @@ def latest():
     return verify(raw, target())
 
 
-def extract(archive, directory, system):
+def extract(archive, directory, system, *, files=None):
     """只解压包内程序和解释器，拒绝链接、特殊文件、路径别名与超量展开。"""
     root = prefix(system)
     unpacked = 0
@@ -126,7 +127,15 @@ def extract(archive, directory, system):
                 raise ValueError('文件名无效。')
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with package.open(member) as source, path.open('xb') as out:
-                shutil.copyfileobj(source, out, 1 << 20)
+                # 直接记录已验签归档的内容，不能在解包后以目录里的现状作可信基线。
+                if files is None:
+                    shutil.copyfileobj(source, out, 1 << 20)
+                else:
+                    digest = hashlib.sha256()
+                    while block := source.read(1 << 20):
+                        digest.update(block)
+                        out.write(block)
+                    files[Path(*parts)] = (member.file_size, bool(mode & 0o111), digest.digest())
             path.chmod(0o700 if mode & 0o111 else 0o600)
 
 
@@ -139,10 +148,47 @@ def bundle_info(folder):
     return meta
 
 
-def download(home, release):
+def verify_staged(folder, release, files):
+    """校验进程内记录的原安装内容。拒绝新增文件、链接、缺失文件与平台变化。"""
+    error = '待安装的程序已变化，请重新检查更新。'
+    if not files or version_tuple(release['version']) <= version_tuple(VERSION):
+        raise ValueError(error)
+    plain(folder.parent.parent)
+    device = plain(folder.parent).st_dev
+    directories = {p for name in files for p in name.parents}
+    seen = set()
+    todo = [folder]
+    while todo:
+        current = todo.pop()
+        if plain(current).st_dev != device or current.relative_to(folder) not in directories:
+            raise ValueError(error)
+        for path in current.iterdir():
+            info = plain(path)
+            if stat.S_ISDIR(info.st_mode):
+                todo.append(path)
+                continue
+            relative = path.relative_to(folder)
+            if info.st_dev != device or relative not in files:
+                raise ValueError(error)
+            size, executable, digest = files[relative]
+            if (info.st_size != size or
+                    os.name == 'posix' and stat.S_IMODE(info.st_mode) != (0o700 if executable else 0o600)):
+                raise ValueError(error)
+            with path.open('rb') as stream:
+                if (not os.path.samestat(info, os.fstat(stream.fileno()))
+                        or hashlib.file_digest(stream, 'sha256').digest() != digest):
+                    raise ValueError(error)
+            seen.add(relative)
+    if seen != files.keys() or bundle_info(folder)['version'] != release['version']:
+        raise ValueError(error)
+
+
+def download(home, release, *, files=None):
     if version_tuple(release['version']) <= version_tuple(VERSION):
         raise ValueError('请先重新检查更新。')
     path = home / 'versions'
+    plain(home)
+    plain(path)
     with tempfile.TemporaryFile(dir=path) as archive:
         digest = hashlib.sha256()
         start = time.monotonic()
@@ -158,7 +204,7 @@ def download(home, release):
             raise ValueError('请为安装和备份留出足够的本机空间。')
         folder = Path(tempfile.mkdtemp(prefix='build-', dir=path))
         try:
-            extract(archive, folder, target())
+            extract(archive, folder, target(), files=files)
             if bundle_info(folder)['version'] != release['version']:
                 raise ValueError('程序版本与发布清单不一致。')
             return folder.name

@@ -83,8 +83,8 @@ async function stop(){
     path.basename(scratch).startsWith('secretary-pair-ui-'))
     fs.rmSync(scratch,{recursive:true,force:true,maxRetries:3});
 }
-function ready(role){
-  return desk.waitForFunction(id=>document.readyState!=='loading'&&team.current()&&
+function ready(role,page=desk){
+  return page.waitForFunction(id=>document.readyState!=='loading'&&team.current()&&
     roleSession.roleId===id&&secretaryHistoryLoaded&&!firstUse.detecting()&&
     !connections.busy()&&firstUse.ready(connections.current()),role);
 }
@@ -114,11 +114,11 @@ async function selectProvider(provider){
     throw error;
   }
 }
-async function manage(){
-  await settings(desk);
-  await desk.click('nav [data-view=secretary]');
-  await desk.click('#phone-settings');
-  await desk.locator('#phone-content').waitFor();
+async function manage(page=desk){
+  await settings(page);
+  await page.click('nav [data-view=secretary]');
+  await page.click('#phone-settings');
+  await page.locator('#phone-content').waitFor();
 }
 async function fit(name){
   // 跳过所有显示配对码和一次性链接的页面。
@@ -153,12 +153,46 @@ async function transfer(provider){
     await desk.evaluate(()=>{firstUse.ready=window.savedReady;delete window.savedReady});
     await desk.click('#phone-refresh');
   }
+  let dropped=false;
+  const dropCleanup=route=>{
+    if(route.request().postDataJSON()?.action==='ackTake'&&!dropped){
+      dropped=true;
+      return route.abort('connectionfailed');
+    }
+    return route.fallback();
+  };
+  if(provider==='codebuddy')await desk.route('**/api/phone',dropCleanup);
   await desk.click('[data-device-op=take]');
   await desk.locator('#intent-dismiss').waitFor();
   assert.equal(await desk.inputValue('#owner-text'),text);
   assert(await desk.evaluate(key=>conversation.provider.startsWith(key),provider));
   await desk.click('#intent-dismiss');
   assert.equal(await desk.inputValue('#owner-text'),'');
+  if(provider==='codebuddy'){
+    stage='只清理已转入的暂存，不能第二次转入';
+    await manage();
+    assert(dropped);
+    await desk.unroute('**/api/phone',dropCleanup);
+    assert.equal(await desk.locator('[data-device-op=take]').count(),0);
+    const tab=await desk.evaluate(()=>roleSession.tabId);
+    const saved=await desk.evaluate(()=>JSON.parse(sessionStorage.getItem(
+      roleSession.key+'.phoneImported.'+roleSession.roleId+'.'+roleSession.tabId)));
+    assert.equal(saved.length,1);
+    assert.match(saved[0],/^[a-f0-9]{32}$/);
+    assert(!await desk.evaluate(t=>JSON.stringify(sessionStorage).includes(t),text));
+    await desk.reload();
+    await ready('default');
+    assert.equal(await desk.evaluate(()=>roleSession.tabId),tab);
+    await manage();
+    await desk.locator('[data-device-op=ackTake]').waitFor();
+    assert.equal(await desk.locator('[data-device-op=take],.phone-text').count(),0);
+    await desk.click('[data-device-op=ackTake]');
+    await desk.locator('[data-device-op=ackTake]').waitFor({state:'detached'});
+    assert(!await desk.evaluate(id=>JSON.stringify(sessionStorage).includes(id),saved[0]));
+    await desk.click('#phone-close');
+    await desk.click('nav [data-view=secretary-chat]');
+    assert.equal(await desk.inputValue('#owner-text'),'');
+  }
   await phone.waitForFunction(()=>document.querySelector('#state').textContent==='电脑已处理草稿');
   assert.equal(messages,0);
 }
@@ -187,20 +221,22 @@ async function compareTargets(){
   await phone.click('#edit');
   assert.equal(confirmations,3);
 }
-async function loseTakeResponse(original,text){
-  stage='模拟领取回执丢失，原工作台可以继续核对';
-  await desk.evaluate(()=>{
+async function loseTakeResponse(original,text,action='take'){
+  stage='模拟领取回执丢失，原工作台可以继续核对 '+action;
+  await desk.evaluate(action=>{
+    window.takeConfirmed=false;
     const originalFetch=window.fetch;
     window.fetch=async(...args)=>{
       const response=await originalFetch(...args);
-      if(String(args[0]).endsWith('/api/phone')&&JSON.parse(args[1].body).action==='take'&&response.ok){
+      if(String(args[0]).endsWith('/api/phone')&&JSON.parse(args[1].body).action===action&&response.ok){
         window.fetch=originalFetch;
-        window.takeConfirmed=typeof (await response.json()).text==='string';
+        const data=await response.json();
+        window.takeConfirmed=action==='take'?typeof data.text==='string':data.ok===true;
         throw new TypeError('模拟草稿领取回执中断');
       }
       return response;
     };
-  });
+  },action);
   await desk.click('[data-device-op=take]');
   await desk.locator('#phone-error:not(:empty)').waitFor();
   assert.equal(await desk.evaluate(()=>window.takeConfirmed),true,await desk.textContent('#phone-error'));
@@ -209,6 +245,50 @@ async function loseTakeResponse(original,text){
   await desk.getByText('已领取，等待转入',{exact:false}).waitFor();
   assert.equal(await desk.textContent('.phone-text'),text);
   assert.equal(messages,0);
+}
+async function revokeWhileTaking(original){
+  stage='同一秘书的另一标签页解除配对，旧领取响应不能转入会话';
+  await phone.click('#prepare');
+  await phone.click('#confirm');
+  await phone.locator('#withdraw').waitFor();
+  await desk.locator('[data-device-op=take]').waitFor();
+  await desk.evaluate(()=>{
+    const originalFetch=window.fetch;
+    window.fetch=async(...args)=>{
+      const response=await originalFetch(...args);
+      if(String(args[0]).endsWith('/api/phone')&&JSON.parse(args[1].body).action==='take'&&response.ok){
+        window.fetch=originalFetch;
+        await new Promise(resolve=>{window.releaseTake=resolve});
+      }
+      return response;
+    };
+  });
+  await desk.click('[data-device-op=take]');
+  await desk.waitForFunction(()=>typeof window.releaseTake==='function');
+  const other=await desk.context().newPage();
+  other.on('dialog',d=>d.accept());
+  try{
+    await other.goto(new URL('/',desk.url()).href);
+    await ready('default',other);
+    assert.notEqual(await desk.evaluate(()=>roleSession.tabId),await other.evaluate(()=>roleSession.tabId));
+    await manage(other);
+    assert(!await other.isVisible('#phone-drafts'));
+    await other.click('[data-device-op=revoke]');
+    await other.locator('[data-device-op=revoke]').waitFor({state:'detached'});
+  }finally{
+    await other.close();
+  }
+  const denied=desk.waitForResponse(r=>r.url().endsWith('/api/phone')&&r.request().postDataJSON()?.action==='finishTake');
+  await desk.evaluate(()=>window.releaseTake());
+  assert.equal((await denied).status(),409);
+  await desk.locator('#phone-error:not(:empty)').waitFor();
+  assert.match(await desk.textContent('#phone-error'),/已失效.*未转入/);
+  assert.equal(await desk.inputValue('#owner-text'),original);
+  assert(!await desk.isVisible('#intent-dismiss'));
+  assert(!await desk.isVisible('#phone-drafts'));
+  await desk.click('#phone-refresh');
+  await desk.locator('[data-device-op=revoke]').waitFor({state:'detached'});
+  assert(!await desk.isVisible('#phone-drafts'));
 }
 async function singleReload(){
   stage='单秘书领取后整页刷新';
@@ -240,13 +320,21 @@ async function singleReload(){
   assert.equal(await desk.textContent('.phone-text'),text);
   await desk.click('[data-device-op=dismiss]');
   await desk.locator('[data-device-op=take]').waitFor({state:'detached'});
-  await desk.click('[data-device-op=revoke]');
+  await desk.click('#phone-close');
+  await desk.click('nav [data-view=secretary-chat]');
+  const original='解除配对不能覆盖这份原稿';
+  await desk.fill('#owner-text',original);
+  await manage();
+  await phone.fill('#text','另一标签页解配后不能转入这份内容');
+  await revokeWhileTaking(original);
   await phone.locator('#offline').waitFor();
   await phone.goto('about:blank');
   await desk.click('#phone-close');
   await desk.click('nav [data-view=secretary-chat]');
+  assert.equal(await desk.inputValue('#owner-text'),original);
+  await desk.fill('#owner-text','');
   assert.equal(messages,0);
-  assert.equal(confirmations,1);
+  assert.equal(confirmations,2);
   confirmations=0;
 }
 async function run(){
@@ -366,8 +454,11 @@ async function run(){
   await desk.locator('[data-device-op=take]').waitFor();
   assert.equal(await desk.textContent('.phone-text'),text);
   assert.equal(await desk.locator('.phone-text img').count(),0);
+  const deadline=(await desk.textContent('.phone-deadline')).match(/请在 (.+?) 前处理/);
+  assert(deadline&&(await phone.textContent('#receipt-note')).includes('请在 '+deadline[1]+' 前用电脑领取'));
   await fit('draft');
   await loseTakeResponse(original,text);
+  await loseTakeResponse(original,text,'finishTake');
   stage='领取草稿，保留原稿';
   await desk.click('[data-device-op=take]');
   await desk.locator('#intent-dismiss').waitFor();

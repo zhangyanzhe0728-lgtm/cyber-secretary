@@ -41,7 +41,9 @@ async function api(path,body){
   if(instance&&(path!=='version'||body!==undefined)&&response.headers.get('X-Workspace-Instance')!==instance)
     throw new Error('工作台已重启，请刷新页面再继续。');
   const result=await response.json();
-  if(!response.ok)throw Object.assign(new Error(result.error||'请求失败'),{status:response.status});
+  if(!response.ok)throw Object.assign(new Error(result.error||'请求失败'),{
+    status:response.status,originalRole:result.originalRole
+  });
   return result;
 }
 function toast(message,error=false){clearTimeout(toastTimer);$('#toast').textContent=message;$('#toast').className=error?'toast-error':'';$('#toast').hidden=false;toastTimer=setTimeout(()=>$('#toast').hidden=true,5000);}

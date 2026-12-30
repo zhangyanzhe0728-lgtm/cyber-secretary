@@ -340,10 +340,19 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
       await input.fill('');
     }
     const saved=await get('config'),subs=saved.subscriptions.filter(s=>s.caseBinding);
+    if(process.argv.includes('--manual-receipt')){
+      await require('./test_manual_receipt.cjs')({page,url,get,snap,prefix,click,errors,
+        source:subs.find(s=>s.match.type==='manual.request').match.sourceId});
+      assert.deepEqual(errors,[]);
+      console.log(name+' · 手动提交、跨弹窗核对、原信、新草稿与来源选择通过');
+      return;
+    }
     assert.equal(subs.length,2);
     assert.ok(subs.every(s=>s.enabled&&s.tools.includes('ext_local_read_case')&&s.tools.includes('ext_local_update_case')));
     await capture('saved');
     await click('setupSubs');
+    await page.waitForFunction(ids=>JSON.stringify([...document.querySelectorAll('#subscription-list article')]
+      .map(el=>el.dataset.linkedSub).sort())===JSON.stringify(ids),subs.map(s=>s.id).sort());
     const source=subs.find(s=>s.match.type==='manual.request');
     const deliveryToggle=page.locator(`#subscription-list [data-op=checkSub][data-key="${source.id}"]`);
     await deliveryToggle.click();
@@ -405,7 +414,8 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     assert.equal(await mail.locator('#mail-note').inputValue(),suggestion);
     assert.equal(await mail.locator('#mail-thread-confirm').isDisabled(),true);
     await state('attention');await mine(1);
-    await feedback('改到下午');await state('working');
+    await require('./test_origin_links.cjs').feedbackInOtherTab({page,url,id,suggestion});
+    await state('working');
     await mine(1);
     assert.equal(await mail.locator('#mail-thread-confirm').count(),0);
     await feedback('三点');await state('attention');
@@ -644,18 +654,19 @@ module.exports=async({url,page,snap,get,errors,buddy,modelPort,scratch})=>{
     assert.ok((await mail.innerText()).includes(demo['second-group'].evidence));
     const sameId=await currentRow.getAttribute('data-key');
     assert.equal((await letters()).length,beforeLetters.length+1);
-    // 已展开的信再次点击时，在已读请求返回前输入，刷新列表不能清除补充内容。
+    // 同一封已读信再次点击只读刷新，等待读取期间开始的反馈不能被覆盖。
     await currentRow.locator('strong i').waitFor({state:'detached'});
     let protectedSwitch=false,repeatOpen=false;
     const slowOpen=async route=>{
       const req=route.request();
-      if(req.method()==='POST'&&req.postDataJSON().action==='open'){
-        if(req.postDataJSON().id===id){
+      if(req.method()==='POST'){
+        const data=req.postDataJSON();
+        if(data.action==='open'&&data.id===id){
           protectedSwitch=await mail.locator('#mail-note').evaluate(input=>{
             input.focus();
             return document.activeElement!==input;
           });
-        }else if(repeatOpen&&req.postDataJSON().id===sameId){
+        }else if(repeatOpen&&data.action==='view'&&data.id===sameId){
           await mail.locator('#mail-note').fill(demo['fixed-group'].event);
         }
       }

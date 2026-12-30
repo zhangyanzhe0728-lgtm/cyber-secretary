@@ -15,17 +15,19 @@ async function start(){
   const python=process.env.PYTHON||'python';
   const groups=process.argv.includes('--group-watch'),guidance=process.argv.includes('--guidance');
   const buddy=process.argv.includes('--codebuddy');
-  const attention=process.argv.includes('--attention');
-  const delivery=process.argv.includes('--delivery');
+  const originLinks=process.argv.includes('--origin-links');
+  const attention=originLinks||process.argv.includes('--attention');
+  const delivery=originLinks||process.argv.includes('--delivery');
   const direct=process.argv.includes('--model-api');
   const reminders=process.argv.includes('--reminders');
   const workflows=process.argv.includes('--workflows');
   const examples=process.argv.includes('--examples');
   const dictation=process.argv.includes('--dictation');
   let modelPort;
+  const chatReceipt=process.argv.includes('--chat-receipt');
   const unsent=process.argv.includes('--unsent');
   const recovery=unsent||process.argv.includes('--recovery');
-  const connections=recovery||process.argv.includes('--connections');
+  const connections=recovery||chatReceipt&&!direct||process.argv.includes('--connections');
   const first=process.argv.find(arg=>arg.startsWith('--first='))?.slice(8)||'';
   const child=spawn(python,['-B','-X','utf8','-u','tests/ui_fixture.py','--port','0','--config',path.join(scratch,'config.json')],
     {cwd:root,stdio:['pipe','pipe','inherit'],windowsHide:true,env:{...process.env,
@@ -66,8 +68,21 @@ async function start(){
       if(process.env.UI_OUTPUT)await page.screenshot({path:path.join(process.env.UI_OUTPUT,filename+'.png'),fullPage:false,animations:'disabled'});
     };
     const get=async route=>(await ctx.request.get(url+'api/'+route)).json();
+    if(process.argv.includes('--maintenance')){
+      await require('./test_maintenance_resume.cjs')({url,page,snap,get,errors});
+      return;
+    }
+    if(chatReceipt){
+      await require('./test_chat_receipt.cjs')({url,page,snap,get,modelPort});
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if(dictation){
       await require('./test_dictation.cjs')({url,page,snap,get,errors,modelPort});
+      return;
+    }
+    if(originLinks){
+      await require('./test_origin_links.cjs')({url,page,snap,get,errors});
       return;
     }
     if(delivery){
